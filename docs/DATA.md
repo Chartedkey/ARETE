@@ -11,3 +11,7 @@ Apple Health проверен JSON v2: интервалы сна со стади
 
 ### Уточнение происхождения данных
 Разделять устройство измерения (если известно), приложение-автор записи, транспорт импорта и метод измерения; сохранять исходный source. Health Auto Export не является устройством. При отсутствии source или конфликте не угадывать. Fitbit/Google Health: штатная передача в Apple Health HRV и температуры кожи не подтверждена, доступные сообщения указывают на отсутствие; проверить реальный экспорт, использовать отдельный Google Health export/API для сравнения. Не смешивать RMSSD и SDNN. https://support.google.com/googlehealth/answer/17037331
+
+
+## Уточнение Google Health → Apple Health (2026-12-02)
+Официальная таблица https://support.google.com/googlehealth/answer/17037331?hl=en-GA подтверждает запись сна/стадий, HR, RHR, SpO2, дыхания, шагов; HRV и skin temperature только читаются из Apple Health, обратная запись не поддерживается. Для Fitbit HRV требуется отдельный экспорт/Google Health API, проверка фактических полей. Хранить отдельно transport, writer/source, device (nullable), metric/method; никогда не приписывать записи устройству при неизвестном происхождении. Health Auto Export: https://help.healthyapps.dev/en/health-auto-export/export-format/health-metrics/ .
