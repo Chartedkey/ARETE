@@ -7,3 +7,7 @@ Apple Health проверен JSON v2: интервалы сна со стади
 Документация: https://github.com/coroslab/COROS-MCP/blob/main/docs/en/tools.md ; https://help.healthyapps.dev/en/health-auto-export/export-format/health-metrics/
 
 Дополнение 2026-12-02: возможность третьего источника Fitbit Air / Google Health. Проверить синхронизацию Google Health → Apple Health (поддержка появилась, перечень и формат HRV проверить реальным экспортом), ручной экспорт Google Takeout, при необходимости Google Health API (OAuth, условия доступа). Хранить происхождение, метод HRV и контекст измерения, не считать Fitbit эталоном. Сон Apple Watch — предпочтительный источник, менять в настройках. Прямой Google Health API пока не реализуется. https://developers.google.com/health/data-types/vitals
+
+
+### Уточнение происхождения данных
+Разделять устройство измерения (если известно), приложение-автор записи, транспорт импорта и метод измерения; сохранять исходный source. Health Auto Export не является устройством. При отсутствии source или конфликте не угадывать. Fitbit/Google Health: штатная передача в Apple Health HRV и температуры кожи не подтверждена, доступные сообщения указывают на отсутствие; проверить реальный экспорт, использовать отдельный Google Health export/API для сравнения. Не смешивать RMSSD и SDNN. https://support.google.com/googlehealth/answer/17037331
