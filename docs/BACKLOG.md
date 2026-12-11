@@ -166,3 +166,9 @@
 - [ ] Проверить Garmin hydration daily endpoint, единицы и происхождение waterEstimated; трекер воды/напитков Android + Watch с динамической целью после Research.
 - [ ] Изучить FIT Workout экспорт силовых шаблонов на Garmin 970; автоматическая отправка через Personal API не предусмотрена. Синхронизация шаблонов и факта ARETE Watch — приоритет при согласовании концепции.
 - [ ] Согласовать протокол сравнительного ношения устройств после завершения технического аудита; отдельно оценивать согласованность и точность.
+
+
+## ARETE Watch Lab — следующий этап (2026-12-11)
+- [x] Основные практические аудиты Fitbit, Samsung Health, Garmin и COROS; см. паспорта, прямые Android интеграции остаются открытыми.
+- [ ] Issue #4: отдельный Watch Lab 0.1.0, runtime capability, HR/IBI, diagnostic ZIP, battery test, cloud APK, physical acceptance. См. docs/WATCH_LAB_0.1.md.
+- [ ] После физической проверки 0.1.0 согласовать следующий scope; полноценный продукт не начинать автоматически. Apple optional/deferred, Garmin hydration дальнейшую проверку отложить.
