@@ -5,3 +5,6 @@ local.properties
 *.jks
 *.keystore
 *.aar
+*.zip
+*.apk
+*.p12

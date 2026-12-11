@@ -1,10 +1,10 @@
 # ARETE Data Lab 0.1
 
-Отдельное Android-приложение для локального аудита истории. Сборка включает read-only Health Connect и матрицу заблокированного канала Samsung Health Data SDK. Прямой адаптер Samsung требует официального пакета и отдельной реализации после проверки его API и условий распространения.
+Отдельное Android-приложение для локального аудита истории. Стандартная сборка читает Health Connect. Сборка с локальным Samsung Health Data SDK 1.1.0 дополнительно читает Samsung Health напрямую.
 
 ## Сборка и установка для проверки
 
-JDK 17, Gradle Wrapper 8.11.1 с проверкой SHA-256, AGP 8.10.1, Kotlin 2.1.21, Compose Material 3 1.3.2, Health Connect 1.1.0, Android SDK Platform 36, Build Tools 35.0.0 и 35.0.1. APK поддерживает Android 9+ (API 28), возможности Health Connect зависят от ОС и версии провайдера.
+JDK 17, Gradle Wrapper 8.11.1 с проверкой SHA-256, AGP 8.10.1, Kotlin 2.1.21, Compose Material 3 1.3.2, Health Connect 1.1.0, Android SDK Platform 36, Build Tools 35.0.0 и 35.0.1. Для стандартного APK требуется Android 9+ (API 28), для сборки с Samsung SDK нужен Android 10+ (API 29). Возможности Health Connect зависят от ОС и версии провайдера.
 
 Из `android/data-lab` при настроенном `ANDROID_HOME`:
 
@@ -28,11 +28,26 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ## Прямой канал Samsung
 
-Официальные страницы для получения SDK и сверки Developer Mode for Data Read. На облачной машине запросы к `developer.samsung.com` были отклонены прокси. Бинарник Samsung SDK отсутствует в Git, APK и CI. Простое добавление AAR к этой сборке не активирует чтение.
+На машине владельца извлеките `1.1.0/libs/samsung-health-data-api-1.1.0.aar` из официального `samsung-health-data-sdk-1.1.0.zip` в папку вне репозитория. Gradle проверяет SHA-256 AAR. Ожидаемые суммы для обоих файлов:
 
-- Скачивание и требования к версии Samsung Health. [Samsung Health Data SDK](https://developer.samsung.com/health/data/overview.html)
-- Для будущей сборки с прямым адаптером на телефоне откройте Samsung Health → Настройки → О Samsung Health. Дальнейшие шаги активации Developer Mode for Data Read выполните по инструкции для установленной версии. Затем запрашивайте разрешения в приложении с проверенными applicationId и сертификатом. [Официальная инструкция](https://developer.samsung.com/health/data/guide/developer-mode.html)
-- Источник для сверки доступных типов и полей, включая метрики, доступность которых пока не подтверждена. [Типы данных](https://developer.samsung.com/health/data/guide/features/data-types.html)
+| Файл | SHA-256 |
+| --- | --- |
+| ZIP | `7a51440d840e099769b150c6414365bc43eecb61c01fa5bf6d0e54e09c2b663f` |
+| AAR | `f5d3d83cf00b97d0bb1b1db4da076e861eb1c3e6e704d89a34e68909d2f38654` |
+
+Из `android/data-lab`:
+
+```sh
+./gradlew -PsamsungHealthAar="/absolute/path/samsung-health-data-api-1.1.0.aar" \
+  :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Можно передать путь через `DATALAB_SAMSUNG_AAR`. В Windows используйте `gradlew.bat`. Пути APK у обеих сборок совпадают, поэтому скопируйте нужный APK перед переключением варианта. Храните ZIP, AAR и собранный Samsung APK локально. Партнёрское согласование и разрешение владельца требуются перед распространением. [Условия Samsung](https://developer.samsung.com/health/data/process.html)
+
+На телефоне откройте Samsung Health → Настройки → О Samsung Health и включите Developer Mode for Data Read по инструкции для установленной версии. В Data Lab нажмите «Samsung Health · разрешения на чтение», проверьте выданные разрешения и запустите аудит диапазона с 1 января 2026 года по 1 января 2027 года с ограничением текущим временем. Доступ и разрешения могут отличаться между APK с debug-сертификатом и постоянной подписью владельца. [Инструкция Samsung](https://developer.samsung.com/health/data/guide/developer-mode.html)
+
+Сон, серии ЧСС, SpO₂, температура и другие интервальные типы запрашиваются помесячно с пагинацией и границами в UTC. Связанные со сном SpO₂ и температура кожи читаются по ID родительских записей и требуют доступа к обоим типам. Дата Energy Score и корзины шагов и активности запрашиваются по календарным фильтрам Samsung. Для данных с разными исходными смещениями календарные корзины Samsung могут отличаться от интервалов Health Connect. Суточные корзины учитываются в отдельном счётчике `buckets` и доступны в режиме «Все источники». Источник и модель исходного устройства учитываются там, где их вернул поставщик. В SDK 1.1.0 отдельные типы HRV, стресса, сосудистой нагрузки, антиоксидантного индекса и ЭКГ не обнаружены. [Типы Samsung](https://developer.samsung.com/health/data/guide/features/data-types.html)
 
 ## Ключ владельца и выпуск
 
@@ -44,11 +59,13 @@ keytool -genkeypair -v -keystore arete-data-lab.p12 -storetype PKCS12 \
 keytool -list -v -keystore arete-data-lab.p12 -alias arete-data-lab
 ```
 
-Приватный ключ и пароли не должны попадать в Git, чат или логи. Для локальной сборки укажите абсолютный путь в `DATALAB_KEYSTORE`, алиас в `DATALAB_KEY_ALIAS` и загрузите `DATALAB_STORE_PASSWORD` / `DATALAB_KEY_PASSWORD` из локального менеджера секретов в процесс сборки. Запустите `./gradlew :app:assembleRelease` и проверьте `apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk`. Сверьте SHA-256 сертификата с локальной записью владельца. Сборка release без переменной `DATALAB_KEYSTORE` создаёт **неподписанный** APK для отдельного шага CI.
+Приватный ключ и пароли не должны попадать в Git, чат или логи. Для локальной сборки укажите абсолютный путь в `DATALAB_KEYSTORE`, алиас в `DATALAB_KEY_ALIAS` и загрузите `DATALAB_STORE_PASSWORD` / `DATALAB_KEY_PASSWORD` из локального менеджера секретов в процесс сборки. Для сборки рекомендованного владельцу Samsung APK запустите `./gradlew -PsamsungHealthAar="/absolute/path/samsung-health-data-api-1.1.0.aar" :app:assembleRelease` и проверьте `apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk`. Сверьте SHA-256 сертификата с локальной записью владельца. Сборка release без переменной `DATALAB_KEYSTORE` создаёт **неподписанный** APK для отдельного шага CI.
 
 Для публикации после одобрения распространения создайте GitHub Environment `data-lab-release`. Ограничьте доступ веткой `main` и настройте обязательное подтверждение доверенным рецензентом, если доступно. Добавьте в эту среду secrets `DATALAB_KEYSTORE_B64`, `DATALAB_STORE_PASSWORD`, `DATALAB_KEY_ALIAS`, `DATALAB_KEY_PASSWORD`. Значение `DATALAB_KEYSTORE_B64` представляет PKCS12 в Base64 без переводов строк. Сохраните SHA-256 отпечаток сертификата как переменную `DATALAB_CERT_SHA256` строчными hex-символами без двоеточий.
 
-Workflow Data Lab должен быть в проверенной `main`. Для выпуска вручную запустите его из `main` с тегом, соответствующим `version.properties`, и описанием изменений. Выделенный job подписывает проверенный артефакт, сверяет ожидаемый отпечаток, проверяет увеличение `versionCode` относительно опубликованных Data Lab releases и публикует тег `data-lab-vX.Y.Z`, APK, JSON-манифест и SHA-256. Проверки PR используют debug-сборку с правами чтения. Для нового выпуска поднимите и `versionName`, и `versionCode`. Используйте один applicationId и тот же ключ для каждого распространяемого APK. Держите опубликованные теги и артефакты неизменными.
+Публичный workflow предназначен для стандартной сборки Health Connect. Workflow Data Lab должен быть в проверенной `main`. Для выпуска вручную запустите его из `main` с тегом, соответствующим `version.properties`, и описанием изменений. Выделенный job подписывает проверенный артефакт, сверяет ожидаемый отпечаток, проверяет увеличение `versionCode` относительно опубликованных Data Lab releases и публикует тег `data-lab-vX.Y.Z`, APK, JSON-манифест и SHA-256. Проверки PR используют debug-сборку с правами чтения. Для нового выпуска поднимите и `versionName`, и `versionCode`. Используйте один applicationId и тот же ключ для каждого распространяемого APK. Держите опубликованные теги и артефакты неизменными.
+
+Для Samsung APK используется свой ряд тегов `data-lab-samsung-vX.Y.Z`, значение `minSdk` в манифесте равно 29. Канал Samsung станет доступен после согласования распространения и публикации. После согласования подготовьте подписанный APK как `arete-data-lab.apk`, историю одобренных релизов `releases.json` в формате `gh api --paginate --slurp` и локально запустите `python3 scripts/release.py ПАПКА --samsung-local` с переменными `REQUESTED_TAG` и `RELEASE_NOTES`. Скрипт формирует метаданные и контрольную сумму. Сборка и публикация Samsung APK из публичного workflow не предусмотрены. Пока канал закрыт, новые APK с тем же ключом и увеличенным `versionCode` можно устанавливать вручную поверх предыдущей версии.
 
 ## Проверка обновления на телефоне владельца
 

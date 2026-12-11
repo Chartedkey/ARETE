@@ -1,9 +1,13 @@
 package io.github.chartedkey.arete.datalab
 
+import android.app.Activity
+import android.content.Context
+
 // The standalone build contains no licensed Samsung AAR.
-internal object SamsungAudit : ReadAdapter {
+internal class SamsungAudit(@Suppress("UNUSED_PARAMETER") context: Context) : SamsungChannel {
     override val channel = "Samsung Health Data SDK"
-    const val blocker = "В этой сборке отсутствует официальный Samsung Health Data SDK. Прямое чтение Samsung Health недоступно."
+    override val canRequestPermissions = false
+    override val description = "В этой сборке отсутствует официальный Samsung Health Data SDK. Прямое чтение Samsung Health недоступно."
 
     override val metrics = listOf(
         "sleep" to "Сон, стадии, score и связанные данные",
@@ -20,13 +24,10 @@ internal object SamsungAudit : ReadAdapter {
         "steps" to "Шаги: агрегаты",
         "floors" to "Этажи",
         "sleep_apnea" to "Уведомления об апноэ",
-        "irregular_rhythm" to "Уведомления о нерегулярном ритме",
-        "hrv" to "ВСР: доступ через официальный API не подтверждён",
-        "stress" to "Стресс: доступ через официальный API не подтверждён",
-        "vascular_load" to "Сосудистая нагрузка: доступ через официальный API не подтверждён",
-        "antioxidant_index" to "Антиоксидантный индекс: доступ через официальный API не подтверждён",
-        "ecg" to "ЭКГ: доступ через официальный API не подтверждён"
-    ).map { (key, label) -> Metric(key, label, "Не проверено", "—") }
+        "irregular_rhythm" to "Уведомления о нерегулярном ритме"
+    ).map { (key, label) -> Metric(key, label, "Не проверено", "—") } + samsungUnexposed
+
+    override suspend fun requestPermissions(activity: Activity) = Unit
 
     override suspend fun access() = Access(History.UNAVAILABLE, metrics.associate { it.key to Coverage.UNAVAILABLE })
     override suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?): Page =

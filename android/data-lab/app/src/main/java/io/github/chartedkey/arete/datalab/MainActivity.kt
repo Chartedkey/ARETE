@@ -55,6 +55,8 @@ class PermissionsInfoActivity : Activity() {
 private fun Lab(model: LabModel, activity: MainActivity) {
     val scope = rememberCoroutineScope()
     var permissionsStatus by remember { mutableStateOf("") }
+    var samsungPermissionStatus by remember { mutableStateOf("") }
+    var requestingSamsung by remember { mutableStateOf(false) }
     var metricMenu by remember { mutableStateOf(false) }
     var selectedDetails by remember { mutableStateOf<MetricResult?>(null) }
     val healthPermissions = rememberLauncherForActivityResult(
@@ -119,12 +121,33 @@ private fun Lab(model: LabModel, activity: MainActivity) {
             }
             item {
                 Text("Samsung Health Data SDK", style = MaterialTheme.typography.titleLarge)
-                Text(SamsungAudit.blocker)
-                Text("Записи Samsung, синхронизированные через Health Connect, видны только в этом канале.")
+                Text(model.samsung.description)
+                model.samsungAccess?.let { access ->
+                    Text(access.message ?: "Типов с доступом: ${access.metrics.values.count { it == null }}.")
+                }
+                if (model.samsung.canRequestPermissions) {
+                    OutlinedButton(enabled = !requestingSamsung && !model.scanning && !model.installing, onClick = {
+                        requestingSamsung = true
+                        scope.launch {
+                            try {
+                                model.samsung.requestPermissions(activity)
+                                samsungPermissionStatus = "Проверьте выданные разрешения в сводке."
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                samsungPermissionStatus = "Запрос отклонён. Проверьте Developer Mode for Data Read и версию Samsung Health."
+                            } finally {
+                                requestingSamsung = false
+                                model.refreshAccess()
+                            }
+                        }
+                    }) { Text("Samsung Health · разрешения на чтение") }
+                    if (samsungPermissionStatus.isNotEmpty()) Text(samsungPermissionStatus)
+                }
             }
             item {
                 Text("Период", style = MaterialTheme.typography.titleLarge)
-                val enabled = !model.scanning && !model.exporting && !model.installing
+                val enabled = !requestingSamsung && !model.scanning && !model.exporting && !model.installing
                 OutlinedTextField(model.start, { model.start = it }, Modifier.fillMaxWidth(),
                     label = { Text("От · включительно") }, singleLine = true, enabled = enabled)
                 OutlinedTextField(model.end, { model.end = it }, Modifier.fillMaxWidth(),
@@ -149,7 +172,7 @@ private fun Lab(model: LabModel, activity: MainActivity) {
                             Text(model.chosenMetric?.label ?: "Выбрать метрику")
                         }
                         DropdownMenu(expanded = metricMenu, onDismissRequest = { metricMenu = false }) {
-                            (model.health.metrics + SamsungAudit.metrics).distinctBy { it.key }.forEach { metric ->
+                            (model.health.metrics + model.samsung.metrics).distinctBy { it.key }.forEach { metric ->
                                 DropdownMenuItem(text = { Text(metric.label) }, onClick = {
                                     metricMenu = false
                                     model.chosenMetric = metric
@@ -252,7 +275,7 @@ private fun Lab(model: LabModel, activity: MainActivity) {
                         Text(group.first().metric.label, style = MaterialTheme.typography.titleMedium)
                         group.forEach { row ->
                             Text("${row.channel} · ${row.status.label}")
-                            Text("${row.totals.records} записей · ${row.totals.samples} точек · ${row.totals.days} дней")
+                            Text(row.totals.describe(row.metric.aggregate))
                             TextButton(onClick = { selectedDetails = row }) { Text("Подробности") }
                         }
                     }
@@ -278,12 +301,12 @@ private fun Lab(model: LabModel, activity: MainActivity) {
                         }
                     }
                     items(row.months.entries.toList()) { (month, counts) ->
-                        Text("$month · ${counts.records} записей · ${counts.samples} точек · ${counts.days} дней")
+                        Text("$month · ${counts.describe(row.metric.aggregate)}")
                     }
                     items(row.origins.entries.toList()) { (origin, counts) ->
                         Text("${origin.category.label} · ${origin.device.label} · ${origin.localLabel}" +
                             (origin.model?.let { " · $it" } ?: "") +
-                            " · ${counts.records} записей / ${counts.samples} точек")
+                            " · ${counts.describe(row.metric.aggregate)}")
                     }
                     if (row.preview.isNotEmpty()) item { Text("Предпросмотр только на телефоне") }
                     items(row.preview) { observation ->

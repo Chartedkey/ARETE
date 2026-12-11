@@ -81,6 +81,22 @@ class UpdatesTest {
         assertEquals(listOf(tag to URI("$RELEASES/$tag/data-lab-update.json")), manifestAssets(releases))
     }
 
+    @Test fun samsungReleaseCannotCrossTheHealthConnectChannel() {
+        val prefix = "data-lab-samsung-v"
+        val samsungTag = "${prefix}0.1.1"
+        val apkUrl = "$RELEASES/$samsungTag/arete-data-lab.apk"
+        val metadata = json().put("apkUrl", apkUrl).put("minSdk", 29)
+        assertEquals(29, UpdateManifest.parse(metadata, samsungTag, prefix).minSdk)
+        reject { UpdateManifest.parse(metadata, samsungTag) }
+        reject { UpdateManifest.parse(json(), tag, prefix) }
+        reject { UpdateManifest.parse(metadata.put("minSdk", 28), samsungTag, prefix) }
+        val release = JSONObject().put("tag_name", samsungTag).put("draft", false)
+            .put("prerelease", false).put("assets", JSONArray().put(JSONObject()
+                .put("browser_download_url", "$RELEASES/$samsungTag/data-lab-update.json")))
+        assertTrue(manifestAssets(JSONArray().put(release)).isEmpty())
+        assertEquals(samsungTag, manifestAssets(JSONArray().put(release), prefix).single().first)
+    }
+
     private fun json() = JSONObject().put("schemaVersion", 1).put("applicationId", RELEASE_PACKAGE)
         .put("versionCode", 2).put("versionName", "0.1.1").put("minSdk", 28).put("releaseNotes", "Updates")
         .put("apkUrl", url).put("byteSize", 1234).put("sha256", digest)

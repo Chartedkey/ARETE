@@ -39,14 +39,15 @@ internal data class AuditWindow(val start: Instant, val end: Instant, val zone: 
         var next = start
         return months().map { month ->
             val upper = minOf(end, month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant())
-            ClosedOpenRange(next, upper).also { next = upper }
+            ClosedOpenRange(next, upper, zone).also { next = upper }
         }
     }
 }
 
-internal data class ClosedOpenRange(val start: Instant, val end: Instant)
+internal data class ClosedOpenRange(val start: Instant, val end: Instant, val zone: ZoneId = ZoneOffset.UTC)
 
 internal enum class History(val label: String) {
+    PROVIDER("Запрошен весь диапазон, доступный в Samsung Health"),
     GRANTED("Разрешена история старше 30 дней"),
     DENIED("Доступ к полной истории не выдан"),
     UNAVAILABLE("Провайдер не поддерживает полную историю")
@@ -85,14 +86,21 @@ internal data class Observation(
     val elements: Int = 0,
     val preview: String = "",
     val lastModified: Instant? = null,
-    val recordingMethod: Int? = null
+    val recordingMethod: Int? = null,
+    val queryAnchor: Instant = start
 ) {
     fun overlaps(window: AuditWindow) = if (end == null) window.contains(start)
     else start < end && start < window.end && end > window.start
 }
 
-internal data class Metric(val key: String, val label: String, val fields: String, val unit: String)
-internal data class Access(val history: History, val metrics: Map<String, Coverage?>)
+internal data class Metric(
+    val key: String,
+    val label: String,
+    val fields: String,
+    val unit: String,
+    val aggregate: Boolean = false
+)
+internal data class Access(val history: History, val metrics: Map<String, Coverage?>, val message: String? = null)
 internal data class Page(val records: List<Observation>, val next: String?)
 
 internal interface ReadAdapter {
@@ -105,7 +113,7 @@ internal interface ReadAdapter {
 internal data class Cadence(val count: Long, val minSeconds: Long, val medianBucketUpperSeconds: Long, val maxSeconds: Long)
 
 internal data class TechnicalSource(val app: SourceCategory, val device: DeviceCategory, val watch8: Boolean)
-internal data class Totals(val records: Long, val samples: Long, val segments: Long, val days: Int)
+internal data class Totals(val records: Long, val samples: Long, val segments: Long, val days: Int, val buckets: Long = 0)
 internal data class MetricResult(
     val channel: String,
     val metric: Metric,
@@ -128,9 +136,10 @@ private class Counts(private val window: AuditWindow) {
     private var records = 0L
     private var samples = 0L
     private var segments = 0L
+    private var buckets = 0L
 
-    fun add(row: Observation, sampleCount: Int, range: ClosedOpenRange) {
-        records++
+    fun add(row: Observation, sampleCount: Int, range: ClosedOpenRange, aggregate: Boolean) {
+        if (aggregate) buckets++ else records++
         samples += sampleCount
         segments += row.elements
         val from = maxOf(row.start, range.start).atZone(window.zone).toLocalDate().toEpochDay()
@@ -139,7 +148,7 @@ private class Counts(private val window: AuditWindow) {
         days.set((from - firstDay).toInt(), (through - firstDay + 1).toInt())
     }
 
-    fun result() = Totals(records, samples, segments, days.cardinality())
+    fun result() = Totals(records, samples, segments, days.cardinality(), buckets)
 }
 
 private class Frequency {
@@ -182,8 +191,10 @@ internal suspend fun scanMetric(
     progress: (Int, Int) -> Unit = { _, _ -> }
 ): MetricResult {
     val access = adapter.access()
-    val decision = access.metrics[metric.key] ?: if (!access.metrics.containsKey(metric.key)) Coverage.UNAVAILABLE else null
-    if (decision != null) return MetricResult(adapter.channel, metric, decision, history = access.history)
+    val decision = if (access.metrics.containsKey(metric.key)) access.metrics[metric.key] else Coverage.UNAVAILABLE
+    if (decision != null) {
+        return MetricResult(adapter.channel, metric, decision, history = access.history, error = access.message)
+    }
 
     val totals = Counts(window)
     val chunks = window.chunks()
@@ -205,22 +216,22 @@ internal suspend fun scanMetric(
         val seen = hashSetOf<String>()
         val tokens = hashSetOf<String>()
         // The extra first query interval captures sessions starting before the audit boundary.
-        val query = if (index == 0) chunk.copy(start = chunk.start.minus(Duration.ofDays(31))) else chunk
+        val query = if (index == 0 && !metric.aggregate) chunk.copy(start = chunk.start.minus(Duration.ofDays(31))) else chunk
         try {
             var token: String? = null
             do {
                 currentCoroutineContext().ensureActive()
                 val page = adapter.read(metric, query, token)
                 page.records.forEach record@{ row ->
-                    if (!row.overlaps(window) || row.start >= chunk.end ||
-                        (index != 0 && row.start < chunk.start) ||
+                    if (!row.overlaps(window) || row.queryAnchor >= chunk.end ||
+                        (index != 0 && row.queryAnchor < chunk.start) ||
                         !filter(row.origin) || !seen.add(row.id)
                     ) return@record
                     val samples = row.samples.filter(window::contains)
-                    totals.add(row, samples.size, reportRange)
-                    origins.getOrPut(row.origin) { Counts(window) }.add(row, samples.size, reportRange)
+                    totals.add(row, samples.size, reportRange, metric.aggregate)
+                    origins.getOrPut(row.origin) { Counts(window) }.add(row, samples.size, reportRange, metric.aggregate)
                     val source = TechnicalSource(row.origin.category, row.origin.device, row.origin.watch8)
-                    technicalSources.getOrPut(source) { Counts(window) }.add(row, samples.size, reportRange)
+                    technicalSources.getOrPut(source) { Counts(window) }.add(row, samples.size, reportRange, metric.aggregate)
                     cadence.add(samples)
                     val lower = maxOf(row.start, window.start)
                     val upper = minOf(row.end ?: row.start, window.end)
@@ -230,7 +241,7 @@ internal suspend fun scanMetric(
                     months.forEach { (month, range) ->
                         if (row.start < range.end && (row.end ?: row.start.plusNanos(1)) > range.start) {
                             monthCounts.getValue(month).add(
-                                row, samples.count { it >= range.start && it < range.end }, range
+                                row, samples.count { it >= range.start && it < range.end }, range, metric.aggregate
                             )
                         }
                     }
@@ -248,10 +259,11 @@ internal suspend fun scanMetric(
         }
     }
     val counts = totals.result()
+    val totalEntries = counts.records + counts.buckets
     val status = when {
-        error != null && successfulChunks == 0 && counts.records == 0L -> Coverage.ERROR
-        error != null || access.history != History.GRANTED -> Coverage.PARTIAL
-        counts.records == 0L -> Coverage.EMPTY
+        error != null && successfulChunks == 0 && totalEntries == 0L -> Coverage.ERROR
+        error != null || access.history == History.DENIED || access.history == History.UNAVAILABLE -> Coverage.PARTIAL
+        totalEntries == 0L -> Coverage.EMPTY
         else -> Coverage.SUCCESS
     }
     return MetricResult(
@@ -263,7 +275,7 @@ internal suspend fun scanMetric(
 
 internal fun technicalJson(results: List<MetricResult>): String {
     fun Totals.json() = JSONObject().put("records", records).put("samples", samples)
-        .put("segments", segments).put("days", days)
+        .put("segments", segments).put("days", days).put("buckets", buckets)
     val metrics = JSONArray()
     results.forEach { row ->
         val months = JSONObject()
@@ -274,7 +286,7 @@ internal fun technicalJson(results: List<MetricResult>): String {
                 .put("watch8Reported", source.watch8))
         }
         val item = JSONObject().put("channel", row.channel).put("type", row.metric.key)
-            .put("fields", row.metric.fields).put("unit", row.metric.unit)
+            .put("fields", row.metric.fields).put("unit", row.metric.unit).put("aggregate", row.metric.aggregate)
             .put("status", row.status.name).put("totals", row.totals.json()).put("months", months)
             .put("sources", sources).put("history", row.history?.name).put("error", row.error)
         row.cadence?.let {
@@ -290,6 +302,7 @@ internal fun technicalMarkdown(results: List<MetricResult>): String = buildStrin
     appendLine("# ARETE Data Lab — технический отчёт")
     appendLine()
     appendLine("Помесячные числа записей означают пересечения месяца; одна сессия может относиться к двум месяцам.")
+    appendLine("Агрегаты приведены в суточных корзинах, число исходных записей в них неизвестно.")
     appendLine("Частота оценивается по соседним точкам внутри одной записи; медиана — верхняя граница корзины.")
     appendLine("Охват отражает доступные записи провайдера. Пустые месяцы не доказывают отсутствие измерений.")
     results.forEach { row ->
@@ -297,15 +310,21 @@ internal fun technicalMarkdown(results: List<MetricResult>): String = buildStrin
         appendLine("## ${row.channel} — ${row.metric.label}")
         appendLine("${row.status.label}. ${row.history?.label.orEmpty()} ${row.error.orEmpty()}")
         appendLine("Поля: ${row.metric.fields}. Единицы: ${row.metric.unit}.")
-        appendLine("Записей: ${row.totals.records}, точек: ${row.totals.samples}, сегментов: ${row.totals.segments}, дней: ${row.totals.days}.")
+        appendLine(row.totals.describe(row.metric.aggregate))
+        if (!row.metric.aggregate) appendLine("Сегментов: ${row.totals.segments}.")
         row.cadence?.let {
             appendLine("Интервалы, с: ${it.minSeconds} / ≤${it.medianBucketUpperSeconds} / ${it.maxSeconds}. Пар: ${it.count}.")
         }
         row.months.forEach { (month, counts) ->
-            appendLine("- $month: ${counts.records} записей, ${counts.samples} точек, ${counts.days} дней")
+            appendLine("- $month: ${counts.describe(row.metric.aggregate)}")
         }
         row.technicalSources.forEach { (origin, counts) ->
-            appendLine("- ${origin.app.label} / ${origin.device.label}${if (origin.watch8) " / Galaxy Watch8" else ""}: ${counts.records} записей, ${counts.samples} точек, ${counts.days} дней")
+            appendLine("- ${origin.app.label} / ${origin.device.label}${if (origin.watch8) " / Galaxy Watch8" else ""}: ${counts.describe(row.metric.aggregate)}")
         }
     }
 }
+
+
+internal fun Totals.describe(aggregate: Boolean): String =
+    if (aggregate) "$buckets суточных корзин · $days дней"
+    else "$records записей · $samples точек · $days дней"

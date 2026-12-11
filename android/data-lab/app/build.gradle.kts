@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -11,6 +12,18 @@ val releaseVersion = Properties().apply {
 }
 val debugKey = providers.environmentVariable("DATALAB_DEBUG_KEYSTORE").orNull
 val releaseKey = providers.environmentVariable("DATALAB_KEYSTORE").orNull
+val samsungAar = providers.gradleProperty("samsungHealthAar")
+    .orElse(providers.environmentVariable("DATALAB_SAMSUNG_AAR")).orNull?.let {
+        rootProject.file(it).also { aar ->
+            require(aar.isFile) { "Samsung Health Data SDK AAR was not found." }
+            val digest = MessageDigest.getInstance("SHA-256").digest(aar.readBytes())
+                .joinToString("") { byte -> "%02x".format(byte) }
+            require(digest == "f5d3d83cf00b97d0bb1b1db4da076e861eb1c3e6e704d89a34e68909d2f38654") {
+                "Expected the original Samsung Health Data SDK 1.1.0 AAR."
+            }
+        }
+    }
+
 
 android {
     namespace = "io.github.chartedkey.arete.datalab"
@@ -18,11 +31,14 @@ android {
 
     defaultConfig {
         applicationId = "io.github.chartedkey.arete.datalab"
-        minSdk = 28
+        minSdk = if (samsungAar == null) 28 else 29
+        val updatePrefix = if (samsungAar == null) "data-lab-v" else "data-lab-samsung-v"
+        buildConfigField("String", "UPDATE_TAG_PREFIX", "\"$updatePrefix\"")
         targetSdk = 35
         versionName = releaseVersion.getProperty("versionName")
         versionCode = releaseVersion.getProperty("versionCode").toInt()
     }
+    sourceSets["main"].java.srcDir(if (samsungAar == null) "src/standard/java" else "src/samsung/java")
     signingConfigs {
         if (debugKey != null) {
             getByName("debug") { storeFile = file(debugKey) }
@@ -60,6 +76,12 @@ kotlin {
 }
 
 dependencies {
+    if (samsungAar != null) {
+        implementation(files(samsungAar))
+        implementation("androidx.databinding:databinding-runtime:8.10.1")
+        implementation("com.google.code.gson:gson:2.13.1")
+        implementation("org.jetbrains.kotlin:kotlin-parcelize-runtime:2.1.21")
+    }
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3:1.3.2")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")

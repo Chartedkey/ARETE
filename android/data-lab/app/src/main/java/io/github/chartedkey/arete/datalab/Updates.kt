@@ -20,7 +20,11 @@ internal const val RELEASES = "https://github.com/Chartedkey/ARETE/releases/down
 private const val RELEASE_API = "https://api.github.com/repos/Chartedkey/ARETE/releases"
 private const val MAX_APK = 100L * 1024 * 1024
 private const val MAX_METADATA = 4 * 1024 * 1024
-private val tagPattern = Regex("data-lab-v(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})")
+private const val STANDARD_TAG = "data-lab-v"
+private const val SAMSUNG_TAG = "data-lab-samsung-v"
+private val versionPattern = Regex("(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})\\.(0|[1-9][0-9]{0,5})")
+private fun validTag(tag: String, prefix: String) = tag.startsWith(prefix) &&
+    versionPattern.matches(tag.removePrefix(prefix))
 private val hexDigest = Regex("[0-9a-f]{64}")
 
 internal data class UpdateManifest(
@@ -33,19 +37,20 @@ internal data class UpdateManifest(
     val sha256: String
 ) {
     companion object {
-        fun parse(json: JSONObject, tag: String): UpdateManifest {
-            require(tagPattern.matches(tag))
+        fun parse(json: JSONObject, tag: String, prefix: String = STANDARD_TAG): UpdateManifest {
+            require(validTag(tag, prefix))
             require(json.getInt("schemaVersion") == 1)
             require(json.getString("applicationId") == RELEASE_PACKAGE)
             val name = json.getString("versionName")
-            require("data-lab-v$name" == tag)
+            require("$prefix$name" == tag)
             val version = json.getLong("versionCode")
             val minSdk = json.getInt("minSdk")
             val size = json.getLong("byteSize")
             val digest = json.getString("sha256")
             val notes = json.getString("releaseNotes")
             val url = json.getString("apkUrl")
-            require(version in 1..Int.MAX_VALUE.toLong() && minSdk >= 28 && size in 1..MAX_APK)
+            require(version in 1..Int.MAX_VALUE.toLong() && minSdk >= (if (prefix == SAMSUNG_TAG) 29 else 28))
+            require(size in 1..MAX_APK)
             require(hexDigest.matches(digest) && notes.length <= 8_000)
             require(url == "$RELEASES/$tag/arete-data-lab.apk")
             return UpdateManifest(version, name, minSdk, notes, URI(url), size, digest)
@@ -100,11 +105,11 @@ internal fun allowedRedirect(from: URI, to: URI): Boolean {
         to.path.startsWith("/github-production-release-asset/")
 }
 
-internal fun manifestAssets(releases: JSONArray): List<Pair<String, URI>> = buildList {
+internal fun manifestAssets(releases: JSONArray, prefix: String = STANDARD_TAG): List<Pair<String, URI>> = buildList {
     for (index in 0 until releases.length()) {
         val release = releases.getJSONObject(index)
         val tag = release.optString("tag_name")
-        if (!tagPattern.matches(tag) || release.optBoolean("draft", true) ||
+        if (!validTag(tag, prefix) || release.optBoolean("draft", true) ||
             release.optBoolean("prerelease", true)) continue
         val assets = release.optJSONArray("assets") ?: continue
         val assetUrl = "$RELEASES/$tag/data-lab-update.json"
@@ -122,9 +127,10 @@ internal class UpdateClient(private val context: Context) {
         // Releases are ordered newest first by GitHub. Review a bounded, dedicated tag list.
         for (page in 1..5) {
             val releases = JSONArray(text(URI("$RELEASE_API?per_page=50&page=$page")))
-            val candidates = manifestAssets(releases)
+            val prefix = BuildConfig.UPDATE_TAG_PREFIX
+            val candidates = manifestAssets(releases, prefix)
             if (candidates.isNotEmpty()) {
-                return candidates.map { (tag, url) -> UpdateManifest.parse(JSONObject(text(url)), tag) }
+                return candidates.map { (tag, url) -> UpdateManifest.parse(JSONObject(text(url)), tag, prefix) }
                     .filter { it.versionCode > installed && it.minSdk <= sdk }
                     .maxByOrNull { it.versionCode }
             }

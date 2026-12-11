@@ -105,6 +105,31 @@ class AuditTest {
         assertTrue(json.contains("SAMSUNG"))
     }
 
+    @Test fun aggregateBucketsAreNotRawRecords() = runTest {
+        val daily = metric.copy(aggregate = true)
+        val day = row("bucket", "2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z")
+        val adapter = fake(History.PROVIDER) { range, _ ->
+            assertTrue(range.start >= window.start)
+            Page(if (range.start == window.start) listOf(day, day) else emptyList(), null)
+        }
+        val scan = scanMetric(adapter, daily, window)
+        assertEquals(Coverage.SUCCESS, scan.status)
+        assertEquals(Totals(0, 0, 0, 1, buckets = 1), scan.totals)
+        assertEquals(1L, scan.months.getValue(YearMonth.parse("2026-01")).buckets)
+        assertTrue(technicalJson(listOf(scan)).contains("\"buckets\": 1"))
+    }
+
+    @Test fun associateIsOwnedByParentQueryButCountedInItsOwnMonth() = runTest {
+        val child = row("child", "2026-02-01T00:03:00Z").copy(queryAnchor = time("2026-01-31T23:00:00Z"))
+        val result = scanMetric(fake(History.PROVIDER) { range, _ ->
+            Page(if (range.start < window.start) listOf(child) else emptyList(), null)
+        }, metric, window)
+        assertEquals(Coverage.SUCCESS, result.status)
+        assertEquals(1L, result.totals.records)
+        assertEquals(0L, result.months.getValue(YearMonth.parse("2026-01")).records)
+        assertEquals(1L, result.months.getValue(YearMonth.parse("2026-02")).records)
+    }
+
     private fun fake(
         history: History = History.GRANTED,
         denied: Coverage? = null,

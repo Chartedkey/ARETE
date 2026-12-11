@@ -33,6 +33,7 @@ internal enum class SourceFilter(val label: String) {
 internal class LabModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("data-lab-v1", 0)
     val health = HealthAudit(application)
+    val samsung = SamsungAudit(application)
     val updates = UpdateClient(application)
     val installed = BuildConfig.VERSION_CODE.toLong()
     var start by mutableStateOf(prefs.getString("start", "2026-01-01").orEmpty())
@@ -43,6 +44,8 @@ internal class LabModel(application: Application) : AndroidViewModel(application
     var results by mutableStateOf<List<MetricResult>>(emptyList())
         private set
     var access by mutableStateOf<Access?>(null)
+        private set
+    var samsungAccess by mutableStateOf<Access?>(null)
         private set
     var scanWindow by mutableStateOf<AuditWindow?>(null)
         private set
@@ -67,6 +70,7 @@ internal class LabModel(application: Application) : AndroidViewModel(application
     var updating by mutableStateOf(false)
         private set
     var installing by mutableStateOf(false)
+    private var samsungAccessJob: Job? = null
     private var scanJob: Job? = null
     private var updateJob: Job? = null
     private val app = application
@@ -84,6 +88,16 @@ internal class LabModel(application: Application) : AndroidViewModel(application
                 throw cancelled
             } catch (_: Exception) {
                 null
+            }
+        }
+        samsungAccessJob?.cancel()
+        samsungAccessJob = viewModelScope.launch {
+            samsungAccess = try {
+                withContext(Dispatchers.IO) { samsung.access() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Access(History.PROVIDER, emptyMap(), "Не удалось проверить доступ Samsung Health.")
             }
         }
     }
@@ -117,7 +131,7 @@ internal class LabModel(application: Application) : AndroidViewModel(application
         val selection = filter
         prefs.edit().putString("start", start).putString("end", end).putString("zone", zone)
             .putString("filter", selection.name).apply()
-        val adapters = listOf(health, SamsungAudit)
+        val adapters = listOf(health, samsung)
         val work = adapters.flatMap { adapter ->
             adapter.metrics.filter { single == null || it.key == single.key }.map { adapter to it }
         }
@@ -132,8 +146,13 @@ internal class LabModel(application: Application) : AndroidViewModel(application
                     scanStatus = prefix
                     val row = try {
                         withContext(Dispatchers.IO) {
-                            scanMetric(adapter, metric, window, selection::matches) { month, total ->
-                                scanStatus = "$prefix · месяц $month/$total"
+                            if (metric.aggregate && selection != SourceFilter.ALL) {
+                                MetricResult(adapter.channel, metric, Coverage.UNAVAILABLE,
+                                    error = "Агрегат без разбивки по источникам. Выберите «Все источники».")
+                            } else {
+                                scanMetric(adapter, metric, window, selection::matches) { month, total ->
+                                    scanStatus = "$prefix · месяц $month/$total"
+                                }
                             }
                         }
                     } catch (cancelled: CancellationException) {
