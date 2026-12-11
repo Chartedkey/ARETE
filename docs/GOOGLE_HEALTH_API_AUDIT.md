@@ -1,0 +1,49 @@
+# ARETE Data Lab — Google Health API v4 / Fitbit Air
+Дата аудита: 2026-12-11. Статус: ручная проверка чтения через OAuth Playground завершена для перечисленных методов. Не production-интеграция, не исследование точности. Примеры структуры и технические наблюдения обезличены: нет пользовательских измерений, дат отдельных сессий, токенов, секретов, resource IDs, page tokens, raw JSON.
+## Авторизация
+Google Cloud Personal Mode, тестовый Web OAuth client, Google Health API enabled, OAuth Playground, offline consent, собственные credentials. Обмен authorization code на access token и фактические read-запросы HTTP 200 подтверждены без партнёрской заявки и OAuth verification в проверенной конфигурации. Это не доказательство бессрочного refresh, совместимости Android OAuth client, доступности для иных аккаунтов или коммерческого распространения. Проверить отдельно refresh, revoke, срок жизни, лимиты, Android OAuth/PKCE и допустимый redirect, безопасное хранение (Keystore; секрет Web client не в APK), инкрементальную синхронизацию. Не коммитить credentials, логи запросов, реальные данные. Ранее отображённые credentials следует отозвать/заменить локально до следующих тестов.
+Read-only scopes с префиксом https://www.googleapis.com/auth/googlehealth. и суффиксом .readonly: health_metrics_and_measurements, sleep, activity_and_fitness; settings для pairedDevices. Другие категории — только по необходимости; точный состав фактически выданного grant проверить при реализации.
+## Проверенные методы
+Base https://health.googleapis.com/v4/users/me/dataTypes/{id}/dataPoints — GET для list, pageSize, nextPageToken. Пагинация обязательна, не считать pageSize жёсткой гарантией количества: отдельные ответы оказались больше запрошенного. Не считать пустой объект ошибкой авторизации; отличать пустое, stale, unsupported, denied, retryable errors.
+| id | Наблюдение / поля | Статус |
+|---|---|---|
+| daily-heart-rate-variability | date, averageHeartRateVariabilityMilliseconds, nonRemHeartRateBeatsPerMinute, entropy; deep sleep RMSSD не подтверждён | 200, данные |
+| heart-rate-variability | sampleTime.physicalTime, utcOffset, civilTime, rootMeanSquareOfSuccessiveDifferencesMilliseconds, metadata.highFrequencyPower/lowFrequencyPower, device Fitbit Air, DERIVED | 200, пятиминутная сетка в проверенном отрезке внутри сна, не 24/7; SDNN и RR не наблюдались |
+| sleep | interval, summary.stagesSummary, minutesInSleepPeriod/Asleep/Awake/AfterWakeUp/ToFallAsleep, stages[].type/startTime/endTime/createTime/updateTime, shortAwakenings[], metadata.mainSleep/processed/stagesStatus, name, source | 200, полноценные гипнограммы; короткие пробуждения перекрывают стадии, не прибавлять автоматически |
+| heart-rate | beatsPerMinute (строка), sampleTime, Fitbit Air, PASSIVELY_MEASURED | 200, интервалы 1–3 с в коротком образце; не RR и не доказательство круглосуточного покрытия |
+| daily-resting-heart-rate | date, beatsPerMinute, dailyRestingHeartRateMetadata.calculationMethod WITH_SLEEP, DERIVED | 200 |
+| oxygen-saturation | percentage, sampleTime, Fitbit Air PASSIVELY_MEASURED | 200 исторические минутные точки с пропусками; запрос с filter oxygen_saturation.sample_time.physical_time >= нижняя дата дал пустой объект за свежий период. Причина отсутствия актуальных записей неизвестна |
+| daily-oxygen-saturation | date, averagePercentage, upperBoundPercentage, lowerBoundPercentage, standardDeviationPercentage | 200, наблюдалась импортированная сводка HEALTH_KIT, manufacturer Apple Inc., com.apple.health; собственная актуальная Fitbit не подтверждена; границы не min/max |
+| daily-respiratory-rate | date, breathsPerMinute, Fitbit Air DERIVED | 200 |
+| respiratory-rate-sleep-summary | sampleTime, fullSleepStats/lightSleepStats/deepSleepStats/remSleepStats: breathsPerMinute, standardDeviation, signalToNoise | 200, full/deep совпадали в двух образцах; смысл/единицы SNR и независимость статистик проверить |
+| daily-sleep-temperature-derivations | date, nightlyTemperatureCelsius, baselineTemperatureCelsius, relativeNightlyStddev30dCelsius, Fitbit Air DERIVED | 200, расчётная ночная температура, не core body temperature; не raw sensor series |
+| steps | count (строка), interval, Fitbit Air PASSIVELY_MEASURED | 200, минутные интервалы, явные нули и пропуски |
+| active-energy-burned | kcal, interval, Fitbit Air DERIVED | 200, минутные интервалы, явные нули |
+| total-calories | list -> 400 UNSUPPORTED_DATA_TYPE_ACTION, разрешены rollup/dailyRollup | POST dailyRollUp 200, kcalSum по гражданским суткам, семейство google-wearables, не доказательство конкретной модели |
+| basal-metabolic-rate | list -> 400 INVALID_PARENT_DATA_TYPE_COLLECTION | неподдерживаемый проверенный ID; не утверждать отсутствие альтернатив |
+| daily-vo2-max | date, vo2Max, cardioFitnessLevel, vo2MaxCovariance, FITBIT DERIVED | 200, модель устройства отсутствует; повторяющаяся оценка не новое измерение |
+| vo2-max | sampleTime, vo2Max | 200, наблюдались HEALTH_KIT, не Fitbit |
+| run-vo2-max | {} | 200, записей нет в проверенном запросе |
+| exercise | name, interval, displayName, exerciseType, exerciseEvents START/PAUSE/STOP, activeDuration, metricsSummary.caloriesKcal/averageHeartRateBeatsPerMinute/heartRateZoneDurations/activeZoneMinutes, createTime/updateTime, Fitbit Air ACTIVELY_MEASURED | 200, силовые сессии, подходы/повторы/вес не наблюдались; zone durations могут включать паузу |
+| active-minutes | interval, activeMinutesByActivityLevel[].activeMinutes/activityLevel | 200, минутные записи, Fitbit Air DERIVED |
+| active-zone-minutes | interval, heartRateZone (например FAT_BURN), activeZoneMinutes | 200, минутные записи, отдельно от elapsed duration |
+| daily-heart-rate-zones | date, heartRateZones[].heartRateZoneType/minBeatsPerMinute/maxBeatsPerMinute | 200, FITBIT DERIVED, модель не указана; не лабораторные зоны |
+| activity-level | interval, activityLevelType, Fitbit Air DERIVED | 200, поминутная классификация |
+| sedentary-period | interval, FITBIT DERIVED | 200, периоды, не выводить из отсутствия шагов |
+| distance | interval, millimeters (строка), Fitbit Air | 200, обнаружены перекрывающиеся записи DERIVED/PASSIVELY_MEASURED, не суммировать |
+## Агрегация
+POST https://health.googleapis.com/v4/users/me/dataTypes/total-calories/dataPoints:dailyRollUp (операция чтения). Body: range.start/end = civil date {date:{year,month,day},time:{}}, windowSizeDays:1, dataSourceFamily:"users/me/dataSourceFamilies/google-wearables". Ответ rollupDataPoints[].civilStartTime/civilEndTime/totalCalories.kcalSum. В тесте три последовательных суточных интервала. Не складывать total и active. Не считать оценки точным расходом энергии. Проверить семантику границ и timezone.
+## Диагностика устройства
+GET https://health.googleapis.com/v4/users/me/pairedDevices — 200. pairedDevices[].deviceVersion, deviceType, batteryStatus, batteryLevel, lastSyncTime, features[], name (содержит идентификатор, не публиковать). Наблюдались TRACKER, Fitbit Air, заряд в процентах и статус Low, время последней синхронизации с мобильным приложением. Использовать для диагностики свежести и источников, а не Recovery Score. Флаги SPO2, NIGHTTIME_OXYGEN_SATURATION, ESTIMATED_OXYGEN_VARIATION, INTERNAL_DEVICE_TEMPERATURE, HEART_RATE, SLEEP, SMART_SLEEP, ACTIVITY и sync-related capabilities не равны подтверждению наличия записей/эндпоинта. BLOOD_PRESSURE_ASSESSMENT, INSULIN_RESISTANCE, GPS, LIVE_DATA и прочие флаги не доказывают доступ к измерению давления, инсулинорезистентности, встроенному GPS или live stream. Не обещать функции без отдельного контракта и практической проверки.
+## Требования к адаптеру
+- Раздельно канал API, origin platform/app, manufacturer/model, recordingMethod, dataSourceFamily, оригинальная единица, физическое время UTC и исходные offsets/civil date, интервал, дата сводки, версия/updated time, локальный ID и исходный resource name (при наличии). Не считать пустые protobuf поля временем неизвестным без учёта схемы. Хранить исходное и нормализованное отдельно, null != 0.
+- Одинаковые показатели из Apple Health через Google и прямого Health Auto Export не суммировать; provider aggregate не записывать как raw и не атрибутировать конкретному устройству без доказательств. При отсутствующем resource name — устойчивый составной ключ с origin/time/method/type и учётом обновлений, не только время. Повторный импорт идемпотентен; поздние изменения и удаления проверять; конфликтующие источники хранить отдельно.
+- Приоритеты по метрике выбирает пользователь. Fitbit Air кандидат для HRV, HR, RHR, сна, дыхания, температуры, активности. Свежий SpO2 Fitbit не подтверждён; Apple Health кандидат. Garmin/COROS спортивные роли оценить после практического аудита. Никаких автоматических замен лабораторных зон.
+- Не смешивать RMSSD/SDNN, HF/LF без проверки единиц; LF/HF не простой симпатовагальный баланс. Сопоставление HRV со стадиями только при известном окне/покрытии. Не выводить стресс, диагнозы или recovery из непроверенных формул.
+- Синхронизация: page token как opaque cursor, ограниченный период, backoff/retry, кэш, проверка freshness отдельно для каждой метрики; агрегаты пересчитывать после уточнений. Локальная диагностика без секретов, минимальные scopes. Проверить производительность и реальные квоты. Не публиковать raw personal data.
+## Ссылки
+- https://developers.google.com/health
+- https://developers.google.com/health/codelabs/make-your-first-api-call-using-oauth2-playground
+- https://developers.google.com/health/reference/rest/v4/users.pairedDevices
+## Следующий этап
+Samsung Health Data SDK (dev read mode) + Health Connect в отдельном read-only Android Data Lab, затем Garmin, COROS, Apple Health. Доступ Android-клиента Google, долгосрочный refresh и автоматическая синхронизация пока не проверены.
