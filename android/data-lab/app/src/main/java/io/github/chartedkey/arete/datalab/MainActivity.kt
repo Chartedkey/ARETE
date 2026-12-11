@@ -96,6 +96,7 @@ private fun Lab(model: LabModel, activity: MainActivity) {
                     else -> "Health Connect недоступен на этом устройстве."
                 }
                 Text(status)
+                Text("Android API ${android.os.Build.VERSION.SDK_INT} · клиент 1.1.0")
                 if (model.health.providerStatus == HealthConnectClient.SDK_AVAILABLE) {
                     OutlinedButton(enabled = !model.scanning && !model.installing, onClick = {
                         scope.launch {
@@ -286,6 +287,8 @@ private fun Lab(model: LabModel, activity: MainActivity) {
                         Text("${observation.start} (смещение ${observation.startOffset ?: "неизвестно"})" +
                             (observation.end?.let { " — $it (смещение ${observation.endOffset ?: "неизвестно"})" } ?: "") +
                             "\n${observation.preview}")
+                        observation.lastModified?.let { Text("Изменено в UTC: $it") }
+                        observation.recordingMethod?.let { Text("Метод записи по данным Health Connect: $it") }
                     }
                 }
             }

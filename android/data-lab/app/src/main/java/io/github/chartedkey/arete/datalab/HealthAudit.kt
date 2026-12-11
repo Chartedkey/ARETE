@@ -101,7 +101,8 @@ private fun Record.observation(
     val watch8 = category == DeviceCategory.WATCH &&
         (model.equals("Galaxy Watch8", true) || model.equals("Galaxy Watch8 Classic", true))
     return Observation(metadata.id, start, end, offset, endOffset,
-        Origin(app, category, pkg, model, watch8), samples, elements, preview)
+        Origin(app, category, pkg, model, watch8), samples, elements, preview,
+        metadata.lastModifiedTime, metadata.recordingMethod)
 }
 
 private val healthTypes = listOf(

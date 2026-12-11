@@ -213,6 +213,8 @@ internal class UpdateClient(private val context: Context) {
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 12_000
                 connection.readTimeout = 12_000
+                connection.setRequestProperty("User-Agent", "ARETE-Data-Lab-Updater/1")
+                connection.setRequestProperty("Accept-Encoding", "identity")
                 connection.setRequestProperty("Accept", if (uri.host == "api.github.com") {
                     "application/vnd.github+json"
                 } else "application/octet-stream")

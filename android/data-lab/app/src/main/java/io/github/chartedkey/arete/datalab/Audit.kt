@@ -83,7 +83,9 @@ internal data class Observation(
     val origin: Origin,
     val samples: List<Instant> = emptyList(),
     val elements: Int = 0,
-    val preview: String = ""
+    val preview: String = "",
+    val lastModified: Instant? = null,
+    val recordingMethod: Int? = null
 ) {
     fun overlaps(window: AuditWindow) = if (end == null) window.contains(start)
     else start < end && start < window.end && end > window.start
