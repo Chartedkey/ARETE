@@ -203,7 +203,10 @@ private fun Lab(model: LabModel, activity: MainActivity) {
                                 Button(enabled = !model.updating, onClick = model::download) { Text("Загрузить") }
                             } else {
                                 Button(enabled = !model.updating && !model.scanning && !model.exporting && !model.installing,
-                                    onClick = {
+                                    onClick = install@{
+                                        if (model.scanning || model.exporting || model.installing || model.updating) {
+                                            return@install
+                                        }
                                         try {
                                             if (!activity.packageManager.canRequestPackageInstalls()) {
                                                 permissionSettings.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
