@@ -1,0 +1,20 @@
+# COROS MCP — практический аудит
+
+Проверено через авторизованный COROS MCP в ChatGPT. Прямой OAuth/MCP из ARETE Android ещё не проверен. Не публиковать персональные измерения, FIT, координаты, идентификаторы и токены.
+
+## Подтверждённые операции
+- querySleepHrv: фирменное ночное среднее, baseline, normal range, оценка и точки timestamp/timezone/hrv/status/confidence. Интервалы нерегулярные; некоторые точки вне главного окна сна. Шкала confidence, единицы timezone и методика HRV требуют проверки. Не рассчитывать фирменное среднее самостоятельно из всех точек.
+- querySleepOverview: score, main sleep asleep/period, awake duration/count (>5 min), ratios, main sleep and nap windows; дата пробуждения. Специализированный запрос предпочтительнее queryDailyHealthData, который в одном случае показал только nap в сводке сна. Гипнограмма не получена.
+- queryDailyHealthData, queryAvgHeartRate, queryRestingHeartRate: дневные сводки HR min/max/avg, RHR, sleep HR, шаги, калории, exercise duration; суточный временной ряд HR не получен. Не считать калории общим расходом без проверки семантики.
+- queryStressTimeSeries: обычно 300 секунд, пропуски; stress, score, timestamp, timezone. stressHr и stressHrv во всех точках проверенного дня нулевые, не подтверждены как измерения.
+- queryHealthCheckTimeSeries: доступен, полных записей в проверенных периодах нет; SpO2/дыхание не подтверждены фактическими значениями.
+- queryRecoveryStatus, queryTrainingLoadAssessment, queryFitnessAssessmentOverview: recovery percent/level/time, кратко- и долгосрочная нагрузка, ratio, VO2max, running level, threshold pace, прогнозы.
+- querySportRecords: история, sportType, duration, distance/sets; фильтры по периоду; полный backfill и лимиты проверить.
+- getActivityDetail, queryActivityLapData: беговой темп/effort pace, HR, cadence, power, stride, elevation, TE, load, focus, subjective effort; круги с ground contact time, vertical oscillation/ratio. Некоторые дополнительные поля нулевые. Силовые: названия, вес, повторения, work/rest, HR, calories. В одном массиве отдельные подходы и агрегаты по упражнению; исключать двойной счёт, проверить единицы и временную семантику.
+- downloadActivityFitFiles: скачаны оригинальные беговой и силовой FIT. Собственный бинарный разбор подтвердил record/lap/session, беговые данные с интервалом 1 сек и небольшой долей отсутствующих значений, developer field Effort Pace (m/s); силовые record HR с разрывами и set active/rest, reps, weight, exercise category/subtype. Не считать все поля заполненными. Полную валидацию FIT SDK, единиц, sentinel values и совпадения с правками в приложении выполнить при реализации.
+- queryWorkoutLibrary: список силовых шаблонов доступен. queryWorkoutDetails для силового шаблона вернул только частичную структуру и editable=false. Создание/изменение силовых шаблонов не поддержано текущими MCP methods. Создание/редактирование беговых, велосипедных и trail шаблонов и расписания предусмотрено контрактом, фактические write операции не выполнялись.
+
+## Архитектура и ограничения
+Официальная self-service интеграция через https://mcp.coros.com/mcp и OAuth 2.0 без partner approval; приложение самостоятельно авторизуется, polling, нет webhook. Не полагаться на ChatGPT в runtime. Официальное описание: https://support.coros.com/hc/en-us/articles/53181619102996-Build-on-COROS-MCP . Partner API отдельно: https://support.coros.com/hc/en-us/articles/53181766856724-Partner-API-Access . Не считать набор инструментов ChatGPT гарантированно идентичным прямому MCP; провести discovery, OAuth, token lifecycle и реальные read проверки в ARETE. Проверить ограничения частоты, глубину истории, signed FIT downloads, хранение токенов, повторные импорты и дедупликацию. Не обещать background sync до испытания Android. Никаких записей в пользовательский календарь в этом аудите не делалось.
+
+Основной аудит завершён по доступным данным; дальнейший практический этап — Watch Lab, прямые интеграции проверять отдельно. Выбор источника метрик после сравнительного ношения, не по количеству полей.
