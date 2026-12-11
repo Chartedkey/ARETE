@@ -39,16 +39,20 @@ jobs:
           distribution: temurin
           java-version: '17'
       - run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;35.0.1'
-      - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
-      - if: github.event_name == 'workflow_dispatch'
+      - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
+      - name: Validate release metadata generator
         env:
           REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           version=$(sed -n 's/^versionName=//p' version.properties)
-          [[ "$REQUESTED_TAG" =~ ^data-lab-v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
-          test "$REQUESTED_TAG" = "data-lab-v$version"
-          ./gradlew --no-daemon :app:assembleRelease
+          export REQUESTED_TAG="${REQUESTED_TAG:-data-lab-v$version}"
+          export RELEASE_NOTES="CI metadata validation"
+          fixture=$(mktemp -d "$RUNNER_TEMP/data-lab-manifest.XXXXXXXX")
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$fixture/arete-data-lab.apk"
+          printf '[[]]' > "$fixture/releases.json"
+          python3 scripts/release.py "$fixture"
+          (cd "$fixture" && sha256sum -c arete-data-lab.apk.sha256)
       - if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -109,6 +113,12 @@ jobs:
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/$REQUESTED_TAG" >/dev/null; then
+            echo "Refusing to publish using an existing tag"
+            exit 1
+          else
+            test "$?" -eq 2
+          fi
           gh api --paginate --slurp 'repos/Chartedkey/ARETE/releases?per_page=100' > dist/releases.json
           python3 android/data-lab/scripts/release.py dist
           gh release create "$REQUESTED_TAG" --repo Chartedkey/ARETE --target "$GITHUB_SHA" \

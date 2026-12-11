@@ -20,7 +20,7 @@ def main():
     aapt = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0/aapt2"
     badging = subprocess.check_output([aapt, "dump", "badging", apk], text=True)
     package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging, re.M)
-    minimum = re.search(r"^sdkVersion:'(\d+)'", badging, re.M)
+    minimum = re.search(r"^(?:minSdkVersion|sdkVersion):'(\d+)'", badging, re.M)
     if not package or not minimum or package[1] != PACKAGE or int(minimum[1]) != 28:
         raise SystemExit("Unexpected APK package or min SDK")
     code, name = int(package[2]), package[3]
