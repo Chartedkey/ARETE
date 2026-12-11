@@ -28,7 +28,7 @@ internal interface SensorObserver {
 }
 
 internal interface SensorHandle {
-    suspend fun flush() {}
+    suspend fun flush(trace: SdkFlushTrace) {}
     suspend fun close()
 }
 

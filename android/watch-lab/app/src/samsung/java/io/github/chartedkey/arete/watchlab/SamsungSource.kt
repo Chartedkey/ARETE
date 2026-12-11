@@ -52,42 +52,51 @@ internal class SamsungSource(private val context: Context) : SensorSource {
             }
             val assigned = connection.service.getHealthTracker(HealthTrackerType.HEART_RATE_CONTINUOUS)
             tracker = assigned
-            val flush = CompletableDeferred<Unit>()
+            val flush = SdkFlush({ now().elapsed })
+            val callbackGate = SensorCallbackGate()
+            val reportedAfterRelease = AtomicBoolean()
             assigned.setEventListener(object : HealthTracker.TrackerEventListener {
                 override fun onDataReceived(data: List<DataPoint>) {
                     val receipt = now()
-                    try {
-                        observer.points(data.map { point ->
-                            Point(point.timestamp, "sdk_timestamp_ms", point.getValue(HeartRateSet.HEART_RATE),
-                                point.getValue(HeartRateSet.HEART_RATE_STATUS),
-                                point.getValue(HeartRateSet.IBI_LIST)?.toList(),
-                                point.getValue(HeartRateSet.IBI_STATUS_LIST)?.toList())
-                        }, receipt)
-                    } catch (error: Exception) {
-                        observer.failure("samsung_callback_error", error)
+                    val accepted = callbackGate.deliver {
+                        try {
+                            flush.delivered(receipt.elapsed, data.size)
+                            observer.points(data.map { point ->
+                                Point(point.timestamp, "sdk_timestamp_ms", point.getValue(HeartRateSet.HEART_RATE),
+                                    point.getValue(HeartRateSet.HEART_RATE_STATUS),
+                                    point.getValue(HeartRateSet.IBI_LIST)?.toList(),
+                                    point.getValue(HeartRateSet.IBI_STATUS_LIST)?.toList())
+                            }, receipt)
+                        } catch (error: Exception) {
+                            observer.failure("samsung_callback_error", error)
+                        }
+                    }
+                    if (!accepted && reportedAfterRelease.compareAndSet(false, true)) {
+                        observer.event("samsung_data_callback_after_release")
                     }
                 }
 
-                override fun onFlushCompleted() { flush.complete(Unit) }
+                override fun onFlushCompleted() { callbackGate.deliver { flush.completed() } }
 
                 override fun onError(error: HealthTracker.TrackerError) {
-                    observer.failure(when (error) {
-                        HealthTracker.TrackerError.SDK_POLICY_ERROR -> "samsung_sdk_policy"
-                        HealthTracker.TrackerError.PERMISSION_ERROR -> "samsung_permission_error"
-                    })
+                    callbackGate.deliver {
+                        observer.failure(when (error) {
+                            HealthTracker.TrackerError.SDK_POLICY_ERROR -> "samsung_sdk_policy"
+                            HealthTracker.TrackerError.PERMISSION_ERROR -> "samsung_permission_error"
+                        })
+                    }
                 }
             })
             return object : SensorHandle {
-                override suspend fun flush() {
-                    if (assigned.flush()) {
-                        if (withTimeoutOrNull(4_000) { flush.await(); true } != true) {
-                            observer.event("sensor_flush_timeout")
-                        }
-                    } else observer.event("sensor_flush_unavailable")
-                }
+                override suspend fun flush(trace: SdkFlushTrace) = flush.run(trace, assigned::flush)
 
                 override suspend fun close() {
-                    try { assigned.unsetEventListener() } finally { connection.close() }
+                    try {
+                        try { assigned.unsetEventListener() } finally { connection.close() }
+                    } finally {
+                        // Accept callbacks already entering the adapter until listener release returns.
+                        callbackGate.seal()
+                    }
                 }
             }
         } catch (error: Throwable) {

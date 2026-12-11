@@ -37,7 +37,10 @@ internal class DiagnosticArchive(private val journal: Journal, private val diagn
     }
 
     private fun diagnostic(directory: File, manifest: JSONObject, summary: JSONObject, folder: File?): File {
-        val records = diagnostics.snapshot()
+        val sessionId = folder?.name
+        val records = diagnostics.snapshot().filter { line ->
+            sessionId == null || JSONObject(line).optString("sessionId") == sessionId
+        }
         val errors = records.asReversed().asSequence().map(::JSONObject)
             .filter { it.optString("severity") == "ERROR" }.take(100).toList().asReversed()
         val errorsJson = JSONObject().put("recentErrors", JSONArray(errors))

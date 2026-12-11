@@ -118,6 +118,7 @@ internal class Journal(private val root: File) {
         }
         save(folder, meta.put("status", SessionState.INTERRUPTED.name).put("reason", "process_interrupted")
             .put("recoveredUtc", Instant.now().toString()).put("counts", counts)
+            .put("finalizationState", if (meta.has("finalizationState")) "INTERRUPTED" else null)
             .put("durationMs", lastElapsed?.minus(meta.getLong("startedElapsedMs"))?.coerceAtLeast(0)
                 ?: JSONObject.NULL).put("countsMayExcludeUnflushed", true))
         folder.name

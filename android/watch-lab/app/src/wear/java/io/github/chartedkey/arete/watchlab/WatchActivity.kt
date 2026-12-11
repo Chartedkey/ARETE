@@ -155,8 +155,11 @@ class WatchActivity : ComponentActivity() {
                 item { CenterText(status.battery?.let { "Заряд $it%" } ?: "Заряд не сообщён") }
             }
             if (status.active) {
-                item { CenterText("Запись продолжает служба при выключенном экране") }
                 item {
+                    CenterText(if (status.finalizing) "Приём хвоста и сохранение" else
+                        "Запись продолжает служба при выключенном экране")
+                }
+                if (!status.finalizing) item {
                     Action("СТОП", true) {
                         startService(Intent(this@WatchActivity, RecordingService::class.java).setAction(RecordingService.ACTION_STOP))
                     }

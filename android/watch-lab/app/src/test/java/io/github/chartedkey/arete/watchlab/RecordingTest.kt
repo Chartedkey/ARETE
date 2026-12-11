@@ -112,4 +112,27 @@ class RecordingTest {
         assertEquals(List(5) { "null" }, fields.subList(3, 8))
         assertEquals("false", fields[12])
     }
+
+    @Test fun diagnosticsIncludeSelectedSessionEventsAndQualityWithoutRaw() = kotlinx.coroutines.runBlocking {
+        val store = Journal(folder.newFolder())
+        val scope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+        try {
+            val diagnostics = Diagnostics(scope, store.diagnostics) { receipt }
+            val selected = store.start(Source.SAMSUNG, receipt)
+            val another = store.start(Source.SAMSUNG, receipt)
+            store.saveQuality(selected, JSONObject().put("buckets", org.json.JSONArray()))
+            diagnostics.emit("sdk_flush_callback", "sdk_flush", selected.name)
+            diagnostics.emit("unrelated_session", "sdk_flush", another.name)
+            diagnostics.flush()
+            val archive = DiagnosticArchive(store, diagnostics).create(JSONObject(), selected, false).single()
+            ZipFile(archive).use { zip ->
+                val log = zip.getInputStream(zip.getEntry("events.jsonl")).bufferedReader().readText()
+                assertTrue(log.contains("sdk_flush_callback"))
+                assertFalse(log.contains("unrelated_session"))
+                assertNotNull(zip.getEntry("quality_5m.json"))
+                assertNull(zip.getEntry("measurements.jsonl"))
+            }
+        } finally { scope.cancel() }
+    }
+
 }
