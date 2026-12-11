@@ -1,0 +1,29 @@
+name: Watch Lab
+on:
+  pull_request:
+    paths:
+      - 'android/watch-lab/**'
+      - '.github/workflows/watch-lab.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: android/watch-lab
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+      - name: Build and verify standard Wear OS and companion
+        run: |
+          ./gradlew --no-daemon :app:assembleWearDebug :app:assemblePhoneDebug \
+            :app:testWearDebugUnitTest :app:testPhoneDebugUnitTest :app:lintWearDebug :app:lintPhoneDebug
