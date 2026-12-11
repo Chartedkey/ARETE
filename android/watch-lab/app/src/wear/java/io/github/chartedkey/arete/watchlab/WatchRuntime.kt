@@ -29,6 +29,7 @@ internal class WatchRuntime(private val context: Context) {
     val health = WearServicesSource(context)
     val recovering = scope.async {
         try {
+            journal.clearAbandonedExports()
             journal.recover().forEach { diagnostics.emit("interrupted_recovered", "storage", it) }
             val manager = context.getSystemService(ActivityManager::class.java)
             val exit = manager.getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull()

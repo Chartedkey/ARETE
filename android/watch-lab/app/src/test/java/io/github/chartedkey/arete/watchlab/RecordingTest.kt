@@ -87,7 +87,7 @@ class RecordingTest {
             store.append(session, listOf(point(1234, listOf(801), listOf(0)).json(receipt, 1, Source.SAMSUNG, 1, 0)))
             store.save(session, store.read(session).put("status", "COMPLETED"))
             val export = DiagnosticArchive(store, diag)
-            val file = export.create(JSONObject().put("schemaVersion", 1), session, false)
+            val file = export.create(JSONObject().put("schemaVersion", 1), session, false).single()
             assertEquals(file.nameWithoutExtension, file.sha256())
             ZipFile(file).use { zip ->
                 assertNull(zip.getEntry("measurements.jsonl"))
@@ -100,7 +100,7 @@ class RecordingTest {
                         .joinToString("") { "%02x".format(it) })
                 }
             }
-            ZipFile(export.create(JSONObject(), session, true)).use { zip ->
+            ZipFile(export.create(JSONObject(), session, true).single()).use { zip ->
                 assertNotNull(zip.getEntry("measurements.jsonl"))
             }
         } finally { scope.cancel() }

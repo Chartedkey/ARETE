@@ -32,24 +32,28 @@ internal class Recorder(
     private val clock: () -> Receipt,
     private val power: () -> Battery,
     private val permissionGranted: () -> Boolean,
-    private val report: (RecordingStatus) -> Unit
+    private val report: (RecordingStatus) -> Unit,
+    private val watchScreen: (((Boolean) -> Unit) -> AutoCloseable)? = null
 ) {
     private data class Batch(val points: List<Point>, val receipt: Receipt)
-    private data class Stop(val code: String, val error: Throwable? = null)
+    private data class Stop(val code: String, val observed: Receipt, val error: Throwable? = null)
     private val queue = Channel<Batch>(16)
     private val highWater = AtomicInteger()
     private val pending = AtomicInteger()
     private val dropped = AtomicLong()
     private val stops = CompletableDeferred<Stop>()
 
-    fun stop(code: String = "user_stop") { stops.complete(Stop(code)) }
+    fun stop(code: String = "user_stop") { stops.complete(Stop(code, clock())) }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    suspend fun record(selected: Source, durationMs: Long): Unit = withContext(Dispatchers.IO) {
+    suspend fun record(selected: Source, plan: RecordingPlan): Unit = withContext(Dispatchers.IO) {
         val began = clock()
-        val folder = journal.start(selected, began)
+        val window = RecordingWindow(began, plan)
+        val folder = journal.start(selected, began, window.planMetadata())
         val meta = journal.read(folder)
         val stats = SessionStats(selected)
+        val quality = Quality(window, selected)
+        var screenSubscription: AutoCloseable? = null
         val rows = ArrayList<JSONObject>()
         var handle: SensorHandle? = null
         var batchNo = 0L
@@ -57,8 +61,11 @@ internal class Recorder(
         var lastBattery = began.elapsed
         var lastReport = began.elapsed - 1_000
         var lastStats = began.elapsed
-        var reason = Stop("process_interrupted")
+        var lastPermissionCheck = began.elapsed
+        var reason = Stop("process_interrupted", began)
         var battery = power()
+        val screens = ScreenTimeline(began.elapsed, battery.screen)
+        var flushForOffscreenBatch = false
         val lastOffBody = AtomicInteger(-1)
         var storageHealthy = true
         var flushes = 0L
@@ -66,6 +73,8 @@ internal class Recorder(
         var durableRows = 0L
 
         fun counters() = stats.json().put("droppedBeforeWrite", dropped.get())
+            .put("storedRows", stats.received).put("validWithinWindowHr", quality.validCounts().first)
+            .put("validWithinWindowIbi", quality.validCounts().second)
             .put("queueHighWaterBatches", highWater.get()).put("checkpointElapsedMs", lastSaved)
             .put("durableRows", durableRows).put("flushes", flushes).put("maxFlushLatencyMs", maxFlushMs)
         fun event(code: String, fields: JSONObject? = null, error: Throwable? = null, warning: Boolean = false) =
@@ -74,7 +83,7 @@ internal class Recorder(
         fun checkpoint() {
             if (rows.isEmpty()) return
             val start = clock().elapsed
-            journal.requireSpace()
+            journal.checkpointSpace()
             journal.append(folder, rows)
             durableRows += rows.size
             rows.clear()
@@ -88,21 +97,27 @@ internal class Recorder(
                 warning = latency >= 750)
         }
 
-        fun consume(batch: Batch) {
+        fun consume(batch: Batch, end: Long) {
             pending.decrementAndGet()
             val index = ++batchNo
+            flushForOffscreenBatch = flushForOffscreenBatch ||
+                (batch.points.size > 1 && screens.at(batch.receipt.elapsed) == ScreenState.OFF)
             batch.points.forEachIndexed { pointIndex, point ->
                 if (selected == Source.SAMSUNG) {
                     if (point.hrStatus == -3 && lastOffBody.getAndSet(1) != 1) event("off_body")
                     if (point.hrStatus == 1 && lastOffBody.getAndSet(0) == 1) event("on_body")
                 }
-                if (stats.accept(point)) rows += point.json(batch.receipt, stats.rows, selected, index, pointIndex)
+                val duplicate = !stats.accept(point)
+                val timing = window.classify(point, batch.receipt, end, screens)
+                quality.add(point, timing, batch.receipt, index, batch.points.size, duplicate)
+                rows += timing.writeTo(point.json(batch.receipt, stats.received, selected, index, pointIndex))
+                    .put("batchSize", batch.points.size).put("exactDuplicate", duplicate)
             }
         }
 
         fun publish(active: Boolean, label: String) {
             report(RecordingStatus(active, selected, clock().elapsed - began.elapsed,
-                stats.received + dropped.get(), stats.validHr, stats.validIbi, dropped.get(), label, battery.percent))
+                stats.received + dropped.get(), quality.validCounts().first, quality.validCounts().second, dropped.get(), label, battery.percent))
         }
 
         val observer = object : SensorObserver {
@@ -127,12 +142,22 @@ internal class Recorder(
                 diagnostics.emit(code, "sensor", folder.name)
             }
             override fun failure(code: String, error: Throwable?) {
-                stops.complete(Stop(code, error ?: SensorFailure(code)))
+                stops.complete(Stop(code, clock(), error ?: SensorFailure(code)))
             }
         }
 
+        fun markScreen(on: Boolean) {
+            val time = clock()
+            if (screens.observe(time.elapsed, on)) event("screen_changed", JSONObject().put("screenOn", on)
+                .put("observedElapsedMs", time.elapsed))
+        }
+
+        suspend fun pendingStop(): Stop? = if (stops.isCompleted) stops.await() else null
+        fun boundStop(stop: Stop): Stop =
+            if (stop.code == "user_stop" && stop.observed.elapsed >= window.plannedEnd) Stop("duration_reached", stop.observed) else stop
+
         try {
-            event("recording_requested", JSONObject().put("source", selected.name))
+            event("recording_requested", window.planMetadata().put("source", selected.name))
             appendBattery(folder, battery, began, false, 0, "start")
             val initialReason = when {
                 !permissionGranted() -> "body_permission_denied"
@@ -141,26 +166,43 @@ internal class Recorder(
                 else -> null
             }
             if (initialReason != null) {
-                reason = Stop(initialReason)
+                reason = Stop(initialReason, clock())
             } else {
                 publish(true, "Подключение датчика")
+                screenSubscription = watchScreen?.invoke(::markScreen)
                 withContext(Dispatchers.Main.immediate) { handle = source.start(observer) }
                 event("sensor_connected")
-                var lastScreen = battery.screen
                 while (true) {
                     val time = clock()
-                    val age = time.elapsed - began.elapsed
-                    if (age >= durationMs) { reason = Stop("duration_reached"); break }
-                    if (!permissionGranted()) { reason = Stop("permission_revoked"); break }
+                    val requested = pendingStop()
+                    if (requested != null) { reason = boundStop(requested); break }
+                    if (window.elapsedDeadlineReached(time.elapsed)) { reason = Stop("duration_reached", time); break }
+                    if (time.elapsed - lastPermissionCheck >= 15_000) {
+                        lastPermissionCheck = time.elapsed
+                        if (!permissionGranted()) { reason = Stop("permission_revoked", time); break }
+                    }
                     val result = select<Stop?> {
-                        stops.onAwait { it }
-                        queue.onReceive { consume(it); null }
-                        onTimeout(minOf(15_000L, durationMs - age)) { null }
+                        stops.onAwait { boundStop(it) }
+                        queue.onReceive { batch ->
+                            val current = clock()
+                            val stop = pendingStop()
+                            val end = minOf(window.plannedEnd, stop?.observed?.elapsed ?: Long.MAX_VALUE)
+                            consume(batch, end)
+                            when {
+                                stop != null -> boundStop(stop)
+                                window.elapsedDeadlineReached(current.elapsed) -> Stop("duration_reached", current)
+                                else -> null
+                            }
+                        }
+                        onTimeout(minOf(15_000L, window.plannedEnd - time.elapsed)) { null }
                     }
                     if (result != null) { reason = result; break }
                     val elapsed = clock().elapsed
-                    if (rows.size >= 64 || elapsed - lastSaved >= 15_000) {
-                        try { checkpoint() } catch (error: Exception) {
+                    if (rows.size >= 64 || elapsed - lastSaved >= 15_000 || flushForOffscreenBatch) {
+                        try {
+                            checkpoint()
+                            flushForOffscreenBatch = false
+                        } catch (error: Exception) {
                             storageHealthy = false
                             throw SensorFailure(if (error is StorageLimit) "storage_limit" else "checkpoint_error", error)
                         }
@@ -174,14 +216,11 @@ internal class Recorder(
                         event("callback_stats", counters())
                         lastStats = elapsed
                         val current = power()
-                        if (current.screen != lastScreen) {
-                            event("screen_changed", JSONObject().put("screenOn", current.screen))
-                            lastScreen = current.screen
-                        }
+                        markScreen(current.screen)
                         if (current.percent?.let { it <= 15 } == true && current.charging != true) {
-                            reason = Stop("battery_limit"); break
+                            reason = boundStop(Stop("battery_limit", clock())); break
                         }
-                        if (current.thermal?.let { it >= 4 } == true) { reason = Stop("thermal_limit"); break }
+                        if (current.thermal?.let { it >= 4 } == true) { reason = boundStop(Stop("thermal_limit", clock())); break }
                         battery = current
                     }
                     if (elapsed - lastBattery >= 5 * 60_000) {
@@ -191,13 +230,13 @@ internal class Recorder(
                 }
             }
         } catch (_: CancellationException) {
-            reason = Stop("service_interrupted")
+            reason = Stop("service_interrupted", clock())
         } catch (failure: SecurityException) {
-            reason = Stop("permission_error", failure)
+            reason = Stop("permission_error", clock(), failure)
         } catch (failure: StorageLimit) {
-            reason = Stop("storage_limit", failure)
+            reason = Stop("storage_limit", clock(), failure)
         } catch (failure: Exception) {
-            reason = Stop((failure as? SensorFailure)?.code ?: "recording_error", failure)
+            reason = Stop((failure as? SensorFailure)?.code ?: "recording_error", clock(), failure)
         } finally {
             withContext(NonCancellable) {
                 val completed = reason.code in setOf("user_stop", "duration_reached")
@@ -215,8 +254,10 @@ internal class Recorder(
                         event("sensor_release_failed", error = error)
                     }
                 }
+                val effectiveEnd = minOf(window.plannedEnd, reason.observed.elapsed)
                 queue.close()
-                while (true) consume(queue.tryReceive().getOrNull() ?: break)
+                while (true) consume(queue.tryReceive().getOrNull() ?: break, effectiveEnd)
+                runCatching { screenSubscription?.close() }.onFailure { event("screen_listener_release_failed", error = it) }
                 try {
                     if (storageHealthy) checkpoint() else finalError = true
                 } catch (error: Exception) {
@@ -240,7 +281,17 @@ internal class Recorder(
                     event("battery_log_failed", error = error)
                 }
                 try {
+                    if (rows.isEmpty()) journal.saveQuality(folder, quality.json()
+                        .put("screenSegments", screens.segments(began.elapsed, effectiveEnd))
+                        .put("screenSegmentsBasis", "observed Android interactive transitions, not display illumination"))
                     journal.save(folder, meta.put("counts", counters())
+                        .put("effectiveEndElapsedMs", effectiveEnd)
+                        .put("effectiveEndUtcFromStart", window.utcAt(effectiveEnd).toString())
+                        .put("stopObservedElapsedMs", reason.observed.elapsed)
+                        .put("stopObservedUtc", reason.observed.utc.toString())
+                        .put("deadlineObservationDelayMs", if (reason.code == "duration_reached")
+                            (reason.observed.elapsed - window.plannedEnd).coerceAtLeast(0) else JSONObject.NULL)
+                        .put("finalizationDelayMs", (ended.elapsed - reason.observed.elapsed).coerceAtLeast(0))
                         .put("status", if (completed && !finalError) SessionState.COMPLETED.name else SessionState.INTERRUPTED.name)
                         .put("reason", if (finalError && completed) "finalization_error" else reason.code)
                         .put("endedUtc", ended.utc.toString()).put("durationMs", ended.elapsed - began.elapsed))
@@ -248,7 +299,8 @@ internal class Recorder(
                     finalError = true
                     event("final_metadata_failed", error = error)
                 }
-                event(reason.code, counters(), reason.error, !completed || finalError)
+                event(reason.code, counters().put("plannedEndElapsedMs", window.plannedEnd)
+                    .put("stopObservedElapsedMs", reason.observed.elapsed), reason.error, !completed || finalError)
                 publish(false, if (finalError && reason.code != "storage_limit") "Ошибка сохранения · откройте диагностику"
                     else stopMessage(reason.code))
             }

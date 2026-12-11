@@ -18,7 +18,7 @@ import org.json.JSONObject
 import java.io.File
 
 internal class WatchTransport(private val context: Context, private val runtime: WatchRuntime) {
-    suspend fun export(includeRaw: Boolean): File = withContext(Dispatchers.IO) {
+    suspend fun export(includeRaw: Boolean): List<File> = withContext(Dispatchers.IO) {
         runtime.recovering.await()
         val manifest = JSONObject().put("schemaVersion", 1).put("version", BuildConfig.VERSION_NAME)
             .put("versionCode", BuildConfig.VERSION_CODE).put("build", BuildConfig.SOURCE_COMMIT)
@@ -33,10 +33,21 @@ internal class WatchTransport(private val context: Context, private val runtime:
         DiagnosticArchive(runtime.journal, runtime.diagnostics).create(manifest, runtime.journal.recent(), includeRaw)
     }
 
-    fun pending(): File? = runtime.journal.outbox.listFiles().orEmpty().filter {
-        it.extension == "zip" && digestPattern.matches(it.nameWithoutExtension) &&
-            !File(it.parentFile, it.nameWithoutExtension + ".ack").isFile
-    }.maxByOrNull(File::lastModified)
+    fun pending(): List<File> = runtime.journal.outboundArchives().filterNot {
+        File(it.parentFile, it.nameWithoutExtension + ".ack").isFile
+    }.sortedBy(File::lastModified)
+
+    suspend fun send(archives: List<File>): String {
+        if (archives.isEmpty()) return "Нет ZIP в ожидании отправки"
+        for ((index, archive) in archives.withIndex()) {
+            val result = send(archive)
+            if (!File(archive.parentFile, archive.nameWithoutExtension + ".ack").isFile) {
+                return if (archives.size == 1) result else "Подтверждено $index из ${archives.size}. $result"
+            }
+        }
+        return if (archives.size == 1) "ZIP получен и проверен на телефоне"
+        else "На телефоне проверены все части: ${archives.size}"
+    }
 
     suspend fun send(archive: File): String = withContext(Dispatchers.IO) {
         val hash = archive.nameWithoutExtension
@@ -82,9 +93,8 @@ class WatchAckService : WearableListenerService() {
         val hash = message.data.toString(Charsets.US_ASCII)
         if (!digestPattern.matches(hash)) return
         val runtime = WatchRuntime.get(this)
-        val folder = runtime.journal.outbox
-        if (!File(folder, "$hash.zip").isFile) return
-        val marker = File(folder, "$hash.ack")
+        val archive = runtime.journal.outboundArchives().firstOrNull { it.nameWithoutExtension == hash } ?: return
+        val marker = File(archive.parentFile, "$hash.ack")
         if (!marker.exists()) {
             try {
                 atomicText(marker, "acknowledged\n")

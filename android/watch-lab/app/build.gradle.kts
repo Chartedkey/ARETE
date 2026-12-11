@@ -30,8 +30,8 @@ android {
         applicationId = "io.github.chartedkey.arete.watchlab"
         minSdk = 30
         targetSdk = 35
-        versionName = "0.1.0"
-        versionCode = 1
+        versionName = "0.1.1"
+        versionCode = 2
         buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
     }
 

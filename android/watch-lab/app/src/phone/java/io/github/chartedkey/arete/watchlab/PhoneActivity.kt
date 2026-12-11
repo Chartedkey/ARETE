@@ -11,6 +11,8 @@ import android.widget.TextView
 import androidx.core.content.FileProvider
 import java.io.File
 import java.text.DateFormat
+import java.util.zip.ZipFile
+import org.json.JSONObject
 
 class PhoneActivity : Activity() {
     private lateinit var list: LinearLayout
@@ -46,8 +48,10 @@ class PhoneActivity : Activity() {
         inbox(this).listFiles().orEmpty().filter { it.extension == "zip" && digestPattern.matches(it.nameWithoutExtension) }
             .sortedByDescending(File::lastModified).forEach { file ->
                 val date = DateFormat.getDateTimeInstance().format(file.lastModified())
+                val part = readPart(file)
+                val label = part?.let { " · часть ${it.first}/${it.second}" }.orEmpty()
                 list.addView(Button(this).apply {
-                    text = "Поделиться ZIP · $date · ${file.length() / 1024} КБ"
+                    text = "Поделиться ZIP · $date$label · ${file.length() / 1024} КБ"
                     setOnClickListener {
                         val uri = FileProvider.getUriForFile(this@PhoneActivity, "$packageName.files", file)
                         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/zip")
@@ -56,16 +60,37 @@ class PhoneActivity : Activity() {
                     }
                 })
                 list.addView(Button(this).apply {
-                    text = "Сохранить ZIP · $date"
+                    text = "Сохранить ZIP · $date$label"
                     setOnClickListener {
                         selectedFile = file.name
                         @Suppress("DEPRECATION")
                         startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
-                            .putExtra(Intent.EXTRA_TITLE, "ARETE-Watch-Lab-${file.name.take(12)}.zip"), 9)
+                            .putExtra(Intent.EXTRA_TITLE, "ARETE-Watch-Lab-${file.name.take(12)}${part?.let { "-part-${it.first}-of-${it.second}" }.orEmpty()}.zip"), 9)
                     }
                 })
             }
     }
+
+    private fun readPart(file: File): Pair<Int, Int>? = runCatching {
+        ZipFile(file).use { zip ->
+            val manifest = zip.getEntry("manifest.json")
+            if (manifest == null || manifest.size !in 1..16_384) return@use null
+            val data = zip.getInputStream(manifest).bufferedReader().use manifestReader@{ reader ->
+                val chars = CharArray(16_384)
+                var count = 0
+                while (count < chars.size) {
+                    val read = reader.read(chars, count, chars.size - count)
+                    if (read < 0) break
+                    count += read
+                }
+                if (count < 0 || reader.read() != -1) return@manifestReader null
+                JSONObject(String(chars, 0, count)).optJSONObject("rawArchive")
+            } ?: return@use null
+            val part = data.getInt("part")
+            val total = data.getInt("parts")
+            if (total > 1 && part in 1..total) part to total else null
+        }
+    }.getOrNull()
 
     private var selectedFile: String? = null
 

@@ -11,6 +11,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,7 +59,10 @@ class WatchActivity : ComponentActivity() {
         val capabilities by runtime.capabilities.collectAsState()
         var pendingSource by remember { mutableStateOf<Source?>(null) }
         var started by remember { mutableStateOf(false) }
-        var longTest by remember { mutableStateOf(false) }
+        var minutes by remember { mutableStateOf(15L) }
+        var untilStopped by remember { mutableStateOf(false) }
+        var chooseCustom by remember { mutableStateOf(false) }
+        var custom by remember { mutableStateOf("") }
         var busy by remember { mutableStateOf(false) }
         var rawConsent by remember { mutableStateOf(false) }
         var clearConsent by remember { mutableStateOf(false) }
@@ -67,7 +73,7 @@ class WatchActivity : ComponentActivity() {
             if (runtime.state.value.active || started || busy) return
             try {
                 started = true
-                ContextCompat.startForegroundService(this, RecordingService.intent(this, source, longTest))
+                ContextCompat.startForegroundService(this, RecordingService.intent(this, source, minutes, untilStopped))
             } catch (error: Exception) {
                 started = false
                 runtime.diagnostics.emit("start_request_failed", "activity", error = error)
@@ -107,7 +113,7 @@ class WatchActivity : ComponentActivity() {
             scope.launch {
                 try {
                     val archive = if (retry) withContext(Dispatchers.IO) { transfer.pending() } else transfer.export(raw)
-                    message = if (archive == null) "Нет ZIP в ожидании отправки" else transfer.send(archive)
+                    message = transfer.send(archive)
                 } catch (_: TimeoutCancellationException) {
                     message = "Телефон не ответил. Архив сохранён на часах."
                 } catch (cancelled: CancellationException) {
@@ -134,7 +140,7 @@ class WatchActivity : ComponentActivity() {
         val allowed = !busy && !started && !status.active && pendingSource == null
         CenteredList {
             item { CenterText("ARETE Watch Lab", true) }
-            item { CenterText("0.1.0 · ${Build.MODEL} · API ${Build.VERSION.SDK_INT}") }
+            item { CenterText("${BuildConfig.VERSION_NAME} · ${Build.MODEL} · API ${Build.VERSION.SDK_INT}") }
             item {
                 CenterText(status.message + (status.source?.let {
                     if (it == Source.SAMSUNG) "\nSamsung HR + IBI" else "\nHealth Services · ЧСС"
@@ -157,7 +163,34 @@ class WatchActivity : ComponentActivity() {
                 }
             } else {
                 if (BuildConfig.SAMSUNG_SENSOR_INCLUDED) {
-                    item { Action(if (longTest) "Режим: 60 мин" else "Режим: 15 мин", allowed) { longTest = !longTest } }
+                    item { CenterText(if (untilStopped) "До остановки · предел 12 ч" else "Длительность: ${minutesLabel(minutes)}") }
+                    items(presetMinutes) { preset ->
+                        Action(minutesLabel(preset), allowed) {
+                            minutes = preset
+                            untilStopped = false
+                            chooseCustom = false
+                        }
+                    }
+                    item {
+                        Action("До остановки · максимум 12 ч", allowed) {
+                            untilStopped = true
+                            chooseCustom = false
+                        }
+                    }
+                    item { Action("Своя длительность", allowed) { chooseCustom = !chooseCustom } }
+                    if (chooseCustom) item {
+                        CenterText("Введите минуты: 1–720")
+                        BasicTextField(value = custom, onValueChange = { input ->
+                            if (input.length <= 3 && input.all { it in '0'..'9' }) custom = input
+                        }, singleLine = true, textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onBackground, textAlign = TextAlign.Center
+                        ), modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                        Action("Применить", allowed && (custom.toLongOrNull()?.let { it in 1L..MAX_RECORDING_MINUTES } == true)) {
+                            custom.toLongOrNull()?.let { minutes = it }
+                            untilStopped = false
+                            chooseCustom = false
+                        }
+                    }
                     item { Action("СТАРТ HR + IBI", allowed) { request(Source.SAMSUNG) } }
                 }
                 item { Action("Тест ЧСС · 90 с", allowed) { request(Source.HEALTH_SERVICES) } }
@@ -239,3 +272,7 @@ private fun CenterText(text: String, heading: Boolean = false) {
 private fun Action(text: String, enabled: Boolean, click: () -> Unit) {
     Button(onClick = click, enabled = enabled, modifier = Modifier.fillMaxWidth()) { CenterText(text) }
 }
+
+
+private fun minutesLabel(minutes: Long) =
+    if (minutes % 60L == 0L && minutes != 60L) "${minutes / 60L} ч" else "$minutes мин"

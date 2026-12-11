@@ -50,16 +50,22 @@ internal class RecordingService : Service() {
             return START_NOT_STICKY
         }
 
-        val timer = if (request == Source.HEALTH_SERVICES) 90_000L
-            else if (intent.getBooleanExtra("long_test", false)) 3_600_000L else 900_000L
+        val plan = if (request == Source.HEALTH_SERVICES) RecordingPlan.measure else try {
+            RecordingPlan.samsung(intent.getLongExtra("minutes", 15L), intent.getBooleanExtra("until_stopped", false))
+        } catch (_: IllegalArgumentException) {
+            runtime.state.value = RecordingStatus(message = "Допустимая длительность: от 1 минуты до 12 часов.")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val active = Recorder(runtime.source(request), runtime.journal, runtime.diagnostics, ::now, { battery() },
-            { isGranted(Manifest.permission.BODY_SENSORS) }) { runtime.state.value = it }
+            { isGranted(Manifest.permission.BODY_SENSORS) }, { runtime.state.value = it },
+            { onScreenChanged(it) })
         recorder = active
         runtime.state.value = RecordingStatus(active = true, source = request, message = "Подготовка записи")
         running = worker.launch {
             try {
                 runtime.recovering.await()
-                active.record(request, timer)
+                active.record(request, plan)
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -73,6 +79,23 @@ internal class RecordingService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun onScreenChanged(update: (Boolean) -> Unit): AutoCloseable {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val screen = getSystemService(android.os.PowerManager::class.java).isInteractive
+                update(screen)
+            }
+        }
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        androidx.core.content.ContextCompat.registerReceiver(this, receiver, filter,
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        update(getSystemService(android.os.PowerManager::class.java).isInteractive)
+        return AutoCloseable { unregisterReceiver(receiver) }
     }
 
     private fun notification(source: Source): Notification {
@@ -99,7 +122,7 @@ internal class RecordingService : Service() {
 
     companion object {
         const val ACTION_STOP = "io.github.chartedkey.arete.watchlab.STOP"
-        fun intent(context: Context, source: Source, long: Boolean) = Intent(context, RecordingService::class.java)
-            .putExtra("source", source.name).putExtra("long_test", long)
+        fun intent(context: Context, source: Source, minutes: Long, untilStopped: Boolean) = Intent(context, RecordingService::class.java)
+            .putExtra("source", source.name).putExtra("minutes", minutes).putExtra("until_stopped", untilStopped)
     }
 }
