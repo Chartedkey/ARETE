@@ -1,0 +1,116 @@
+name: Data Lab
+
+on:
+  pull_request:
+    paths:
+      - 'android/data-lab/**'
+      - '.github/workflows/data-lab.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Exact Data Lab release tag, e.g. data-lab-v0.1.0'
+        required: true
+        type: string
+      release_notes:
+        description: 'Release notes displayed in the app'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-lab-${{ github.event_name == 'workflow_dispatch' && 'release' || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    defaults:
+      run:
+        working-directory: android/data-lab
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;35.0.1'
+      - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - if: github.event_name == 'workflow_dispatch'
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^versionName=//p' version.properties)
+          [[ "$REQUESTED_TAG" =~ ^data-lab-v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]
+          test "$REQUESTED_TAG" = "data-lab-v$version"
+          ./gradlew --no-daemon :app:assembleRelease
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: data-lab-unsigned
+          path: android/data-lab/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'Chartedkey/ARETE'
+    runs-on: ubuntu-24.04
+    environment: data-lab-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: data-lab-unsigned
+          path: unsigned
+      - run: sdkmanager 'build-tools;35.0.0'
+      - name: Sign and verify owner certificate
+        env:
+          KEYSTORE_B64: ${{ secrets.DATALAB_KEYSTORE_B64 }}
+          DATALAB_STORE_PASSWORD: ${{ secrets.DATALAB_STORE_PASSWORD }}
+          DATALAB_KEY_ALIAS: ${{ secrets.DATALAB_KEY_ALIAS }}
+          DATALAB_KEY_PASSWORD: ${{ secrets.DATALAB_KEY_PASSWORD }}
+          EXPECTED_CERT: ${{ vars.DATALAB_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keyfile=$(mktemp "$RUNNER_TEMP/data-lab-key.XXXXXXXX")
+          trap 'rm -f -- "$keyfile"' EXIT
+          test -n "$KEYSTORE_B64"
+          [[ "$EXPECTED_CERT" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keyfile"
+          unset KEYSTORE_B64
+          mkdir -p dist
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/zipalign" -P 16 -f 4 unsigned/app-release-unsigned.apk dist/aligned.apk
+          "$tools/apksigner" sign --ks "$keyfile" --ks-key-alias "$DATALAB_KEY_ALIAS" \
+            --ks-pass env:DATALAB_STORE_PASSWORD --key-pass env:DATALAB_KEY_PASSWORD \
+            --out dist/arete-data-lab.apk dist/aligned.apk
+          actual=$("$tools/apksigner" verify --print-certs dist/arete-data-lab.apk |
+            sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
+          test "$actual" = "$EXPECTED_CERT"
+      - name: Verify version history and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp 'repos/Chartedkey/ARETE/releases?per_page=100' > dist/releases.json
+          python3 android/data-lab/scripts/release.py dist
+          gh release create "$REQUESTED_TAG" --repo Chartedkey/ARETE --target "$GITHUB_SHA" \
+            --latest=false --title "ARETE Data Lab ${REQUESTED_TAG#data-lab-v}" --notes-file dist/notes.md \
+            dist/arete-data-lab.apk dist/data-lab-update.json dist/arete-data-lab.apk.sha256

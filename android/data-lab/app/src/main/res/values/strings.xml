@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ARETE Data Lab</string>
+    <string name="read_rationale">ARETE Data Lab запрашивает чтение истории для технического аудита. Данные обрабатываются на телефоне. Технический экспорт исключает значения, точные даты, идентификаторы и координаты. Отдельная проверка версий обращается к GitHub Releases.</string>
+</resources>
