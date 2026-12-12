@@ -124,6 +124,7 @@ internal class UpdateClient(private val context: Context) {
     private val ready get() = File(cache, "arete-data-lab.apk")
 
     suspend fun check(installed: Long, sdk: Int): UpdateManifest? {
+        check(!BuildConfig.PRIVATE_COLLECTOR)
         // Releases are ordered newest first by GitHub. Review a bounded, dedicated tag list.
         for (page in 1..5) {
             val releases = JSONArray(text(URI("$RELEASE_API?per_page=50&page=$page")))
@@ -140,6 +141,7 @@ internal class UpdateClient(private val context: Context) {
     }
 
     suspend fun download(update: UpdateManifest, progress: (Int) -> Unit): File {
+        check(!BuildConfig.PRIVATE_COLLECTOR)
         check(cache.isDirectory || cache.mkdirs())
         val partial = File.createTempFile("download-", ".apk", cache)
         try {
@@ -162,6 +164,7 @@ internal class UpdateClient(private val context: Context) {
 
     @Suppress("DEPRECATION")
     fun installIntent(apk: File, update: UpdateManifest): Intent {
+        check(!BuildConfig.PRIVATE_COLLECTOR)
         val digest = MessageDigest.getInstance("SHA-256")
         apk.inputStream().use { file ->
             val buffer = ByteArray(64 * 1024)

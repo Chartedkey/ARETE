@@ -37,11 +37,16 @@ android {
         val updatePrefix = if (samsungAar == null) "data-lab-v" else "data-lab-samsung-v"
         buildConfigField("String", "UPDATE_TAG_PREFIX", "\"$updatePrefix\"")
         buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
+        buildConfigField("boolean", "PRIVATE_COLLECTOR", (samsungAar != null).toString())
         targetSdk = 35
         versionName = releaseVersion.getProperty("versionName")
         versionCode = releaseVersion.getProperty("versionCode").toInt()
     }
     sourceSets["main"].java.srcDir(if (samsungAar == null) "src/standard/java" else "src/samsung/java")
+    if (samsungAar != null) {
+        sourceSets["debug"].manifest.srcFile("src/samsung/AndroidManifest.xml")
+        sourceSets["release"].manifest.srcFile("src/samsung/AndroidManifest.xml")
+    }
     signingConfigs {
         if (debugKey != null) {
             getByName("debug") { storeFile = file(debugKey) }
@@ -59,6 +64,7 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-dev"
+            if (samsungAar != null) isDebuggable = false
         }
         release {
             signingConfig = signingConfigs.findByName("owner")
@@ -89,6 +95,8 @@ dependencies {
     implementation("androidx.compose.material3:material3:1.3.2")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.health.connect:connect-client:1.1.0")
+    // Health Connect brings Guava 31.1-android. Use its patched Android artifact.
+    implementation("com.google.guava:guava:33.7.2-android")
     implementation("androidx.core:core-ktx:1.16.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250107")

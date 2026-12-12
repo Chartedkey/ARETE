@@ -9,8 +9,10 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -32,15 +34,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
-            MaterialTheme {
-                var tab by rememberSaveable { mutableIntStateOf(0) }
+            val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+            MaterialTheme(colorScheme = colors) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                var tab by rememberSaveable { mutableIntStateOf(1) }
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) {
                     TabRow(selectedTabIndex = tab) {
                         Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Аудит") })
                         Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Collector") })
                     }
                     if (tab == 0) Lab(model, this@MainActivity) else CollectorScreen(collector, model, this@MainActivity)
+                }
                 }
             }
         }
@@ -218,7 +224,9 @@ private fun Lab(model: LabModel, activity: MainActivity) {
             }
             item {
                 Text("Обновления", style = MaterialTheme.typography.titleLarge)
-                if (BuildConfig.DEBUG) {
+                if (BuildConfig.PRIVATE_COLLECTOR) {
+                    Text("Установленная версия ${BuildConfig.VERSION_NAME}. Скачивайте совместимый APK из приватного ARETE-Builds и устанавливайте поверх текущей версии.")
+                } else if (BuildConfig.DEBUG) {
                     Text("Тестовая сборка. Канал релизов доступен в версии с подписью владельца.")
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

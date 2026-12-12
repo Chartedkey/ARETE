@@ -14,6 +14,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.util.zip.ZipFile
+import java.util.Base64
 
 class CollectorTest {
     @get:Rule val folder = TemporaryFolder()
@@ -142,21 +143,31 @@ class CollectorTest {
         val watch = Origin(SourceCategory.SAMSUNG, DeviceCategory.WATCH, "com.sec.android.app.shealth", "SM-L000")
         fun point(id: String, origin: Origin) = Observation(id, winter.start.minusSeconds(500),
             winter.start.plusSeconds(1800), null, null, origin, collectorFields = obj("score" to 0))
-        val reader = object : ReadAdapter {
+        val reader = object : SamsungChannel {
+            override val canRequestPermissions = true
+            override val description = "synthetic"
+            override suspend fun requestPermissions(activity: android.app.Activity) = Unit
             override val channel = "synthetic"
             override val metrics = listOf(key)
             override suspend fun access() = Access(History.PROVIDER, mapOf("sleep" to null))
             override suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?) = Page(
                 listOf(point("watch", watch), point("phone", watch.copy(device = DeviceCategory.PHONE))), null)
         }
-        val before = LocalCollector(CollectorDevice.SAMSUNG, reader)
-        assertEquals(setOf("candidate:SM-L000"), before.page(before.metrics.first(), winter, null).mappings)
-        assertTrue(before.page(before.metrics.first(), winter, null).rows.isEmpty())
-        val after = LocalCollector(CollectorDevice.SAMSUNG, reader, "SM-L000")
+        val before = SamsungCollector(reader)
+        val unconfirmed = before.page(before.metrics.first(), winter, null)
+        assertEquals(setOf("candidate:SM-L000", "vendor_app_summary"), unconfirmed.mappings)
+        assertEquals(2, unconfirmed.provenanceCounts["vendorSummaries"])
+        assertTrue(unconfirmed.rows.all { it.getJSONObject("provenance").isNull("measuredDevice") })
+        val after = SamsungCollector(reader, "SM-L000", ownerUsedWatch = true)
         val page = after.page(after.metrics.first(), winter, null)
-        assertEquals(1, page.rows.size)
-        assertEquals(1, page.excludedByProvenance)
-        assertEquals("owner_confirmed_model", page.rows.single().string("deviceMapping"))
+        assertEquals(2, page.rows.size)
+        assertEquals(1, page.provenanceCounts["confirmedWatch8"])
+        assertEquals("owner_confirmed_model", page.rows.first().string("deviceMapping"))
+        val phone = page.rows.last().getJSONObject("provenance")
+        assertTrue(phone.isNull("measuredDevice"))
+        assertEquals("PHONE", phone.getJSONObject("recordingOrProcessingDevice").getString("deviceType"))
+        assertEquals("owner_reports_watch8_for_selected_period", phone.string("ownerPeriodAttribution"))
+        assertFalse(page.rows.first().getJSONObject("provenance").isNull("measuredDevice"))
     }
 
     @Test fun cancellationPreservesCompletedPagesAndCanBeReadAfterRestart() = runTest {
@@ -225,6 +236,92 @@ class CollectorTest {
         assertEquals(1, contexts.distinct().size)
         store.removeScreenshot(run, CollectorDevice.SAMSUNG, image)
         assertTrue(store.manual(run, CollectorDevice.SAMSUNG).single().screenshots.isEmpty())
+    }
+
+    @Test fun samsungOldRawCanBeRederivedWithoutChangingOriginalOrHealthConnect() = runTest {
+        val store = store()
+        val run = store.create(winter)
+        val phone = obj("package" to "com.sec.android.app.shealth", "deviceType" to "PHONE", "model" to "phone")
+        val sleep = obj("vendorType" to "sleep", "recordId" to "sleep-record", "source" to phone,
+            "vendorFields" to obj("sessions" to JSONArray(listOf(obj("stage" to "one"), obj("stage" to "two")))))
+        val heart = obj("vendorType" to "heart_rate", "recordId" to "phone-hr", "source" to phone,
+            "vendorFields" to obj("value" to 0))
+        fun oldPage(key: String, row: JSONObject) = CollectorPage(obj("representation" to "serialized_sdk_typed_records",
+            "metric" to key, "records" to JSONArray(listOf(row))), emptyList(), observed = 1)
+        store.collect(run, synthetic(SAMSUNG_COLLECTOR, "sleep") { oldPage("sleep", sleep) }, false) {}
+        store.collect(run, synthetic(SAMSUNG_COLLECTOR, "heart_rate") { oldPage("heart_rate", heart) }, false) {}
+        store.collect(run, synthetic("android_health_connect", "sleep") { CollectorPage(JSONObject(), listOf(sleep)) }, false) {}
+        val rebuilt = store.rederiveSamsung(run, null, ownerUsedWatch = true)
+        assertNotEquals(run.id, rebuilt.id)
+        assertEquals(2, store.history().size)
+        val old = store.reviews(run, CollectorDevice.SAMSUNG)
+        assertEquals(Availability.EMPTY, old.single { it.channel == SAMSUNG_COLLECTOR && it.id == "sleep" }.status)
+        val results = store.reviews(rebuilt, CollectorDevice.SAMSUNG)
+        assertEquals(Availability.READY, results.single { it.channel == SAMSUNG_COLLECTOR && it.id == "sleep" }.status)
+        assertEquals(Availability.EMPTY, results.single { it.id == "heart_rate" }.status)
+        assertEquals(Availability.READY, results.single { it.channel == "android_health_connect" }.status)
+        ZipFile(store.archive(rebuilt, CollectorDevice.SAMSUNG)).use { zip ->
+            val summary = zip.getInputStream(zip.getEntry("normalized/$SAMSUNG_COLLECTOR/sleep.jsonl")).bufferedReader().use { JSONObject(it.readLine()) }
+            assertEquals(2, summary.getJSONObject("vendorFields").getJSONArray("sessions").length())
+            assertTrue(summary.getJSONObject("provenance").isNull("measuredDevice"))
+        }
+        store.delete(rebuilt)
+        assertEquals(run.id, store.history().single().id)
+    }
+
+    @Test fun samsungEnergyScoreStaysVendorSummaryAndPhoneHeartRateStaysRaw() {
+        val source = obj("package" to "com.sec.android.app.shealth", "deviceType" to "WATCH", "model" to "Galaxy Watch8")
+        val energy = obj("vendorType" to "energy_score", "source" to source,
+            "vendorDate" to "2026-01-21", "vendorFields" to obj("energyScore" to 0))
+        val page = normalizeSamsungPage(obj("metric" to "energy_score", "records" to JSONArray(listOf(energy))), null, null, false)
+        val result = page.rows.single()
+        assertEquals("vendor_daily", result.string("scope"))
+        assertEquals("2026-01-21", result.string("vendorDate"))
+        assertTrue(result.getJSONObject("provenance").isNull("measuredDevice"))
+        assertEquals(1, page.provenanceCounts["vendorSummaries"])
+    }
+
+    @Test fun onlyApprovedHttpsPathsAndSecretPatternsAreAcceptedForCollection() {
+        assertTrue(CollectorEndpoint.GARMIN.accepts("/wellness-service/wellness/dailyHeartRate", setOf("date")))
+        assertFalse(CollectorEndpoint.GARMIN.accepts("/../personalapitoken-service", emptySet()))
+        assertFalse(CollectorEndpoint.GOOGLE.accepts("/v4/users/123/dataTypes/sleep/dataPoints", emptySet()))
+        assertFalse(CollectorEndpoint.GOOGLE.accepts("/v4/users/me/dataTypes/sleep/dataPoints", setOf("destination")))
+        assertTrue(CollectorEndpoint.GOOGLE.accepts("/v4/users/me/pairedDevices", setOf("pageToken")))
+        val redacted = cleanResponse(obj("Authorization" to "secret", "label" to "prefix Bearer verylongsyntheticcredential",
+            "unrecognized" to "ya29.synthetic-token-value", "nested" to obj("next_page_token" to "synthetic_cursor"))).toString()
+        assertFalse(redacted.contains("verylongsyntheticcredential"))
+        assertFalse(redacted.contains("ya29."))
+        assertFalse(redacted.contains("synthetic_cursor"))
+    }
+
+    @Test fun garminAcceptsTextJwtAndRenewsOnExpiryOrOneEarlyUnauthorizedResponse() = runTest {
+        val initial = Instant.parse("2026-01-21T11:00:00Z")
+        var now = initial
+        var exchanges = 0
+        fun jwt(exp: Instant, number: Int): String {
+            val payload = Base64.getUrlEncoder().withoutPadding().encodeToString(obj("exp" to exp.epochSecond).toString().toByteArray())
+            return "header.$payload.syntheticSignature$number"
+        }
+        val auth = GarminAuthorization(exchange = {
+            val text = jwt(now.plusSeconds(600), ++exchanges)
+            parseGarminAccess(text, now)
+        }, client = { token ->
+            { _, _ -> HttpPage(if (token.endsWith("Signature1")) 401 else 200) }
+        }, now = { now })
+        val get = auth.forCollection()
+        assertEquals(200, get("/read", emptyMap()).status)
+        assertEquals(2, exchanges)
+        assertEquals(200, get("/read", emptyMap()).status)
+        assertEquals(2, exchanges)
+        now = now.plusSeconds(700)
+        assertEquals(200, get("/read", emptyMap()).status)
+        assertEquals(3, exchanges)
+        val parsed = parseGarminAccess(jwt(now.plusSeconds(200_000), 4), now)
+        assertEquals(now.plusSeconds(86_400), parsed.expiresAt)
+        assertFalse(parsed.toString().contains("syntheticSignature"))
+        auth.clear()
+        assertEquals(200, get("/read", emptyMap()).status)
+        assertEquals(4, exchanges)
     }
 
     private fun store() = CollectorStore(folder.newFolder(), "0.2.0-dev", 3, "synthetic")

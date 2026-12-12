@@ -209,7 +209,7 @@ internal class LabModel(application: Application) : AndroidViewModel(application
     }
 
     fun checkUpdates(manual: Boolean) {
-        if (BuildConfig.DEBUG || updating || installing) return
+        if (BuildConfig.PRIVATE_COLLECTOR || BuildConfig.DEBUG || updating || installing) return
         val now = System.currentTimeMillis()
         val lastCheck = prefs.getLong("lastUpdateCheck", 0)
         if (!manual && (!autoCheck || now - lastCheck in 0 until 6 * 60 * 60 * 1000L)) return
@@ -225,6 +225,7 @@ internal class LabModel(application: Application) : AndroidViewModel(application
     }
 
     fun download() {
+        if (BuildConfig.PRIVATE_COLLECTOR) return
         val candidate = update ?: return
         if (updating || installing) return
         apk = null

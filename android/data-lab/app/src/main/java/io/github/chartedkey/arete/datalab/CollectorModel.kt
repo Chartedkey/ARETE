@@ -2,6 +2,9 @@ package io.github.chartedkey.arete.datalab
 
 import android.app.Application
 import android.net.Uri
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -31,6 +34,11 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
     private val store = CollectorStore(app.filesDir.resolve("collector"),
         BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, BuildConfig.SOURCE_COMMIT)
     private val importsDir = app.cacheDir.resolve("collector-import-" + UUID.randomUUID())
+    private val garminKeys = GarminKeyStore(app)
+    private val garminAuthorization = GarminAuthorization(
+        exchange = { exchangeGarminKey(garminKeys.read(), Instant.now()) },
+        client = { collectorGet(CollectorEndpoint.GARMIN, it) }
+    )
     private var garminToken: String? = null
     private var fitbitToken: String? = null
     private var task: Job? = null
@@ -44,8 +52,10 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
     var confirmedSamsungModel by mutableStateOf(preferences.getString("owner-confirmed-samsung-model", "").orEmpty())
         private set
     var garminConfirmed by mutableStateOf(false)
-    var useHealthConnect by mutableStateOf(false)
+    var samsungOwnerAttribution by mutableStateOf(false)
     var useFitbitImport by mutableStateOf(false)
+    var hasGarminKey by mutableStateOf(garminKeys.hasKey)
+        private set
     var garminConnected by mutableStateOf(false)
         private set
     var fitbitConnected by mutableStateOf(false)
@@ -102,7 +112,7 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
 
     fun token(device: CollectorDevice, text: String?) {
         val bearer = text?.trim()?.removePrefix("Bearer ")?.takeUnless(String::isBlank)
-        if (bearer != null && (!bearer.matches(Regex("[A-Za-z0-9._~+/-]+=*")) || bearer.length > 8_192)) {
+        if (bearer != null && (bearer.length !in 16..8_192 || !bearer.matches(Regex("[A-Za-z0-9._~+/-]+=*")))) {
             message = "Некорректный формат временного токена."
             return
         }
@@ -114,14 +124,84 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
         message = if (bearer == null) "Токен удалён из памяти." else "Токен принят. Доступ проверяется при чтении."
     }
 
+    fun saveGarminKey(key: String) {
+        val trimmed = key.trim()
+        if (trimmed.length !in 16..8_192 || !trimmed.matches(credentialFormat)) {
+            message = "Проверьте формат Personal API Key."
+            return
+        }
+        work {
+            withContext(Dispatchers.IO) { garminKeys.save(trimmed) }
+            garminToken = null
+            garminConnected = false
+            garminAuthorization.clear()
+            hasGarminKey = true
+            message = "Ключ сохранён под Android Keystore. Доступ проверится при сборе."
+        }
+    }
+
+    fun disconnectGarmin() = work {
+        withContext(Dispatchers.IO) { garminKeys.remove() }
+        garminToken = null
+        garminConnected = false
+        garminAuthorization.clear()
+        hasGarminKey = false
+        message = "Ключ и токен удалены с этого телефона. Ключ можно отозвать в Garmin Connect."
+    }
+
     fun acceptSamsungModel(model: String?) {
         confirmedSamsungModel = model.orEmpty()
         preferences.edit().putString("owner-confirmed-samsung-model", confirmedSamsungModel).apply()
     }
 
-    fun select(run: CollectorRun) = work {
+    fun select(run: CollectorRun, changeWindow: Boolean = false) = work {
         selected = run
+        if (changeWindow) {
+            wake = run.window.wake.toString()
+            from = run.window.from.toString()
+            until = run.window.until.toString()
+            zone = run.window.zone.id
+            resetPeriodAttribution()
+        }
         refresh(run)
+    }
+
+    fun chooseWake(day: LocalDate) {
+        wake = day.toString()
+        resetPeriodAttribution()
+        applyWakeDate()
+    }
+
+    fun resetPeriodAttribution() {
+        samsungOwnerAttribution = false
+        garminConfirmed = false
+    }
+
+    fun matchesSelected(): Boolean = selected?.window?.let {
+        it.wake.toString() == wake && it.zone.id == zone &&
+            it.from.toString() == from && it.until.toString() == until
+    } == true
+
+    fun rederiveSamsung() {
+        val run = selected ?: return
+        work {
+            val result = withContext(Dispatchers.IO) {
+                store.rederiveSamsung(run, confirmedSamsungModel.ifBlank { null }, samsungOwnerAttribution)
+            }
+            selected = result
+            refresh(result)
+            message = "Копия пересчитана из сохранённых данных. Исходный сбор сохранён."
+        }
+    }
+
+    fun delete(run: CollectorRun) = work {
+        history = withContext(Dispatchers.IO) { store.delete(run); store.history() }
+        if (selected == run) {
+            selected = null
+            reviews = emptyMap()
+            commonContext = JSONObject()
+        }
+        message = "Локальный сбор удалён."
     }
 
     fun createManualRun() {
@@ -134,7 +214,7 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
         }
     }
 
-    fun collect(lab: LabModel, only: CollectorDevice?, reuse: Boolean, retry: Boolean) {
+    fun collect(samsung: SamsungChannel, only: CollectorDevice?, reuse: Boolean, retry: Boolean) {
         val prior = selected.takeIf { reuse }
         val window = prior?.window ?: preview() ?: run { message = "Проверьте даты, время и часовой пояс."; return }
         val devices = only?.let(::listOf) ?: CollectorDevice.entries
@@ -142,18 +222,16 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
             devices.forEach { device ->
                 when (device) {
                     CollectorDevice.GARMIN -> add(GarminCollector(garminToken?.let {
-                        collectorGet("personal.connectapi.garmin.com", it)
-                    }, garminConfirmed))
-                    CollectorDevice.SAMSUNG -> add(LocalCollector(device, lab.samsung, confirmedSamsungModel.ifBlank { null }))
+                        collectorGet(CollectorEndpoint.GARMIN, it)
+                    } ?: if (hasGarminKey) garminAuthorization.forCollection() else null, garminConfirmed))
+                    CollectorDevice.SAMSUNG -> add(SamsungCollector(samsung, confirmedSamsungModel.ifBlank { null }, samsungOwnerAttribution))
                     CollectorDevice.FITBIT -> {
                         val input = imported
-                        val provider = if (useFitbitImport) null else fitbitToken?.let { collectorGet("health.googleapis.com", it) }
+                        val provider = if (useFitbitImport) null else fitbitToken?.let { collectorGet(CollectorEndpoint.GOOGLE, it) }
                         add(FitbitCollector(provider, if (useFitbitImport) ({ id -> input[id].orEmpty() }) else null))
                     }
                 }
-                if (useHealthConnect && device != CollectorDevice.GARMIN) {
-                    add(LocalCollector(device, lab.health, confirmedSamsungModel.ifBlank { null }))
-                }
+
             }
         }
         work(collect = true) {
@@ -167,8 +245,17 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
                         }
                     }
                     refresh(run)
+                    if (reviews[source.device]?.entries.orEmpty().any { it.channel == source.channel &&
+                            it.report.string("reason") == "http_401" }) {
+                        when (source.device) {
+                            CollectorDevice.GARMIN -> { garminToken = null; garminConnected = false }
+                            CollectorDevice.FITBIT -> { fitbitToken = null; fitbitConnected = false }
+                            CollectorDevice.SAMSUNG -> Unit
+                        }
+                    }
                 }
-                message = "Сбор завершён. Проверьте статусы по источникам перед экспортом."
+                message = "Проверьте результаты перед экспортом."
+
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
                     refresh(run)
@@ -222,7 +309,7 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
         if (uri == null && name == null) return
         work {
             withContext(Dispatchers.IO) {
-                if (uri != null) store.addScreenshot(run, device, read(uri, MAX_COLLECTOR_PAGE_BYTES))
+                if (uri != null) store.addScreenshot(run, device, screenshotPixels(read(uri, MAX_COLLECTOR_PAGE_BYTES)))
                 else store.removeScreenshot(run, device, checkNotNull(name))
             }
             refresh(run)
@@ -247,7 +334,7 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
     }
 
     fun saveArchive(file: File, uri: Uri?) {
-        if (uri == null) return
+        if (uri?.scheme != "content") return
         work {
             withContext(Dispatchers.IO) {
                 val stream = app.contentResolver.openOutputStream(uri, "wt") ?: error("No document stream")
@@ -257,8 +344,30 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
         }
     }
 
-    private fun read(uri: Uri, max: Int): ByteArray =
-        checkNotNull(app.contentResolver.openInputStream(uri)).use { it.readBounded(max) }
+    private fun read(uri: Uri, max: Int): ByteArray {
+        require(uri.scheme == "content")
+        return checkNotNull(app.contentResolver.openInputStream(uri)).use { it.readBounded(max) }
+    }
+
+    private fun screenshotPixels(encoded: ByteArray): ByteArray {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(encoded, 0, encoded.size, options)
+        require(options.outMimeType in setOf("image/png", "image/jpeg", "image/webp"))
+        require(options.outWidth in 1..8192 && options.outHeight in 1..8192)
+        options.inSampleSize = if (options.outWidth.toLong() * options.outHeight > 8_000_000L) 2 else 1
+        require(options.outWidth.toLong() * options.outHeight / (options.inSampleSize * options.inSampleSize) <= 8_000_000L)
+        options.inJustDecodeBounds = false
+        val bitmap = requireNotNull(BitmapFactory.decodeByteArray(encoded, 0, encoded.size, options))
+        return try {
+            ByteArrayOutputStream().use { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+                require(out.size() <= MAX_COLLECTOR_PAGE_BYTES)
+                out.toByteArray()
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
 
     private suspend fun refresh(run: CollectorRun) {
         val data = withContext(Dispatchers.IO) {
@@ -282,7 +391,11 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: CollectorFailure) {
-                message = if (failure.reason == "storage_limit") "Недостаточно места для сбора." else "Действие не завершено."
+                message = when (failure.reason) {
+                    "storage_limit" -> "Недостаточно места для сбора."
+                    "saved_samsung_fields_missing" -> "В сборе нет сохранённых исходных страниц Samsung. Повторите прямой сбор."
+                    else -> "Действие не завершено."
+                }
             } catch (_: Exception) {
                 message = "Действие не завершено. Проверьте формат файла, поля или доступное место."
             } finally {
@@ -295,6 +408,7 @@ internal class CollectorModel(private val app: Application) : AndroidViewModel(a
 
     override fun onCleared() {
         garminToken = null
+        garminAuthorization.clear()
         fitbitToken = null
         super.onCleared()
     }

@@ -87,7 +87,8 @@ internal data class CollectorPage(
     val freshness: Instant? = null,
     val mappings: Set<String> = emptySet(),
     val excludedByProvenance: Int = 0,
-    val failure: CollectorFailure? = null
+    val failure: CollectorFailure? = null,
+    val provenanceCounts: Map<String, Int> = emptyMap()
 )
 
 internal interface CollectorSource {
@@ -100,11 +101,11 @@ internal interface CollectorSource {
 internal data class MetricCapture(
     val status: Availability, val pages: Int = 0, val rows: Int = 0, val observed: Int = 0,
     val reason: String? = null, val freshness: Instant? = null, val mappings: Set<String> = emptySet(),
-    val excludedByProvenance: Int = 0
+    val excludedByProvenance: Int = 0, val provenanceCounts: Map<String, Int> = emptyMap()
 ) {
     fun json() = obj("status" to status.name, "pages" to pages, "records" to rows, "recordsObserved" to observed,
         "reason" to reason, "freshnessUtc" to freshness, "mappings" to JSONArray(mappings.sorted()),
-        "excludedByProvenance" to excludedByProvenance)
+        "excludedByProvenance" to excludedByProvenance, "provenanceCounts" to JSONObject(provenanceCounts))
 }
 
 internal suspend fun captureMetric(
@@ -117,11 +118,12 @@ internal suspend fun captureMetric(
     var excluded = 0
     var freshness: Instant? = null
     val mappings = mutableSetOf<String>()
+    val provenanceCounts = mutableMapOf<String, Int>()
     var cursor: String? = null
     var failedSlice: CollectorFailure? = null
     val visited = hashSetOf<String>()
     fun report(status: Availability, reason: String? = null) =
-        MetricCapture(status, pageCount, rows, observed, reason, freshness, mappings.toSet(), excluded)
+        MetricCapture(status, pageCount, rows, observed, reason, freshness, mappings.toSet(), excluded, provenanceCounts.toMap())
     try {
         do {
             currentCoroutineContext().ensureActive()
@@ -135,6 +137,7 @@ internal suspend fun captureMetric(
             rows += page.rows.size
             page.freshness?.let { freshness = maxOf(freshness ?: it, it) }
             mappings += page.mappings
+            page.provenanceCounts.forEach { (key, count) -> provenanceCounts[key] = (provenanceCounts[key] ?: 0) + count }
             cursor = page.next
             if (cursor != null && (!visited.add(cursor) || pageCount >= 160)) {
                 return report(Availability.PARTIAL, "pagination_limit_or_cycle")

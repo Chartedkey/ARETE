@@ -9,7 +9,7 @@ import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.HttpURLConnection
+import javax.net.ssl.HttpsURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.time.Instant
@@ -32,27 +32,47 @@ internal fun InputStream.readBounded(limit: Int): ByteArray = ByteArrayOutputStr
 internal data class HttpPage(val status: Int, val json: Any? = null, val retrySeconds: Long? = null)
 internal typealias CollectorGet = suspend (path: String, query: Map<String, String>) -> HttpPage
 
-internal fun collectorGet(host: String, token: String): CollectorGet = { path, query ->
-    runInterruptible {
-        val params = query.entries.joinToString("&") { (k, v) ->
-            k + "=" + URLEncoder.encode(v, Charsets.UTF_8.name())
-        }
-        val url = URL("https://" + host + path + if (params.isEmpty()) "" else "?$params")
-        val connection = url.openConnection() as HttpURLConnection
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 8_000
-            connection.readTimeout = 8_000
-            connection.setRequestProperty("Authorization", "Bearer $token")
-            connection.setRequestProperty("Accept", "application/json")
-            val status = connection.responseCode
-            val body = if (status in 200..299) connection.inputStream.use { stream ->
-                val text = stream.readBounded(MAX_COLLECTOR_PAGE_BYTES).toString(Charsets.UTF_8)
-                if (text.isBlank()) JSONObject() else JSONTokener(text).nextValue()
-            } else null
-            HttpPage(status, body, connection.getHeaderField("Retry-After")?.toLongOrNull())
-        } finally {
-            connection.disconnect()
+internal enum class CollectorEndpoint(val host: String) {
+    GARMIN("personal.connectapi.garmin.com"), GOOGLE("health.googleapis.com");
+
+    fun accepts(path: String, parameters: Set<String>): Boolean = when (this) {
+        GARMIN -> path.matches(garminPath) && parameters.all { it in setOf("date", "startDate", "endDate") }
+        GOOGLE -> (path == "/v4/users/me/pairedDevices" ||
+            googleCollectorMetrics.any { it.id != "paired_devices" && path == "/v4/users/me/dataTypes/${it.id}/dataPoints" }) &&
+            parameters.all { it in setOf("filter", "pageSize", "pageToken") }
+    }
+}
+
+private val apiDay = """[0-9]{4}-[0-9]{2}-[0-9]{2}"""
+private val garminPath = Regex("""/(hrv-service/hrv/(?:daily/$apiDay/$apiDay|$apiDay)|sleep-service/sleep/dailySleep|usersummary-service/v2/dailysummaries|wellness-service/wellness/(?:dailyHeartRate|bodyBattery/reports/daily|daily/spo2acclimation/$apiDay))""")
+
+internal fun collectorGet(endpoint: CollectorEndpoint, token: String): CollectorGet {
+    var denied = false
+    return { path, query ->
+        require(endpoint.accepts(path, query.keys))
+        if (denied) HttpPage(401) else runInterruptible {
+            val params = query.entries.joinToString("&") { (k, v) ->
+                k + "=" + URLEncoder.encode(v, Charsets.UTF_8.name())
+            }
+            val url = URL("https://" + endpoint.host + path + if (params.isEmpty()) "" else "?$params")
+            val connection = url.openConnection() as HttpsURLConnection
+            try {
+                connection.instanceFollowRedirects = false
+                connection.useCaches = false
+                connection.connectTimeout = 8_000
+                connection.readTimeout = 8_000
+                connection.setRequestProperty("Authorization", "Bearer $token")
+                connection.setRequestProperty("Accept", "application/json")
+                val status = connection.responseCode
+                if (status == 401) denied = true
+                val body = if (status in 200..299) connection.inputStream.use { stream ->
+                    val text = stream.readBounded(MAX_COLLECTOR_PAGE_BYTES).toString(Charsets.UTF_8)
+                    if (text.isBlank()) JSONObject() else JSONTokener(text.replace(token, "[redacted]")).nextValue()
+                } else null
+                HttpPage(status, body, connection.getHeaderField("Retry-After")?.toLongOrNull())
+            } finally {
+                connection.disconnect()
+            }
         }
     }
 }
@@ -89,8 +109,10 @@ private val sensitive = setOf("token", "accesstoken", "refreshtoken", "idtoken",
     "macaddress", "serialnumber", "serial", "email", "firstname", "lastname", "fullname", "displayname",
     "userprofilepk", "userid", "healthuserid", "profileid", "username", "profile", "headers", "accountid",
     "dateofbirth", "birthdate", "birthyear", "location", "latitude", "longitude", "latitudeindegree", "longitudeindegree", "notes",
-    "clientid", "ownerid", "owner", "personid", "credential", "credentials", "secret", "bearer", "authorizationcode", "url")
+    "clientid", "request", "requesturi", "requesturl", "jwt", "oauthcode", "ownerid", "owner", "personid", "credential", "credentials", "secret", "bearer", "authorizationcode", "url")
 private val resourcePath = Regex("""(?:users|profiles)/[^\s]+""", RegexOption.IGNORE_CASE)
+
+private val credentialText = Regex("""(?i)\b(?:Bearer|Basic)\s+[a-z0-9._~+/=-]{8,}|\bya29\.[a-z0-9._~+/=-]{8,}|\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+""")
 
 internal fun cleanResponse(value: Any?): Any? = cleanResponse(value, 0)
 
@@ -114,8 +136,9 @@ private fun cleanResponse(value: Any?, depth: Int): Any? {
         is JSONArray -> JSONArray().apply {
             for (i in 0 until value.length()) put(cleanResponse(value.opt(i), depth + 1))
         }
-        is String -> if (resourcePath.containsMatchIn(value))
-            resourcePath.replace(value) { "sha256:" + digest(it.value.toByteArray()) } else value
+        is String -> resourcePath.replace(credentialText.replace(value, "[redacted]")) {
+            "sha256:" + digest(it.value.toByteArray())
+        }
         else -> value
     }
 }

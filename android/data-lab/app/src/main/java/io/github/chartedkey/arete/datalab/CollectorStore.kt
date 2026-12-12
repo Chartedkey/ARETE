@@ -5,6 +5,7 @@ import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FilterOutputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -17,6 +18,7 @@ import java.util.zip.ZipOutputStream
 
 private const val SCHEMA_VERSION = 1
 private const val CAPTURE_LIMIT = 192L * 1024 * 1024
+private const val ARCHIVE_LIMIT = 256L * 1024 * 1024
 private const val STORE_LIMIT = 768L * 1024 * 1024
 
 internal data class CollectorRun(val id: String, val created: Instant, val window: NightWindow)
@@ -58,6 +60,15 @@ internal class CollectorStore(root: File, private val version: String, private v
     private fun dir(run: CollectorRun) = work.resolve(run.id)
     private fun deviceDir(run: CollectorRun, device: CollectorDevice) = dir(run).resolve(device.name)
     private fun manualDir(run: CollectorRun, device: CollectorDevice) = deviceDir(run, device).resolve("manual")
+    private fun exportDir(run: CollectorRun, device: CollectorDevice) = exports.resolve(run.id).resolve(device.name)
+
+    private fun invalidateExport(run: CollectorRun, device: CollectorDevice) {
+        val folder = exportDir(run, device)
+        if (folder.exists()) check(folder.deleteRecursively())
+        // Remove the shared URI location used by 0.2.0 without touching any exported user files.
+        val legacy = exports.resolve(run.id).resolve("${device.filename}_${run.window.wake}.zip")
+        if (legacy.exists()) check(legacy.delete())
+    }
     private fun validKey(value: String) = value.matches(Regex("[a-zA-Z0-9_-]{1,80}"))
     private fun imageName(value: String) = value.matches(Regex("[a-f0-9-]{36}\\.(png|jpg|webp)"))
 
@@ -98,6 +109,7 @@ internal class CollectorStore(root: File, private val version: String, private v
     suspend fun collect(
         run: CollectorRun, source: CollectorSource, retry: Boolean, progress: (String) -> Unit
     ) {
+        invalidateExport(run, source.device)
         for (metric in source.metrics) {
             val report = reportFile(run, source.device, source.channel, metric.id)
             if (!report.isFile) atomic(report, MetricCapture(Availability.NOT_ATTEMPTED).json()
@@ -158,6 +170,66 @@ internal class CollectorStore(root: File, private val version: String, private v
         }
     }
 
+    suspend fun rederiveSamsung(original: CollectorRun, acceptedModel: String?, ownerUsedWatch: Boolean): CollectorRun {
+        val records = reviews(original, CollectorDevice.SAMSUNG).filter {
+            it.channel == SAMSUNG_COLLECTOR && it.report.string("attempt") != null
+        }
+        if (records.isEmpty()) throw CollectorFailure(Availability.UNSUPPORTED, "saved_samsung_fields_missing")
+        val bytes = dir(original).walkTopDown().filter(File::isFile).sumOf(File::length)
+        checkSpace(bytes)
+        val rebuilt = create(original.window)
+        try {
+            check(dir(original).copyRecursively(dir(rebuilt), overwrite = true))
+            atomic(dir(rebuilt).resolve("window.json"), obj("createdAt" to rebuilt.created,
+                "window" to rebuilt.window.json(), "derivedFrom" to original.id).toString())
+            for (record in records) {
+                currentCoroutineContext().ensureActive()
+                val report = reportFile(rebuilt, CollectorDevice.SAMSUNG, record.channel, record.id)
+                val attempt = checkNotNull(report.parentFile).resolve(checkNotNull(record.report.string("attempt")))
+                val files = attempt.listFiles().orEmpty().filter {
+                    it.extension == "json" && it.nameWithoutExtension.toIntOrNull()?.let { n -> n in 1..record.report.optInt("pages") } == true
+                }.sorted()
+                if (files.isEmpty()) continue
+                var rows = 0
+                var excluded = 0
+                val counts = mutableMapOf<String, Int>()
+                val mappings = mutableSetOf<String>()
+                files.forEach { page ->
+                    currentCoroutineContext().ensureActive()
+                    val data = JSONObject(page.readText())
+                    require(data.string("representation") == "serialized_sdk_typed_records")
+                    val normalized = normalizeSamsungPage(data, null, acceptedModel, ownerUsedWatch)
+                    rows += normalized.rows.size
+                    excluded += normalized.excludedByProvenance
+                    mappings += normalized.mappings
+                    normalized.provenanceCounts.forEach { (key, count) -> counts[key] = (counts[key] ?: 0) + count }
+                    atomic(attempt.resolve(page.nameWithoutExtension + ".jsonl")) { sink ->
+                        sink.bufferedWriter().use { writer -> normalized.rows.forEach { writer.appendLine(it.toString()) } }
+                    }
+                }
+                val status = when (record.status) {
+                    Availability.READY, Availability.EMPTY -> if (rows > 0) Availability.READY else Availability.EMPTY
+                    else -> record.status
+                }
+                val updated = JSONObject(record.report.toString())
+                    .put("status", status.name).put("records", rows).put("excludedByProvenance", excluded)
+                    .put("mappings", JSONArray(mappings.sorted())).put("provenanceCounts", JSONObject(counts))
+                    .put("rederivedFromSavedRaw", true)
+                if (status == Availability.READY) updated.put("reason", JSONObject.NULL)
+                atomic(report, updated.toString())
+            }
+            return rebuilt
+        } catch (error: Exception) {
+            dir(rebuilt).deleteRecursively()
+            throw error
+        }
+    }
+
+    fun delete(run: CollectorRun) {
+        check(dir(run).deleteRecursively())
+        check(exports.resolve(run.id).deleteRecursively())
+    }
+
     fun manual(run: CollectorRun, device: CollectorDevice): List<ManualValue> =
         manualDir(run, device).resolve("values.json").takeIf(File::isFile)?.let {
             JSONArray(it.readText()).objects().map(ManualValue::read).toList()
@@ -176,6 +248,7 @@ internal class CollectorStore(root: File, private val version: String, private v
             require(edit.screenshots.all { imageName(it) && manualDir(run, device).resolve("screenshots/$it").isFile })
             edit.json(run.window)
         }
+        invalidateExport(run, device)
         atomic(valuesFile, JSONArray(kept + listOfNotNull(value)).toString())
     }
 
@@ -194,6 +267,7 @@ internal class CollectorStore(root: File, private val version: String, private v
             else -> throw IllegalArgumentException()
         }
         val name = "${UUID.randomUUID()}.$extension"
+        invalidateExport(run, device)
         atomic(manualDir(run, device).resolve("screenshots/$name")) { it.write(bytes) }
         return name
     }
@@ -203,6 +277,7 @@ internal class CollectorStore(root: File, private val version: String, private v
         manual(run, device).filter { name in it.screenshots }.forEach {
             saveManual(run, device, it.copy(screenshots = it.screenshots - name))
         }
+        invalidateExport(run, device)
         manualDir(run, device).resolve("screenshots/$name").delete()
     }
 
@@ -210,6 +285,7 @@ internal class CollectorStore(root: File, private val version: String, private v
         ?.let { JSONObject(it.readText()) } ?: JSONObject()
 
     fun saveContext(run: CollectorRun, fields: JSONObject, consent: Boolean) {
+        CollectorDevice.entries.forEach { invalidateExport(run, it) }
         atomic(dir(run).resolve("context.json"), obj("consent" to consent,
             "fields" to fields, "enteredAt" to Instant.now(), "provenance" to "manual_owner_context").toString())
     }
@@ -217,11 +293,12 @@ internal class CollectorStore(root: File, private val version: String, private v
     suspend fun archive(run: CollectorRun, device: CollectorDevice): File {
         val status = reviews(run, device)
         val filename = "${device.filename}_${run.window.wake}.zip"
-        val output = exports.resolve(run.id).resolve(filename)
-        checkSpace(0)
+        invalidateExport(run, device)
+        val output = exportDir(run, device).resolve(UUID.randomUUID().toString()).resolve(filename)
+        val budget = minOf(checkSpace(0), ARCHIVE_LIMIT)
         val coroutine = currentCoroutineContext()
         atomic(output) { fileStream ->
-            ZipOutputStream(fileStream.buffered()).use { zip ->
+            ZipOutputStream(LimitedZipOutput(fileStream, budget).buffered()).use { zip ->
                 val checksums = linkedMapOf<String, String>()
                 fun entry(name: String, write: (OutputStream) -> Unit) {
                     coroutine.ensureActive()
@@ -240,14 +317,16 @@ internal class CollectorStore(root: File, private val version: String, private v
                 }
                 json("manifest.json", obj("schemaVersion" to SCHEMA_VERSION, "appVersion" to version,
                     "versionCode" to versionCode, "sourceCommit" to build, "captureTimeUtc" to run.created,
-                    "exportTimeUtc" to Instant.now(), "captureId" to run.id, "window" to run.window.json(),
+                    "exportTimeUtc" to Instant.now(), "captureId" to run.id,
+                    "derivedFrom" to JSONObject(dir(run).resolve("window.json").readText()).string("derivedFrom"),
+                    "window" to run.window.json(),
                     "requestedDevice" to device.label, "provider" to device.name.lowercase(),
                     "metricAvailability" to JSONArray(listed), "timeSelection" to "selected UTC window; whole overlapping sleep sessions; vendor daily summaries labelled",
-                    "sourcePolicy" to "normalized channels separate; unknown device retained only in raw; Garmin account scope is not device proof"))
+                    "sourcePolicy" to "channels separate; Samsung app summaries may have unknown measured device; other measurements retained only in raw; Garmin account scope is not device proof"))
                 json("diagnostics.json", obj("schemaVersion" to SCHEMA_VERSION, "metrics" to JSONArray(listed),
                     "rawRepresentations" to JSONArray(listOf("redacted_vendor_response", "serialized_sdk_typed_records"))))
                 // Group aliases for Samsung's linked SpO2 and cutaneous temperature before deduplication.
-                status.groupBy { it.channel to canonicalMetric(it.id) }.forEach { (key, metrics) ->
+                status.groupBy { it.channel to canonicalSamsungMetric(it.id) }.forEach { (key, metrics) ->
                     val (channel, metric) = key
                     val seen = hashSetOf<String>()
                     val pages = metrics.flatMap { item ->
@@ -293,21 +372,32 @@ internal class CollectorStore(root: File, private val version: String, private v
         return output
     }
 
-    private fun checkSpace(additional: Long) {
+    private fun checkSpace(additional: Long): Long {
         val existing = work.walkTopDown().filter(File::isFile).sumOf(File::length) +
             exports.walkTopDown().filter(File::isFile).sumOf(File::length)
         val volume = checkNotNull(work.parentFile)
         check(volume.mkdirs() || volume.isDirectory)
-        if (existing + additional > STORE_LIMIT || volume.usableSpace < additional + 48L * 1024 * 1024) {
-            throw CollectorFailure(Availability.ERROR, "storage_limit")
-        }
+        val remaining = minOf(STORE_LIMIT - existing, volume.usableSpace - 48L * 1024 * 1024)
+        if (additional > remaining) throw CollectorFailure(Availability.ERROR, "storage_limit")
+        return remaining
     }
 }
 
-private fun canonicalMetric(metric: String) = when (metric) {
-    "sleep_oxygen" -> "oxygen_saturation"
-    "sleep_skin_temperature" -> "skin_temperature"
-    else -> metric
+private class LimitedZipOutput(output: OutputStream, private var remaining: Long) : FilterOutputStream(output) {
+    override fun write(value: Int) {
+        reserve(1)
+        out.write(value)
+    }
+
+    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        reserve(length)
+        out.write(bytes, offset, length)
+    }
+
+    private fun reserve(length: Int) {
+        if (length > remaining) throw CollectorFailure(Availability.ERROR, "storage_limit")
+        remaining -= length
+    }
 }
 
 private fun rowIdentity(row: JSONObject): String {
