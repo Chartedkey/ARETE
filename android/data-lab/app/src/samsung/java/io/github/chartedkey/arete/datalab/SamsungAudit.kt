@@ -24,6 +24,8 @@ import com.samsung.android.sdk.health.data.request.LocalTimeFilter
 import com.samsung.android.sdk.health.data.request.LocalTimeGroup
 import com.samsung.android.sdk.health.data.request.LocalTimeGroupUnit
 import com.samsung.android.sdk.health.data.request.ReadDataRequest
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -85,16 +87,22 @@ internal class SamsungAudit(private val context: Context) : SamsungChannel {
         message
     )
 
-    override suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?): Page {
+    override suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?): Page =
+        read(metric, range, page, false)
+
+    override suspend fun collectorRead(metric: Metric, range: ClosedOpenRange, page: String?): Page =
+        read(metric, range, page, true)
+
+    private suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?, capture: Boolean): Page {
         val entry = samsungMetrics.first { it.metric == metric }
         return try {
-            entry.fetch(store, range, page, ::origin)
+            entry.fetch(store, range, page, { origin(it, capture) }, capture)
         } catch (_: AuthorizationException) {
             throw SecurityException()
         }
     }
 
-    private suspend fun origin(point: HealthDataPoint): Origin {
+    private suspend fun origin(point: HealthDataPoint, capture: Boolean): Origin {
         val source = point.dataSource
         val pkg = source?.appId.orEmpty()
         val category = when {
@@ -112,7 +120,9 @@ internal class SamsungAudit(private val context: Context) : SamsungChannel {
         val watch8 = device?.category == DeviceCategory.WATCH &&
             (model.equals("Galaxy Watch8", true) || model.equals("Galaxy Watch8 Classic", true))
         return Origin(category, device?.category ?: DeviceCategory.UNKNOWN,
-            pkg.ifBlank { "Источник не указан" }, model, watch8)
+            pkg.ifBlank { "Источник не указан" }, model, watch8,
+            manufacturer = device?.manufacturer.takeIf { capture },
+            deviceKey = source?.deviceId?.takeIf { capture && it.isNotBlank() }?.let { digest(it.toByteArray()) })
     }
 
     private suspend fun findDevice(id: String): SamsungDevice? = try {
@@ -122,7 +132,7 @@ internal class SamsungAudit(private val context: Context) : SamsungChannel {
                 DeviceGroup.MOBILE -> DeviceCategory.PHONE
                 else -> DeviceCategory.OTHER
             }
-            SamsungDevice(category, device.model?.take(80))
+            SamsungDevice(category, device.model?.take(80), device.manufacturer?.take(80))
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -131,12 +141,12 @@ internal class SamsungAudit(private val context: Context) : SamsungChannel {
     }
 }
 
-private data class SamsungDevice(val category: DeviceCategory, val model: String?)
+private data class SamsungDevice(val category: DeviceCategory, val model: String?, val manufacturer: String? = null)
 
 private class SamsungMetric(
     val metric: Metric,
     vararg types: DataType,
-    val fetch: suspend (HealthDataStore, ClosedOpenRange, String?, suspend (HealthDataPoint) -> Origin) -> Page
+    val fetch: suspend (HealthDataStore, ClosedOpenRange, String?, suspend (HealthDataPoint) -> Origin, Boolean) -> Page
 ) {
     val permissions = types.map { Permission.of(it, AccessType.READ) }
 }
@@ -163,19 +173,20 @@ private fun <T> instantMetric(
     metric: Metric,
     type: T,
     describe: (HealthDataPoint) -> PointDetails
-): SamsungMetric where T : DataType, T : InstantType = SamsungMetric(metric, type) { store, range, token, origin ->
+): SamsungMetric where T : DataType, T : InstantType = SamsungMetric(metric, type) { store, range, token, origin, capture ->
     val response = store.readData(type.readDataRequestBuilder.apply {
         setInstantTimeFilter(InstantTimeFilter.of(range.start, range.end, true, false))
         setPageSize(PAGE_SIZE)
         if (token != null) setPageToken(token)
     }.build())
-    Page(response.dataList.mapNotNull { point -> point.observation(origin(point), describe(point)) },
+    Page(response.dataList.mapNotNull { point -> point.observation(origin(point), describe(point))
+        ?.let { if (capture) it.copy(collectorFields = sdkFields(metric.key, point)) else it } },
         response.pageToken?.takeIf(String::isNotBlank))
 }
 
 private fun localEnergyScore() = SamsungMetric(
     Metric("energy_score", "Energy Score", "ENERGY_SCORE", "баллы"), DataTypes.ENERGY_SCORE
-) { store, range, token, origin ->
+) { store, range, token, origin, capture ->
     val first = range.start.atZone(range.zone).toLocalDate()
     val last = range.end.minusNanos(1).atZone(range.zone).toLocalDate()
     val response = store.readData(DataTypes.ENERGY_SCORE.readDataRequestBuilder.apply {
@@ -185,6 +196,7 @@ private fun localEnergyScore() = SamsungMetric(
     }.build())
     Page(response.dataList.mapNotNull {
         it.observation(origin(it), details(it.field("Energy Score", DataType.EnergyScoreType.ENERGY_SCORE)))
+            ?.let { row -> if (capture) row.copy(collectorFields = sdkFields("energy_score", it)) else row }
     }, response.pageToken?.takeIf(String::isNotBlank))
 }
 
@@ -192,7 +204,7 @@ private fun <T : Any> daily(
     metric: Metric,
     type: DataType,
     operation: AggregateOperation<T, AggregateRequest.LocalTimeBuilder<T>>
-) = SamsungMetric(metric.copy(aggregate = true), type) { store, range, token, _ ->
+) = SamsungMetric(metric.copy(aggregate = true), type) { store, range, token, _, _ ->
     val start = range.start.atZone(range.zone).toLocalDateTime()
     val end = range.end.atZone(range.zone).toLocalDateTime()
     val response = store.aggregateData(operation.requestBuilder.apply {
@@ -217,7 +229,7 @@ private fun associatedSleep(
     associate: DataType.SleepType.Associates,
     childType: DataType,
     describe: (HealthDataPoint) -> PointDetails
-) = SamsungMetric(metric, DataTypes.SLEEP, childType) { store, range, token, origin ->
+) = SamsungMetric(metric, DataTypes.SLEEP, childType) { store, range, token, origin, capture ->
     val parents = store.readData(DataTypes.SLEEP.readDataRequestBuilder.apply {
         setInstantTimeFilter(InstantTimeFilter.of(range.start, range.end, true, false))
         // Bound child data retained at once. The result uses the parent's page token.
@@ -243,11 +255,16 @@ private fun associatedSleep(
             response.dataList.forEach { parent ->
                 val anchor = parentStarts[parent.uid] ?: return@forEach
                 parent.getDataPointOf(childType).orEmpty().forEach { child ->
-                    child.observation(origin(child), describe(child))?.let { points += it.copy(queryAnchor = anchor) }
+                    child.observation(origin(child), describe(child))?.let {
+                        points += it.copy(queryAnchor = anchor,
+                            collectorFields = if (capture) sdkFields(metric.key, child) else null,
+                            collectorParentKey = if (capture) parent.uid?.let { uid -> digest(uid.toByteArray()) } else null)
+                    }
                 }
             }
             next = response.pageToken?.takeIf(String::isNotBlank)
             check(next == null || seen.add(next))
+            if (capture) check(seen.size <= 64)
         } while (next != null)
     }
     Page(points, parents.pageToken?.takeIf(String::isNotBlank))
@@ -337,3 +354,34 @@ private val samsungMetrics = listOf(
         details(it.field("Статус", DataType.IrregularHeartRhythmNotificationType.STATUS))
     }
 )
+
+private fun sdkFields(metric: String, point: HealthDataPoint): JSONObject = with(point) {
+    when (metric) {
+        "sleep" -> obj("duration" to getValue(DataType.SleepType.DURATION), "score" to getValue(DataType.SleepType.SLEEP_SCORE),
+            "sessions" to getValue(DataType.SleepType.SESSIONS)?.map { session ->
+                obj("startTime" to session.startTime, "endTime" to session.endTime, "duration" to session.duration,
+                    "stages" to session.stages?.map { stage ->
+                        obj("startTime" to stage.startTime, "endTime" to stage.endTime, "stage" to stage.stage.name)
+                    }?.let(::JSONArray))
+            }?.let(::JSONArray))
+        "heart_rate" -> obj("heartRate" to getValue(DataType.HeartRateType.HEART_RATE),
+            "min" to getValue(DataType.HeartRateType.MIN_HEART_RATE), "max" to getValue(DataType.HeartRateType.MAX_HEART_RATE),
+            "samples" to getValue(DataType.HeartRateType.SERIES_DATA)?.map {
+                obj("startTime" to it.startTime, "endTime" to it.endTime, "value" to it.heartRate,
+                    "min" to it.min, "max" to it.max)
+            }?.let(::JSONArray))
+        "oxygen_saturation", "sleep_oxygen" -> obj("oxygenSaturation" to getValue(DataType.BloodOxygenType.OXYGEN_SATURATION),
+            "samples" to getValue(DataType.BloodOxygenType.SERIES_DATA)?.map {
+                obj("startTime" to it.startTime, "endTime" to it.endTime, "value" to it.oxygenSaturation,
+                    "min" to it.min, "max" to it.max)
+            }?.let(::JSONArray))
+        "skin_temperature", "sleep_skin_temperature" -> obj("skinTemperature" to getValue(DataType.SkinTemperatureType.SKIN_TEMPERATURE),
+            "samples" to getValue(DataType.SkinTemperatureType.SERIES_DATA)?.map {
+                obj("startTime" to it.startTime, "endTime" to it.endTime, "value" to it.skinTemperature,
+                    "min" to it.min, "max" to it.max)
+            }?.let(::JSONArray))
+        "energy_score" -> obj("energyScore" to getValue(DataType.EnergyScoreType.ENERGY_SCORE),
+            "vendorLocalDate" to getStartLocalDateTime().toLocalDate())
+        else -> JSONObject()
+    }
+}

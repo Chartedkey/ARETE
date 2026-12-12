@@ -8,6 +8,8 @@ import androidx.health.connect.client.records.*
 import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
+import org.json.JSONArray
+import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneOffset
 import kotlin.reflect.KClass
@@ -50,9 +52,13 @@ internal class HealthAudit(context: Context) : ReadAdapter {
         })
     }
 
-    override suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?): Page {
+    override suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?): Page = read(metric, range, page, false)
+
+    suspend fun collectorRead(metric: Metric, range: ClosedOpenRange, page: String?): Page = read(metric, range, page, true)
+
+    private suspend fun read(metric: Metric, range: ClosedOpenRange, page: String?, capture: Boolean): Page {
         val type = healthTypes.first { it.metric == metric }
-        return type.page(checkNotNull(client), range, page)
+        return type.page(checkNotNull(client), range, page, capture)
     }
 }
 
@@ -64,12 +70,16 @@ private class HealthType<R : Record>(
 ) {
     val permission = HealthPermission.getReadPermission(recordClass)
 
-    suspend fun page(client: HealthConnectClient, range: ClosedOpenRange, token: String?): Page {
+    suspend fun page(client: HealthConnectClient, range: ClosedOpenRange, token: String?, capture: Boolean): Page {
         val response = client.readRecords(
             ReadRecordsRequest(recordClass, TimeRangeFilter.between(range.start, range.end),
                 pageSize = 100, pageToken = token)
         )
-        return Page(response.records.map(convert), response.pageToken)
+        return Page(response.records.map { record ->
+            val item = convert(record)
+            if (capture) item.copy(collectorFields = record.collectorFields(),
+                origin = item.origin.copy(manufacturer = record.metadata.device?.manufacturer)) else item
+        }, response.pageToken)
     }
 }
 
@@ -186,3 +196,17 @@ private val healthTypes = listOf(
         it.observation(it.startTime, it.startZoneOffset, it.endTime, it.endZoneOffset, preview = "${it.distance.inMeters} м")
     },
 )
+
+private fun Record.collectorFields(): JSONObject = when (this) {
+    is SleepSessionRecord -> obj("stages" to JSONArray(stages.map {
+        obj("startTime" to it.startTime, "endTime" to it.endTime, "stage" to it.stage)
+    }))
+    is HeartRateRecord -> obj("samples" to JSONArray(samples.map { obj("time" to it.time, "value" to it.beatsPerMinute) }))
+    is SkinTemperatureRecord -> obj("baselineCelsius" to baseline?.inCelsius, "measurementLocation" to measurementLocation,
+        "deltas" to JSONArray(deltas.map { obj("time" to it.time, "deltaCelsius" to it.delta.inCelsius) }))
+    is RestingHeartRateRecord -> obj("value" to beatsPerMinute)
+    is HeartRateVariabilityRmssdRecord -> obj("value" to heartRateVariabilityMillis, "method" to "RMSSD")
+    is RespiratoryRateRecord -> obj("value" to rate)
+    is OxygenSaturationRecord -> obj("value" to percentage.value)
+    else -> JSONObject()
+}

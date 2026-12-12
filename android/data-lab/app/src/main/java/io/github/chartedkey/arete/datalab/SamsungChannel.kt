@@ -5,6 +5,7 @@ import android.app.Activity
 internal interface SamsungChannel : ReadAdapter {
     val canRequestPermissions: Boolean
     val description: String
+    suspend fun collectorRead(metric: Metric, range: ClosedOpenRange, page: String?): Page = read(metric, range, page)
     suspend fun requestPermissions(activity: Activity)
 }
 

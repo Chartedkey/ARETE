@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.health.connect.client.HealthConnectClient
@@ -27,10 +28,22 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<LabModel>()
+    private val collector by viewModels<CollectorModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { Lab(model, this) } }
+        setContent {
+            MaterialTheme {
+                var tab by rememberSaveable { mutableIntStateOf(0) }
+                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) {
+                    TabRow(selectedTabIndex = tab) {
+                        Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Аудит") })
+                        Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Collector") })
+                    }
+                    if (tab == 0) Lab(model, this@MainActivity) else CollectorScreen(collector, model, this@MainActivity)
+                }
+            }
+        }
         model.checkUpdates(manual = false)
     }
 

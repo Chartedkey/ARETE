@@ -72,7 +72,9 @@ internal data class Origin(
     val device: DeviceCategory,
     val localLabel: String,
     val model: String? = null,
-    val watch8: Boolean = false
+    val watch8: Boolean = false,
+    val manufacturer: String? = null,
+    val deviceKey: String? = null
 )
 
 internal data class Observation(
@@ -87,7 +89,9 @@ internal data class Observation(
     val preview: String = "",
     val lastModified: Instant? = null,
     val recordingMethod: Int? = null,
-    val queryAnchor: Instant = start
+    val queryAnchor: Instant = start,
+    val collectorFields: JSONObject? = null,
+    val collectorParentKey: String? = null
 ) {
     fun overlaps(window: AuditWindow) = if (end == null) window.contains(start)
     else start < end && start < window.end && end > window.start

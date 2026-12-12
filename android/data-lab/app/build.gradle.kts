@@ -10,6 +10,8 @@ plugins {
 val releaseVersion = Properties().apply {
     rootProject.file("version.properties").inputStream().use(::load)
 }
+val sourceCommit = providers.environmentVariable("DATALAB_SOURCE_COMMIT").orElse("local").get()
+require(sourceCommit == "local" || sourceCommit.matches(Regex("[a-f0-9]{40}")))
 val debugKey = providers.environmentVariable("DATALAB_DEBUG_KEYSTORE").orNull
 val releaseKey = providers.environmentVariable("DATALAB_KEYSTORE").orNull
 val samsungAar = providers.gradleProperty("samsungHealthAar")
@@ -34,6 +36,7 @@ android {
         minSdk = if (samsungAar == null) 28 else 29
         val updatePrefix = if (samsungAar == null) "data-lab-v" else "data-lab-samsung-v"
         buildConfigField("String", "UPDATE_TAG_PREFIX", "\"$updatePrefix\"")
+        buildConfigField("String", "SOURCE_COMMIT", "\"$sourceCommit\"")
         targetSdk = 35
         versionName = releaseVersion.getProperty("versionName")
         versionCode = releaseVersion.getProperty("versionCode").toInt()
