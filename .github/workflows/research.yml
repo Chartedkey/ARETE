@@ -5,11 +5,13 @@ on:
     paths:
       - android/research/**
       - .github/workflows/research.yml
+      - .github/workflows/research-renew-index.yml
   push:
     branches: [main]
     paths:
       - android/research/**
       - .github/workflows/research.yml
+      - .github/workflows/research-renew-index.yml
 
 permissions:
   contents: read
@@ -30,6 +32,8 @@ jobs:
           java-version: '17'
       - name: Test, lint and build unsigned APK
         run: ./gradlew --no-daemon :core:test :connectors:test :update:testDebugUnitTest :app:testDebugUnitTest :data:compileDebugAndroidTestKotlin :update:compileDebugAndroidTestKotlin :app:lintDebug :data:lintDebug :update:lintDebug :app:assembleDebug
+      - name: Verify synthetic index renewal
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
       - name: Verify checked-in Room schemas
         run: git diff --exit-code -- data/schemas && test -z "$(git ls-files --others --exclude-standard -- data/schemas)"
 
@@ -89,12 +93,16 @@ jobs:
           adb shell am start -W -n io.github.chartedkey.arete.research/.MainActivity
           adb logcat -d -s ActivityTaskManager > "$RUNNER_TEMP/arete-activity.log"
           grep -F 'Displayed io.github.chartedkey.arete.research/.MainActivity' "$RUNNER_TEMP/arete-activity.log"
+          adb shell am start -W -a io.github.chartedkey.arete.research.OPEN_UPDATES -n io.github.chartedkey.arete.research/.MainActivity
+          adb shell uiautomator dump /sdcard/arete-view.xml
+          adb exec-out cat /sdcard/arete-view.xml > "$RUNNER_TEMP/arete-view.xml"
+          grep -Fq 'Обновление приложения' "$RUNNER_TEMP/arete-view.xml"
           adb install -r data/build/outputs/apk/androidTest/debug/data-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.data.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-data-tests.log"
           grep -F 'OK (4 tests)' "$RUNNER_TEMP/arete-data-tests.log"
           adb install -r update/build/outputs/apk/androidTest/debug/update-debug-androidTest.apk
-          adb shell am instrument -w -e class io.github.chartedkey.arete.research.update.AndroidUpdateTest \
+          adb shell am instrument -w -e class io.github.chartedkey.arete.research.update.AndroidUpdateTest,io.github.chartedkey.arete.research.update.UpdateOfferTest \
             io.github.chartedkey.arete.research.update.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-update-tests.log"
-          grep -F 'OK (2 tests)' "$RUNNER_TEMP/arete-update-tests.log"
+          grep -F 'OK (5 tests)' "$RUNNER_TEMP/arete-update-tests.log"

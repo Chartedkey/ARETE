@@ -1,0 +1,63 @@
+name: Prepare Research index renewal
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel to renew
+        type: choice
+        options: [test, stable]
+        required: true
+      index_commit:
+        description: Reviewed current research-update-index HEAD, full SHA
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: research-index-renewal
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'Chartedkey/ARETE' && vars.RESEARCH_INDEX_RENEWAL_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: research-metadata-renewal
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read the reviewed index commit
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          INDEX_COMMIT: ${{ inputs.index_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$CHANNEL" == test || "$CHANNEL" == stable ]]
+          [[ "$INDEX_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 origin refs/heads/research-update-index
+          test "$(git rev-parse FETCH_HEAD)" = "$INDEX_COMMIT"
+          git show "FETCH_HEAD:$CHANNEL.json" > "$RUNNER_TEMP/current-research-index.json"
+      - name: Sign and verify a renewed index
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          RESEARCH_METADATA_KEY_B64: ${{ secrets.RESEARCH_METADATA_KEY_B64 }}
+          RESEARCH_METADATA_KEY_PASSWORD: ${{ secrets.RESEARCH_METADATA_KEY_PASSWORD }}
+          RESEARCH_METADATA_KEY_ID: ${{ vars.RESEARCH_METADATA_KEY_ID }}
+          RESEARCH_METADATA_SPKI_B64: ${{ vars.RESEARCH_METADATA_SPKI_B64 }}
+          RESEARCH_METADATA_SPKI_SHA256: ${{ vars.RESEARCH_METADATA_SPKI_SHA256 }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/renewed-research-index"
+          python3 android/research/tools/renew_index.py "$CHANNEL" \
+            "$RUNNER_TEMP/current-research-index.json" "$RUNNER_TEMP/renewed-research-index/$CHANNEL.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: renewed-research-index-${{ inputs.channel }}-${{ inputs.index_commit }}
+          path: ${{ runner.temp }}/renewed-research-index/*.json
+          if-no-files-found: error
+          retention-days: 3

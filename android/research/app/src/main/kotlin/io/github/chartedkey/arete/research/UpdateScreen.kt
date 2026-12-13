@@ -28,6 +28,8 @@ internal fun UpdateScreen(
     back: () -> Unit,
     openInstallAccess: () -> Unit,
     openConfirmation: (Intent) -> Unit,
+    notificationsAllowed: Boolean,
+    openNotificationAccess: () -> Unit,
 ) {
     val busy = state.phase in setOf(UpdatePhase.CHECKING, UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING,
         UpdatePhase.INSTALLING, UpdatePhase.CONFIRMATION)
@@ -113,6 +115,9 @@ internal fun UpdateScreen(
                     }
                     UpdateSwitch("Автоматически проверять", state.automatic, !busy) { model.automatic(it) }
                     UpdateSwitch("Скачивать только по Wi-Fi", state.wifiOnly, !busy) { model.wifiOnly(it) }
+                    if (!notificationsAllowed) {
+                        OutlinedButton(onClick = openNotificationAccess) { Text("Включить уведомления") }
+                    }
                 }
             }
         }

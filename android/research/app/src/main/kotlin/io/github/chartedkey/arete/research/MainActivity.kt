@@ -1,6 +1,9 @@
 package io.github.chartedkey.arete.research
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -8,6 +11,8 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -27,6 +32,7 @@ import io.github.chartedkey.arete.research.connectors.demoAdapters
 import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.data.RoomResearchRepository
 import io.github.chartedkey.arete.research.update.UpdateChannel
+import io.github.chartedkey.arete.research.update.OPEN_RESEARCH_UPDATES
 import kotlinx.coroutines.Job
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -34,10 +40,16 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<ResearchScreenModel>()
+    private var showUpdates by mutableStateOf(false)
+    private var notificationsAllowed by mutableStateOf(false)
+    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        refreshNotifications()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        showUpdates = savedInstanceState?.getBoolean("showUpdates") ?: (intent.action == OPEN_RESEARCH_UPDATES)
         setContent {
             val useDark = when (model.state.appearance) {
                 Appearance.SYSTEM -> isSystemInDarkTheme()
@@ -52,7 +64,43 @@ class MainActivity : ComponentActivity() {
             }
             ResearchApp(model, useDark, openInstallAccess = {
                 startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", packageName, null)))
-            }, openConfirmation = ::startActivity)
+            }, openConfirmation = ::startActivity, showUpdates = showUpdates,
+                setShowUpdates = { showUpdates = it }, notificationsAllowed = notificationsAllowed,
+                openNotificationAccess = ::openNotificationAccess)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == OPEN_RESEARCH_UPDATES) showUpdates = true
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("showUpdates", showUpdates)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshNotifications()
+    }
+
+    private fun refreshNotifications() {
+        notificationsAllowed = model.updater.notificationsAllowed()
+        if (notificationsAllowed) lifecycleScope.launch { model.updater.refreshNotification() }
+    }
+
+    private fun openNotificationAccess() {
+        val preferences = getPreferences(MODE_PRIVATE)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            (!preferences.getBoolean("askedForNotifications", false) ||
+                shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))) {
+            preferences.edit().putBoolean("askedForNotifications", true).apply()
+            requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
         }
     }
 }
@@ -166,16 +214,18 @@ private val dark = darkColorScheme(
 @Composable
 private fun ResearchApp(
     model: ResearchScreenModel, useDark: Boolean, openInstallAccess: () -> Unit, openConfirmation: (Intent) -> Unit,
+    showUpdates: Boolean, setShowUpdates: (Boolean) -> Unit, notificationsAllowed: Boolean,
+    openNotificationAccess: () -> Unit,
 ) {
     val state = model.state
     var tab by rememberSaveable { mutableStateOf(Tab.OVERVIEW) }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
-    var showUpdates by rememberSaveable { mutableStateOf(false) }
     val update by model.updater.state.collectAsState()
     MaterialTheme(colorScheme = if (useDark) dark else light) {
         if (showUpdates) {
-            androidx.activity.compose.BackHandler { showUpdates = false }
-            UpdateScreen(update, model, { showUpdates = false }, openInstallAccess, openConfirmation)
+            androidx.activity.compose.BackHandler { setShowUpdates(false) }
+            UpdateScreen(update, model, { setShowUpdates(false) }, openInstallAccess, openConfirmation,
+                notificationsAllowed, openNotificationAccess)
             return@MaterialTheme
         }
         Scaffold(
@@ -251,7 +301,7 @@ private fun ResearchApp(
                                     }
                                 }
                                 Text("Версия ${update.installed.versionName} (${update.installed.versionCode})")
-                                OutlinedButton(onClick = { showUpdates = true }) { Text("Обновление приложения") }
+                                OutlinedButton(onClick = { setShowUpdates(true) }) { Text("Обновление приложения") }
                             }
                         }
                     }

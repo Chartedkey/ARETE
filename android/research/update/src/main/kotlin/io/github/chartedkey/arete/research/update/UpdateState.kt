@@ -22,12 +22,16 @@ data class UpdateState(
 
 internal data class PendingInstall(val sessionId: Int, val version: Long, val signer: String, val nonce: String)
 
-internal class UpdateSettings(context: Context) {
+internal class UpdateSettings(context: Context, private val initialChannel: UpdateChannel = UpdateChannel.TEST) {
     private val values = context.getSharedPreferences("research_update", Context.MODE_PRIVATE)
 
     var channel: UpdateChannel
-        get() = UpdateChannel.entries.firstOrNull { it.wire == values.getString("channel", null) } ?: UpdateChannel.STABLE
+        get() = UpdateChannel.entries.firstOrNull { it.wire == values.getString("channel", null) } ?: initialChannel
         set(value) = save { putString("channel", value.wire) }
+    fun rememberInitialChannel() {
+        if (!values.contains("channel")) channel = initialChannel
+    }
+
     var automatic: Boolean
         get() = values.getBoolean("automatic", true)
         set(value) = save { putBoolean("automatic", value) }
@@ -51,6 +55,9 @@ internal class UpdateSettings(context: Context) {
     fun acceptedIndex(channel: UpdateChannel): ByteArray? =
         values.getString("index.${channel.wire}", null)?.let(Base64.getDecoder()::decode)
 
+    // Keep the rollback watermark and clock when an offer can no longer be trusted.
+    fun invalidateIndex(channel: UpdateChannel) = save { remove("index.${channel.wire}") }
+
     fun acceptIndex(channel: UpdateChannel, next: Watermark, envelope: ByteArray, now: Long) = save {
         putString("watermark.${channel.wire}", "${next.sequence}|${next.digest}|${next.version}|${next.apkDigest}")
         putString("index.${channel.wire}", Base64.getEncoder().encodeToString(envelope))
@@ -65,6 +72,22 @@ internal class UpdateSettings(context: Context) {
     fun deferred(channel: UpdateChannel, version: Long, now: Instant): Boolean =
         values.getLong("deferVersion.${channel.wire}", 0) == version &&
             values.getLong("deferUntil.${channel.wire}", 0) > now.epochSecond
+
+    fun reminder(channel: UpdateChannel, version: Long): Long =
+        if (values.getLong("deferVersion.${channel.wire}", 0) == version)
+            values.getLong("deferUntil.${channel.wire}", 0) else 0
+
+    fun noticeDue(channel: UpdateChannel, version: Long, now: Instant): Boolean {
+        val notifiedVersion = values.getLong("notifiedVersion.${channel.wire}", 0)
+        val reminder = reminder(channel, version)
+        return now.epochSecond >= reminder && (version > notifiedVersion ||
+            (version == notifiedVersion && reminder > values.getLong("notifiedReminder.${channel.wire}", 0)))
+    }
+
+    fun recordNotice(channel: UpdateChannel, version: Long) = save {
+        putLong("notifiedVersion.${channel.wire}", version)
+        putLong("notifiedReminder.${channel.wire}", reminder(channel, version))
+    }
 
     fun pending(): PendingInstall? = values.getString("pending", null)?.split('|')?.let {
         check(it.size == 4)
@@ -86,7 +109,7 @@ internal class UpdateSettings(context: Context) {
     fun takeInstalledNotice(version: Long): Boolean {
         val notice = values.getLong("installedNotice", 0)
         if (notice != 0L) save { remove("installedNotice") }
-        return notice == version
+        return notice != 0L && notice == version
     }
 
     private fun save(change: SharedPreferences.Editor.() -> Unit) {

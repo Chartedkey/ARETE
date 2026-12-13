@@ -37,15 +37,17 @@ class ResearchUpdateEngine internal constructor(
     keys: Map<String, ECPublicKey>,
     private val trustedSigner: String?,
     private val clock: Clock,
+    initialChannel: UpdateChannel = UpdateChannel.TEST,
 ) {
-    constructor(context: Context, validateStorage: suspend () -> Boolean) : this(
+    constructor(context: Context, validateStorage: suspend () -> Boolean, initialChannel: UpdateChannel = UpdateChannel.TEST) : this(
         context.applicationContext, validateStorage, GitHubTransport(context.applicationContext),
-        UpdateTrust.metadataKeys, UpdateTrust.apkCertificateSha256, Clock.systemUTC(),
+        UpdateTrust.metadataKeys, UpdateTrust.apkCertificateSha256, Clock.systemUTC(), initialChannel,
     )
 
     private val apks = AndroidApks(context)
     private val installer = AndroidInstall(context)
-    private val settings = UpdateSettings(context)
+    private val settings = UpdateSettings(context, initialChannel)
+    private val notices = UpdateNotifications(context)
     private val index = SignedIndex(context.packageName, keys)
     private val configured = keys.isNotEmpty() && trustedSigner != null
     private val directory = File(context.cacheDir, "research-update")
@@ -83,11 +85,15 @@ class ResearchUpdateEngine internal constructor(
     suspend fun check(manual: Boolean) = exclusive {
         if (settings.pending() != null || settings.storageBlocked) return@exclusive
         val channel = settings.channel
-        val now = checkedTime(channel)
+        val now = clock.instant()
         val attempt = settings.attempt(channel)
         val cooldown = if (attempt <= settings.checked(channel)) 6 * 3600 else 30 * 60
         if (!manual && (!settings.automatic || now.epochSecond - attempt in 0L until cooldown.toLong())) return@exclusive
         if (!configured) fail(UpdateError.TRUST_UNCONFIGURED)
+        // A terminated or failed verification must never make the preceding offer usable again.
+        latest = null
+        settings.invalidateIndex(channel)
+        checkedTime(channel)
         settings.attempt(channel, now.epochSecond)
         publish(UpdatePhase.CHECKING)
         val envelope = transport.index(channel)
@@ -98,19 +104,24 @@ class ResearchUpdateEngine internal constructor(
         settings.acceptIndex(channel, release.watermark(), envelope, clock.instant().epochSecond)
         if (release.info.version.versionCode <= state.value.installed.versionCode) {
             latest = null
+            notices.cancel()
             publish(UpdatePhase.CURRENT)
         } else {
             if (release.minSdk > Build.VERSION.SDK_INT) fail(UpdateError.UNSUPPORTED_ANDROID)
             latest = release
             val deferred = !manual && settings.deferred(channel, release.info.version.versionCode, now)
             publish(if (deferred) UpdatePhase.DEFERRED else UpdatePhase.AVAILABLE)
+            syncNotification()
         }
     }
 
     suspend fun selectChannel(channel: UpdateChannel) = exclusive {
-        if (settings.pending() != null || settings.channel == channel) return@exclusive
+        if (settings.pending() != null) return@exclusive
+        if (settings.channel == channel) return@exclusive
         settings.channel = channel
+        notices.cancel()
         restoreCachedRelease()
+        syncNotification()
     }
 
     suspend fun setAutomatic(automatic: Boolean) = exclusive {
@@ -128,6 +139,7 @@ class ResearchUpdateEngine internal constructor(
         val version = latest?.info?.version?.versionCode ?: return@exclusive
         if (settings.pending() != null) return@exclusive
         settings.defer(settings.channel, version, clock.instant().plus(Duration.ofDays(1)))
+        notices.cancel()
         publish(UpdatePhase.DEFERRED)
     }
 
@@ -137,6 +149,7 @@ class ResearchUpdateEngine internal constructor(
         val signer = trustedSigner ?: fail(UpdateError.TRUST_UNCONFIGURED)
         if (checkedTime(settings.channel) >= release.expiresAt) fail(UpdateError.EXPIRED)
         if (!installer.allowed()) fail(UpdateError.INSTALL_ACCESS)
+        notices.cancel()
         if (!directory.exists() && !directory.mkdirs()) fail(UpdateError.STORAGE)
         var file: File? = null
         var sessionId: Int? = null
@@ -177,9 +190,26 @@ class ResearchUpdateEngine internal constructor(
 
     suspend fun takeConfirmation(): Intent? = withContext(Dispatchers.IO) {
         writes.withLock {
-            confirmation.also {
-                confirmation = null
-                if (it != null) publish(UpdatePhase.INSTALLING)
+            val intent = confirmation ?: return@withLock null
+            val pending = settings.pending() ?: return@withLock null
+            val channel = settings.channel
+            confirmation = null
+            try {
+                val envelope = settings.acceptedIndex(channel) ?: fail(UpdateError.BAD_INDEX)
+                val release = verifiedCachedRelease(channel, envelope)
+                if (release.info.version.versionCode != pending.version || release.signerSha256 != pending.signer) {
+                    fail(UpdateError.INVALID_APK)
+                }
+                publish(UpdatePhase.INSTALLING)
+                intent
+            } catch (failure: UpdateFailure) {
+                latest = null
+                notices.cancel()
+                installer.abandon(pending.sessionId)
+                settings.pending(null)
+                settings.invalidateIndex(channel)
+                publish(UpdatePhase.ERROR, failure.reason)
+                null
             }
         }
     }
@@ -235,6 +265,7 @@ class ResearchUpdateEngine internal constructor(
     private suspend fun initialize() = withContext(Dispatchers.IO) {
         initialization.withLock {
             if (initialized) return@withLock
+            settings.rememberInitialChannel()
             directory.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() }
             writes.withLock {
                 val pending = settings.pending()
@@ -250,7 +281,10 @@ class ResearchUpdateEngine internal constructor(
                     settings.storageBlocked -> publish(UpdatePhase.ERROR, UpdateError.STORAGE)
                     settings.takeInstalledNotice(apks.installed().version.versionCode) -> publish(UpdatePhase.INSTALLED)
                     !configured -> publish(UpdatePhase.ERROR, UpdateError.TRUST_UNCONFIGURED)
-                    else -> restoreCachedRelease()
+                    else -> {
+                        restoreCachedRelease()
+                        syncNotification()
+                    }
                 }
             }
             initialized = true
@@ -270,9 +304,7 @@ class ResearchUpdateEngine internal constructor(
             return
         }
         try {
-            val cached = index.verify(envelope, channel, checkedTime(channel))
-            if (settings.watermark(channel) != cached.watermark()) fail(UpdateError.ROLLBACK)
-            if (cached.signerSha256 != trustedSigner || apks.installed().signerDigest != trustedSigner) fail(UpdateError.INVALID_APK)
+            val cached = verifiedCachedRelease(channel, envelope)
             if (cached.info.version.versionCode <= state.value.installed.versionCode) {
                 publish(UpdatePhase.CURRENT)
                 return
@@ -282,8 +314,16 @@ class ResearchUpdateEngine internal constructor(
             val deferred = settings.deferred(channel, cached.info.version.versionCode, clock.instant())
             publish(if (deferred) UpdatePhase.DEFERRED else UpdatePhase.AVAILABLE)
         } catch (failure: UpdateFailure) {
+            settings.invalidateIndex(channel)
             publish(UpdatePhase.ERROR, failure.reason)
         }
+    }
+
+    private fun verifiedCachedRelease(channel: UpdateChannel, envelope: ByteArray): SignedRelease {
+        val cached = index.verify(envelope, channel, checkedTime(channel))
+        if (settings.watermark(channel) != cached.watermark()) fail(UpdateError.ROLLBACK)
+        if (cached.signerSha256 != trustedSigner || apks.installed().signerDigest != trustedSigner) fail(UpdateError.INVALID_APK)
+        return cached
     }
 
     private fun checkedTime(channel: UpdateChannel): Instant {
@@ -311,8 +351,28 @@ class ResearchUpdateEngine internal constructor(
             false
         }
         latest = null
+        notices.cancel()
         settings.finishInstall(healthy, pending.version)
         publish(if (healthy) UpdatePhase.INSTALLED else UpdatePhase.ERROR, if (healthy) null else UpdateError.STORAGE)
+    }
+
+    fun notificationsAllowed(): Boolean = notices.allowed()
+
+    suspend fun refreshNotification() = exclusive { syncNotification() }
+
+    private fun syncNotification() {
+        val release = latest
+        val now = clock.instant()
+        val channel = settings.channel
+        if (release == null || now >= release.expiresAt || settings.pending() != null ||
+            settings.storageBlocked || settings.deferred(channel, release.info.version.versionCode, now)) {
+            notices.cancel()
+            return
+        }
+        val version = release.info.version.versionCode
+        if (settings.noticeDue(channel, version, now) && notices.post(release, now)) {
+            settings.recordNotice(channel, version)
+        }
     }
 
     private fun schedule() {
@@ -333,17 +393,29 @@ class ResearchUpdateEngine internal constructor(
             initialize()
             action()
         } catch (cancelled: CancellationException) {
+            if (state.value.phase == UpdatePhase.CHECKING) {
+                notices.cancel()
+                publish(UpdatePhase.CANCELLED)
+            }
             if (state.value.phase in setOf(UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING, UpdatePhase.INSTALLING)) {
                 publish(UpdatePhase.CANCELLED)
             }
             throw cancelled
         } catch (failure: UpdateFailure) {
             if (failure.reason in setOf(UpdateError.EXPIRED, UpdateError.ROLLBACK, UpdateError.INVALID_APK,
-                    UpdateError.UNSUPPORTED_ANDROID, UpdateError.WRONG_CHANNEL, UpdateError.BAD_SIGNATURE, UpdateError.BAD_INDEX)) latest = null
+                    UpdateError.UNSUPPORTED_ANDROID, UpdateError.WRONG_CHANNEL, UpdateError.BAD_SIGNATURE,
+                    UpdateError.BAD_INDEX, UpdateError.UNKNOWN_KEY)) {
+                latest = null
+                notices.cancel()
+                settings.invalidateIndex(settings.channel)
+            }
+            if (latest == null) notices.cancel()
             publish(UpdatePhase.ERROR, failure.reason)
         } catch (_: IOException) {
+            if (latest == null) notices.cancel()
             publish(UpdatePhase.ERROR, UpdateError.HTTP)
         } catch (_: Exception) {
+            if (latest == null) notices.cancel()
             publish(UpdatePhase.ERROR, UpdateError.INSTALL_FAILED)
         } finally {
             operation.unlock()
