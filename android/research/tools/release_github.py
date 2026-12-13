@@ -14,7 +14,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
 from release_pipeline import (CHANNELS, MAX_APK, apk_checks, asset_name, asset_url, audit_dependencies,
-                              deliver, load_trust, release_tag, renew_due, sha256_file, sign_apk, sign_index, validate_request)
+                              deliver, known_secrets, load_trust, reject_secret, release_tag, renew_due,
+                              sign_apk, sign_index, validate_request)
 from renew_index import read_json
 
 REPO = "Chartedkey/ARETE"
@@ -247,6 +248,7 @@ def main():
         if not args.notes or len(args.notes.encode("utf-16-le")) // 2 > 4000 or any(
                 (ord(ch) < 32 or 127 <= ord(ch) <= 159) and ch not in "\n\t" for ch in args.notes):
             raise ValueError("Release notes are empty or malformed")
+        reject_secret(args.notes.encode("utf-8"), known_secrets())
         audit_dependencies(args.inventory, args.policy)
         # Verify the separately stored index signer before reserving or publishing any APK.
         sign_index({"probe": "ARETE Research release signer"}, public)

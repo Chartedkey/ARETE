@@ -80,11 +80,30 @@ def audit_dependencies(inventory, policy):
         raise ValueError("A vendor SDK is present in the release inventory")
 
 
+def known_secrets():
+    material = []
+    for name in ("RESEARCH_APK_STORE_B64", "RESEARCH_APK_STORE_PASSWORD",
+                 "RESEARCH_METADATA_KEY_B64", "RESEARCH_METADATA_KEY_PASSWORD", "GH_TOKEN"):
+        value = os.getenv(name)
+        if value and len(value) >= 12:
+            material.append(value.encode())
+            if name.endswith("_B64"):
+                material.append(base64.b64decode(value, validate=True))
+    return material
+
+
+def reject_secret(data, material):
+    if SECRET.search(data) or any(secret in data for secret in material):
+        raise ValueError("Secret material detected in a release input")
+
+
 def apk_checks(path, version, code, trust_path, tools, policy):
     raw_trust, trust, _ = load_trust(trust_path)
     size = path.stat().st_size
     if not 0 < size <= MAX_APK or path.name != asset_name(version):
         raise ValueError("Invalid APK size or name")
+    material = known_secrets()
+    overlap = max((512, *(len(secret) for secret in material)))
     with zipfile.ZipFile(path) as archive:
         entries = archive.infolist()
         if len(entries) != len({entry.filename for entry in entries}) or sum(e.file_size for e in entries) > MAX_APK * 4:
@@ -99,9 +118,11 @@ def apk_checks(path, version, code, trust_path, tools, policy):
             with archive.open(entry) as stream:
                 window = b""
                 while chunk := stream.read(1024 * 1024):
-                    if SECRET.search(window + chunk) or b"Lio/github/chartedkey/arete/research/update/UpdateOfferTest;" in window + chunk:
-                        raise ValueError("Secret or test material in APK")
-                    window = chunk[-512:]
+                    combined = window + chunk
+                    reject_secret(combined, material)
+                    if b"Lio/github/chartedkey/arete/research/update/UpdateOfferTest;" in combined:
+                        raise ValueError("Test code found in APK")
+                    window = combined[-overlap:]
 
     info = command([str(tools / "aapt"), "dump", "badging", str(path)]).decode()
     package = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", info, re.M)

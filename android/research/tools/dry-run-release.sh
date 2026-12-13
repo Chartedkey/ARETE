@@ -20,7 +20,7 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -aes-256-cbc
 openssl pkey -in "$work/key.pem" -passin env:RESEARCH_METADATA_KEY_PASSWORD -pubout -outform DER -out "$work/spki.der"
 export RESEARCH_APK_STORE_B64=$(base64 < "$work/fixture.p12" | tr -d '\n')
 export RESEARCH_METADATA_KEY_B64=$(base64 < "$work/key.pem" | tr -d '\n')
-# No key variables or passwords go to Gradle.
+# Neither the separately encrypted synthetic keys nor their passwords go to Gradle.
 build() {
   env -u RESEARCH_APK_STORE_B64 -u RESEARCH_APK_STORE_PASSWORD -u RESEARCH_METADATA_KEY_B64 \
     -u RESEARCH_METADATA_KEY_PASSWORD "$gradle" "$@"
@@ -100,8 +100,10 @@ build --no-daemon :update:testDebugUnitTest --tests '*ReleaseFixtureProtocolTest
 # Exercise production packaging only in an isolated source copy.
 python3 - "$work" <<'PY'
 from pathlib import Path
+import base64
 import json
 import shutil
+import subprocess
 import sys
 root = Path(sys.argv[1])
 project = root / "production-check"
@@ -110,6 +112,10 @@ release = project / "app" / "release-trust"
 release.mkdir(exist_ok=True)
 trust = json.loads((root / "fixture-assets" / "research-update-trust.json").read_text())
 trust["apkCertificateSha256"] = "0" * 64
+# Use a distinct synthetic public key in the isolated production build and discard its private half.
+private = subprocess.check_output(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1"])
+public = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=private)
+trust["metadataSpkiBase64"] = base64.b64encode(public).decode()
 (release / "research-update-trust.json").write_text(json.dumps(trust))
 PY
 (

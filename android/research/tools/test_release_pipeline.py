@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from release_github import IndexRepository
 from release_pipeline import (asset_name, checked_index, deliver, plan_release, renew_due,
-                              validate_request, verify_index)
+                              reject_secret, validate_request)
 
 
 def entry(code=1, version="0.1.0", channel="test"):
@@ -75,6 +75,12 @@ class PipelineTest(unittest.TestCase):
                                                "-passin", "env:RESEARCH_METADATA_KEY_PASSWORD", "-outform", "DER"])
         os.environ["RESEARCH_METADATA_KEY_B64"] = base64.b64encode(key.read_bytes()).decode()
         self.now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+
+    def test_secret_markers_and_known_values_are_rejected(self):
+        for value in (b"-----BEGIN ENCRYPTED PRIVATE KEY-----", b"prefix fixture-password suffix"):
+            with self.assertRaises(ValueError):
+                reject_secret(value, [b"fixture-password"])
+        reject_secret(b"ordinary release notes", [b"fixture-password"])
 
     def test_version_codes_are_shared_and_invalid_channels_fail(self):
         with self.assertRaises(ValueError):
