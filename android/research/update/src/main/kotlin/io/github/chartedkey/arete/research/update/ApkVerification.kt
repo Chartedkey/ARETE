@@ -39,11 +39,11 @@ internal class AndroidApks(private val context: Context) {
         } catch (_: Exception) {
             fail(UpdateError.INVALID_APK)
         }
-        if (!result.isVerified || result.signerCertificates.size != 1 ||
-            result.signerCertificates.single().encoded.sha256() != trustedSigner) fail(UpdateError.INVALID_APK)
-        val archive = manager.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES)
-            ?: fail(UpdateError.INVALID_APK)
-        return identity(archive)
+        val signer = result.signerCertificates.singleOrNull()?.encoded?.sha256()
+        if (!result.isVerified || signer != trustedSigner) fail(UpdateError.INVALID_APK)
+        // Android 9 can omit SigningInfo for an archive. The signer comes from the verified APK bytes.
+        val archive = manager.getPackageArchiveInfo(file.path, 0) ?: fail(UpdateError.INVALID_APK)
+        return identity(archive).copy(signerDigest = signer)
     }
 
     private fun identity(info: PackageInfo): ApkIdentity {
