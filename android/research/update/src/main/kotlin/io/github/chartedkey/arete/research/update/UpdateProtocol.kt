@@ -63,12 +63,6 @@ internal object GitHubRoutes {
         redirectPath.matches(uri.rawPath.orEmpty())
 }
 
-internal object UpdateTrust {
-    // Configured with public material only during the approved signing and release setup.
-    val metadataKeys: Map<String, ECPublicKey> = emptyMap()
-    val apkCertificateSha256: String? = null
-}
-
 internal class SignedIndex(private val appId: String, private val keys: Map<String, ECPublicKey>) {
     fun verify(bytes: ByteArray, channel: UpdateChannel, now: Instant): SignedRelease {
         if (bytes.size !in 1..INDEX_LIMIT) fail(UpdateError.BAD_INDEX)

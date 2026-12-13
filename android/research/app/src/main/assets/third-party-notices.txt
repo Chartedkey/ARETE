@@ -1,0 +1,21 @@
+ARETE Research uses third-party components distributed under the Apache License, Version 2.0.
+The license text is included as third-party-apache-2.0.txt. Upstream components retain their own notices.
+
+AndroidX, Compose, WorkManager, Room and AndroidX SQLite
+https://android.googlesource.com/platform/frameworks/support/
+
+Android APK Signature Scheme verification library (apksig)
+https://android.googlesource.com/platform/tools/apksig/
+
+Gson, Error Prone annotations and Guava ListenableFuture
+https://github.com/google/gson
+https://github.com/google/error-prone
+https://github.com/google/guava
+
+Kotlin, Kotlin Coroutines and JetBrains Java annotations
+https://github.com/JetBrains/kotlin
+https://github.com/Kotlin/kotlinx.coroutines
+https://github.com/JetBrains/java-annotations
+
+JSpecify annotations
+https://github.com/jspecify/jspecify
