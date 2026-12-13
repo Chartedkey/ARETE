@@ -1,10 +1,18 @@
 package io.github.chartedkey.arete.research
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -23,17 +31,25 @@ import androidx.lifecycle.viewModelScope
 import io.github.chartedkey.arete.research.connectors.demoAdapters
 import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.data.RoomResearchRepository
-import io.github.chartedkey.arete.research.update.InstalledBuild
+import io.github.chartedkey.arete.research.update.UpdateChannel
+import io.github.chartedkey.arete.research.update.OPEN_RESEARCH_UPDATES
+import kotlinx.coroutines.Job
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<ResearchScreenModel>()
+    private var showUpdates by mutableStateOf(false)
+    private var notificationsAllowed by mutableStateOf(false)
+    private val requestNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        refreshNotifications()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        showUpdates = savedInstanceState?.getBoolean("showUpdates") ?: (intent.action == OPEN_RESEARCH_UPDATES)
         setContent {
             val useDark = when (model.state.appearance) {
                 Appearance.SYSTEM -> isSystemInDarkTheme()
@@ -46,7 +62,45 @@ class MainActivity : ComponentActivity() {
                     isAppearanceLightNavigationBars = !useDark
                 }
             }
-            ResearchApp(model, useDark)
+            ResearchApp(model, useDark, openInstallAccess = {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", packageName, null)))
+            }, openConfirmation = ::startActivity, showUpdates = showUpdates,
+                setShowUpdates = { showUpdates = it }, notificationsAllowed = notificationsAllowed,
+                openNotificationAccess = ::openNotificationAccess)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == OPEN_RESEARCH_UPDATES) showUpdates = true
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("showUpdates", showUpdates)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshNotifications()
+    }
+
+    private fun refreshNotifications() {
+        notificationsAllowed = model.updater.notificationsAllowed()
+        if (notificationsAllowed) lifecycleScope.launch { model.updater.refreshNotification() }
+    }
+
+    private fun openNotificationAccess() {
+        val preferences = getPreferences(MODE_PRIVATE)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            (!preferences.getBoolean("askedForNotifications", false) ||
+                shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))) {
+            preferences.edit().putBoolean("askedForNotifications", true).apply()
+            requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
         }
     }
 }
@@ -65,17 +119,42 @@ internal data class ScreenState(
 )
 
 internal class ResearchScreenModel(application: Application) : AndroidViewModel(application) {
-    private val repository = RoomResearchRepository.open(application)
+    private val graph = application as ResearchApplication
+    private val repository = graph.repository
+    val updater = graph.updateEngine
+    private var downloadJob: Job? = null
     private val registry = AdapterRegistry(demoAdapters())
     val adapters = registry.descriptors
-    val build = InstalledBuild(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toLong())
 
     var state by mutableStateOf(ScreenState())
         private set
 
-    init { perform { } }
+    init {
+        viewModelScope.launch { updater.start() }
+        perform { }
+    }
 
-    fun add(descriptor: AdapterDescriptor) = perform {
+    fun checkUpdate() = viewModelScope.launch { updater.check(manual = true) }
+    fun channel(channel: UpdateChannel) = viewModelScope.launch { updater.selectChannel(channel) }
+    fun automatic(enabled: Boolean) = viewModelScope.launch { updater.setAutomatic(enabled) }
+    fun wifiOnly(enabled: Boolean) = viewModelScope.launch { updater.setWifiOnly(enabled) }
+    fun defer() = viewModelScope.launch { updater.remindLater() }
+    fun download() {
+        if (downloadJob?.isActive != true) downloadJob = viewModelScope.launch { updater.downloadAndInstall() }
+    }
+    fun cancelUpdate() {
+        if (downloadJob?.isActive == true) downloadJob?.cancel()
+        else viewModelScope.launch { updater.cancelInstall() }
+    }
+    fun confirm(launch: (Intent) -> Unit) = viewModelScope.launch {
+        updater.takeConfirmation()?.let {
+            try { launch(it) } catch (_: android.content.ActivityNotFoundException) { updater.cancelInstall() }
+        }
+    }
+
+    private fun write(operation: suspend () -> Unit) = perform { updater.coordinatedWrite(operation) }
+
+    fun add(descriptor: AdapterDescriptor) = write {
         val adapter = checkNotNull(registry.find(descriptor.provider))
         val connectionId = ConnectionId(UUID.randomUUID().toString())
         val sourceId = SourceId(UUID.randomUUID().toString())
@@ -92,9 +171,9 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         } while (!checkNotNull(checkpoint).complete)
     }
 
-    fun disconnect(id: ConnectionId) = perform { repository.disconnect(id) }
+    fun disconnect(id: ConnectionId) = write { repository.disconnect(id) }
 
-    fun changeAppearance(appearance: Appearance) = perform {
+    fun changeAppearance(appearance: Appearance) = write {
         repository.putSetting("appearance", appearance.name)
     }
 
@@ -133,11 +212,22 @@ private val dark = darkColorScheme(
 )
 
 @Composable
-private fun ResearchApp(model: ResearchScreenModel, useDark: Boolean) {
+private fun ResearchApp(
+    model: ResearchScreenModel, useDark: Boolean, openInstallAccess: () -> Unit, openConfirmation: (Intent) -> Unit,
+    showUpdates: Boolean, setShowUpdates: (Boolean) -> Unit, notificationsAllowed: Boolean,
+    openNotificationAccess: () -> Unit,
+) {
     val state = model.state
     var tab by rememberSaveable { mutableStateOf(Tab.OVERVIEW) }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
+    val update by model.updater.state.collectAsState()
     MaterialTheme(colorScheme = if (useDark) dark else light) {
+        if (showUpdates) {
+            androidx.activity.compose.BackHandler { setShowUpdates(false) }
+            UpdateScreen(update, model, { setShowUpdates(false) }, openInstallAccess, openConfirmation,
+                notificationsAllowed, openNotificationAccess)
+            return@MaterialTheme
+        }
         Scaffold(
             bottomBar = {
                 Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
@@ -210,7 +300,8 @@ private fun ResearchApp(model: ResearchScreenModel, useDark: Boolean) {
                                         Text(appearance.title)
                                     }
                                 }
-                                Text("Версия ${model.build.versionName} (${model.build.versionCode})")
+                                Text("Версия ${update.installed.versionName} (${update.installed.versionCode})")
+                                OutlinedButton(onClick = { setShowUpdates(true) }) { Text("Обновление приложения") }
                             }
                         }
                     }

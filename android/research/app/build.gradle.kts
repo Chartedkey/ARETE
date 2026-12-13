@@ -4,15 +4,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 val internalKey = providers.environmentVariable("RESEARCH_INTERNAL_DEBUG_KEYSTORE").orNull
+val updateChannel = providers.gradleProperty("researchUpdateChannel").orElse("test").get()
+require(updateChannel in setOf("test", "stable")) { "researchUpdateChannel must be test or stable." }
 android {
     namespace = "io.github.chartedkey.arete.research"
     compileSdk = 36
     defaultConfig {
         applicationId = "io.github.chartedkey.arete.research"
         minSdk = 28
-        targetSdk = 35
+        targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("String", "INITIAL_UPDATE_CHANNEL", "\"$updateChannel\"")
     }
     buildTypes {
         debug {
