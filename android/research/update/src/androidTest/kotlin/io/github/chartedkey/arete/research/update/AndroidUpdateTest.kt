@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.io.RandomAccessFile
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,7 +39,7 @@ class AndroidUpdateTest {
         }
     }
 
-    @Test fun durableStateKeepsPerChannelWatermarksAndInstallationBarrier() {
+    @Test fun durableStateKeepsPerChannelWatermarksAndInstallationBarrier() = runBlocking {
         val settings = UpdateSettings(context)
         val mark = Watermark(5, "index", 2, "apk")
         val pending = PendingInstall(1, 2, "synthetic", "nonce")
@@ -57,6 +58,21 @@ class AndroidUpdateTest {
             assertFalse(settings.storageBlocked)
             assertTrue(settings.takeInstalledNotice(pending.version))
             assertFalse(settings.takeInstalledNotice(pending.version))
+
+            // Simulate process recreation after PackageInstaller replaced the app.
+            val installed = AndroidApks(context).installed()
+            settings.pending(pending.copy(version = installed.version.versionCode, signer = checkNotNull(installed.signerDigest)))
+            var checked = false
+            val restarted = ResearchUpdateEngine(context) {
+                checked = true
+                true
+            }
+            restarted.start()
+            assertTrue(checked)
+            assertEquals(UpdatePhase.INSTALLED, restarted.state.value.phase)
+            assertEquals(installed.version, restarted.state.value.installed)
+            assertNull(settings.pending())
+            assertEquals("write permitted", restarted.coordinatedWrite { "write permitted" })
         } finally {
             assertTrue(context.getSharedPreferences("research_update", 0).edit().clear().commit())
         }
