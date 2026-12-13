@@ -1,0 +1,159 @@
+package io.github.chartedkey.arete.research.data
+
+import androidx.room.testing.MigrationTestHelper
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import io.github.chartedkey.arete.research.core.*
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import org.junit.*
+import org.junit.Assert.*
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class RepositoryTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+    private val name = "test-${UUID.randomUUID()}.db"
+    private val directory = File(context.cacheDir, name)
+    private lateinit var database: ResearchDatabase
+    private lateinit var repo: ResearchRepository
+
+    private val hrv = MetricId("hrv")
+    private val unit = UnitCode("ms")
+    private val source = SourceId("first")
+    private val provider = ProviderId("fixture")
+    private val epoch = Instant.parse("2026-10-25T01:30:00Z")
+    private val interval = ObservedInterval(epoch, startOffset = ZoneOffset.ofHours(1),
+        localDate = LocalDate.of(2026, 10, 25), zone = ZoneId.of("Europe/Berlin"))
+    private val raw = Original("input", "text/plain", "synthetic input".toByteArray())
+
+    @get:Rule val migration = MigrationTestHelper(instrumentation, ResearchDatabase::class.java)
+
+    @Before fun open() {
+        database = ResearchDatabase.open(context, name)
+        repo = RoomResearchRepository(database, OriginalFiles(directory))
+    }
+
+    @After fun cleanup() {
+        database.close()
+        context.deleteDatabase(name)
+        directory.deleteRecursively()
+    }
+
+    private suspend fun register(id: SourceId, providerId: ProviderId = provider) {
+        val connectionId = ConnectionId(id.value)
+        repo.register(
+            Connection(connectionId, providerId, AccountRef(id.value), id.value, ConnectionState.CONNECTED),
+            Source(id, connectionId, id.value, true),
+            listOf(Device(connectionId, DeviceRef("watch"), "Watch", null), Device(connectionId, DeviceRef("sensor"), "Sensor", "synthetic")),
+            listOf(MetricDefinition(hrv, "HRV", unit, ValueKind.SCALAR)),
+        )
+    }
+
+    private fun measure(id: String, revision: Long = 1, value: Double? = 0.0, method: Method = Method.RMSSD,
+                        device: DeviceRef = DeviceRef("watch"), metric: MetricId = hrv) =
+        Measurement(id, revision, metric, unit, interval, Provenance(device, "demo", null, method), value, originalKey = raw.key)
+
+    private suspend fun write(expected: Checkpoint?, vararg values: Measurement, cursor: String? = null): WriteOutcome =
+        repo.savePage(source, expected, ResearchPage(values.toList(), if (values.isEmpty()) emptyList() else listOf(raw),
+            mapOf(hrv to if (values.isEmpty()) Availability.EMPTY else Availability.AVAILABLE), cursor))
+
+    private suspend fun accept(expected: Checkpoint?, vararg values: Measurement, cursor: String? = null): Checkpoint =
+        (write(expected, *values, cursor = cursor) as WriteOutcome.Accepted).checkpoint
+
+    @Test fun sourceCountsAndAdditionalProviderUseSameSchema() = runBlocking {
+        assertTrue(repo.connections().isEmpty())
+        repeat(7) { index ->
+            register(SourceId("source-$index"), if (index < 2) provider else ProviderId("demo-$index"))
+            assertEquals(index + 1, repo.connections().size)
+        }
+        assertEquals(2, repo.connections().count { it.provider == provider })
+        assertTrue(database.rows().hasDevice("source-0", "watch"))
+        assertTrue(database.rows().hasDevice("source-0", "sensor"))
+        assertTrue(database.rows().hasDevice("source-1", "watch"))
+    }
+
+    @Test fun revisionsDeduplicationEmptyResponseAndReopenPreserveHistory() = runBlocking {
+        register(source)
+        val initial = measure("hrv")
+        val first = accept(null, initial)
+        assertEquals(WriteOutcome.StaleCheckpoint, write(null, initial))
+        val replay = accept(first, initial)
+        assertEquals(1, repo.history(false).size)
+
+        val corrected = measure("hrv", 3, 41.0)
+        val late = measure("hrv", 2, 39.0)
+        val sdnn = measure("sdnn", value = null, method = Method.SDNN, device = DeviceRef("sensor"))
+        val unknown = measure("unclassified", value = 40.0, method = Method.UNKNOWN)
+        val partial = accept(replay, corrected, sdnn, unknown, cursor = "next")
+        val complete = accept(partial, late)
+        assertEquals(WriteOutcome.InvalidPage, write(complete, corrected.copy(value = 47.0)))
+        val empty = accept(complete)
+        assertEquals(Availability.EMPTY, repo.availability(source)[hrv])
+
+        database.close()
+        open()
+        val history = repo.history(false)
+        assertEquals(5, history.size)
+        assertEquals(0.0, history.single { it.measurement == initial.withoutLocalKey() }.measurement.value)
+        assertNull(history.single { it.measurement.provenance.method == Method.SDNN }.measurement.value)
+        assertEquals(setOf(Method.RMSSD, Method.SDNN, Method.UNKNOWN), history.map { it.measurement.provenance.method }.toSet())
+        assertTrue(history.all { it.measurement.interval == interval })
+        assertEquals(corrected.withoutLocalKey(), repo.history(true).single { it.measurement.recordId == "hrv" }.measurement)
+        val digest = checkNotNull(history.first().originalDigest)
+        assertEquals(OriginalStatus.AVAILABLE, repo.inspectOriginal(digest))
+        assertTrue(File(directory, digest).delete())
+        assertEquals(OriginalStatus.MISSING, repo.inspectOriginal(digest))
+        assertEquals(5, repo.history(false).size)
+
+        repo.disconnect(ConnectionId(source.value))
+        assertTrue(repo.history(false).none { it.sourceIsConnected })
+        assertEquals(empty, repo.checkpoint(source))
+        assertEquals(WriteOutcome.Disconnected, write(empty, corrected))
+    }
+
+    @Test fun invalidMeasurementRollsBackFactsAndCheckpoint() = runBlocking {
+        register(source)
+        val before = accept(null, measure("previous"), cursor = "next")
+        val outcome = write(before, measure("valid"), measure("invalid", metric = MetricId("missing")))
+        assertEquals(WriteOutcome.InvalidPage, outcome)
+        assertEquals(before, repo.checkpoint(source))
+        assertEquals(listOf("previous"), repo.history(false).map { it.measurement.recordId })
+        accept(before, measure("valid"))
+        assertEquals(2, repo.history(false).size)
+    }
+
+    @Test fun migrationPreservesV1ObservationAndEnablesEdits() = runBlocking {
+        val migratedName = "migrated-${UUID.randomUUID()}.db"
+        try {
+            migration.createDatabase(migratedName, 1).use { db ->
+                db.execSQL("INSERT INTO observations (id, occurredAt, note) VALUES ('old', '2026-10-25T01:30:00Z', 'synthetic note')")
+                db.execSQL("INSERT INTO settings (`key`, value) VALUES ('appearance', 'DARK')")
+            }
+            migration.runMigrationsAndValidate(migratedName, 2, true, ResearchDatabase.MIGRATION_1_2).close()
+            val db = ResearchDatabase.open(context, migratedName)
+            try {
+                val migrated = RoomResearchRepository(db, OriginalFiles(directory))
+                val original = Observation("old", epoch, "synthetic note")
+                assertEquals(listOf(original), migrated.observations())
+                assertEquals("DARK", migrated.setting("appearance"))
+                val edited = original.copy(note = "edited", editedAt = epoch.plusSeconds(5))
+                migrated.saveObservation(edited)
+                assertEquals(listOf(edited), migrated.observations())
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(migratedName)
+        }
+        Unit
+    }
+
+    private fun Measurement.withoutLocalKey() = copy(originalKey = null)
+}

@@ -1,0 +1,209 @@
+package io.github.chartedkey.arete.research.data
+
+import android.content.Context
+import androidx.room.withTransaction
+import io.github.chartedkey.arete.research.core.*
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.security.MessageDigest
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.ZoneOffset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+class RoomResearchRepository internal constructor(
+    private val database: ResearchDatabase,
+    private val originals: OriginalFiles,
+    private val clock: Clock = Clock.systemUTC(),
+) : ResearchRepository {
+    private val rows = database.rows()
+
+    override suspend fun register(connection: Connection, source: Source, devices: List<Device>, metrics: List<MetricDefinition>) {
+        require(source.connectionId == connection.id && devices.all { it.connectionId == connection.id })
+        database.withTransaction {
+            val existingConnection = rows.connection(connection.id.value)
+            val connectionRow = ConnectionRow(connection.id.value, connection.provider.value, connection.account?.value,
+                connection.label, connection.state.name)
+            if (existingConnection == null) {
+                rows.insert(connectionRow)
+            } else {
+                require(existingConnection == connectionRow)
+            }
+            rows.insert(SourceRow(source.id.value, source.connectionId.value, source.label, source.synthetic))
+            for (device in devices) {
+                if (!rows.hasDevice(device.connectionId.value, device.ref.value)) {
+                    rows.insert(DeviceRow(device.connectionId.value, device.ref.value, device.model, device.evidence))
+                }
+            }
+            for (metric in metrics) {
+                val row = MetricRow(metric.id.value, metric.label, metric.canonicalUnit.value, metric.kind.name)
+                val existing = rows.metric(row.id)
+                if (existing == null) rows.insert(row) else require(existing.unit == row.unit && existing.kind == row.kind)
+            }
+        }
+    }
+
+    override suspend fun connections(): List<Connection> = rows.connections().map {
+        Connection(ConnectionId(it.id), ProviderId(it.provider), it.account?.let(::AccountRef), it.label, ConnectionState.valueOf(it.state))
+    }
+
+    override suspend fun disconnect(connectionId: ConnectionId) = rows.disconnect(connectionId.value)
+
+    override suspend fun checkpoint(sourceId: SourceId): Checkpoint? =
+        rows.checkpoint(sourceId.value)?.let { Checkpoint(it.page, it.nextCursor) }
+
+    override suspend fun availability(sourceId: SourceId): Map<MetricId, Availability> =
+        rows.availability(sourceId.value).associate { MetricId(it.metricId) to Availability.valueOf(it.status) }
+
+    override suspend fun savePage(sourceId: SourceId, expected: Checkpoint?, page: ResearchPage): WriteOutcome {
+        val byKey = page.originals.associateBy { it.key }
+        val nextCursor = page.nextCursor
+        val referenced = page.measurements.mapNotNull { it.originalKey }.toSet()
+        if (byKey.size != page.originals.size || byKey.keys != referenced || byKey.keys.any(String::isBlank) ||
+            page.originals.any { it.mediaType.isBlank() } ||
+            (nextCursor != null && (nextCursor.isBlank() || nextCursor == expected?.nextCursor))) {
+            return WriteOutcome.InvalidPage
+        }
+
+        return try {
+            database.withTransaction {
+                val source = rows.source(sourceId.value) ?: return@withTransaction WriteOutcome.Disconnected
+                val connection = rows.connection(source.connectionId)
+                if (connection?.state != ConnectionState.CONNECTED.name) return@withTransaction WriteOutcome.Disconnected
+                if (checkpoint(sourceId) != expected) return@withTransaction WriteOutcome.StaleCheckpoint
+
+                val stored = withContext(Dispatchers.IO) {
+                    byKey.mapValues { (_, original) -> originals.store(original) }
+                }
+                for (blob in stored.values) {
+                    val previous = rows.original(blob.digest)
+                    requirePage(previous == null || previous == blob)
+                    if (previous == null) rows.insert(blob)
+                }
+                val received = clock.instant().toString()
+                for (measurement in page.measurements) {
+                    val digest = stored[measurement.originalKey]?.digest
+                    saveMeasurement(source, measurement, digest, received)
+                }
+                for (metric in page.availability.keys) requirePage(rows.metric(metric.value) != null)
+                rows.upsert(page.availability.map { (id, value) -> AvailabilityRow(sourceId.value, id.value, value.name) })
+                val next = Checkpoint((expected?.page ?: 0) + 1, page.nextCursor)
+                rows.upsert(CheckpointRow(sourceId.value, next.page, next.nextCursor))
+                WriteOutcome.Accepted(next)
+            }
+        } catch (_: InvalidPage) {
+            WriteOutcome.InvalidPage
+        }
+    }
+
+    private suspend fun saveMeasurement(source: SourceRow, measurement: Measurement, digest: String?, received: String) {
+        val metric = rows.metric(measurement.metricId.value)
+        val interval = measurement.interval
+        val end = interval.endExclusive
+        val provenance = measurement.provenance
+        requirePage(metric?.unit == measurement.unit.value)
+        requirePage(when (metric?.kind) {
+            ValueKind.SCALAR.name -> measurement.samples.isEmpty()
+            ValueKind.SERIES.name -> measurement.value == null && measurement.samples.all {
+                it.time >= interval.start && (end == null || it.time < end)
+            }
+            else -> false
+        })
+        requirePage(provenance.device?.let { rows.hasDevice(source.connectionId, it.value) } ?: true)
+        val row = MeasurementRow(
+            source.id, measurement.recordId, measurement.revision, measurement.metricId.value, measurement.unit.value,
+            interval.start.toString(), interval.start.toEpochMilli(), interval.endExclusive?.toString(),
+            interval.startOffset?.id, interval.endOffset?.id, interval.localDate?.toString(), interval.zone?.id,
+            provenance.device?.value, provenance.originApp, provenance.sensor, provenance.method.value,
+            measurement.value, digest, received,
+        )
+        val samples = measurement.samples.mapIndexed { index, sample ->
+            SampleRow(source.id, row.recordId, row.revision, index, sample.time.toString(), sample.value)
+        }
+        val existing = rows.revision(source.id, row.recordId, row.revision)
+        if (existing != null) {
+            requirePage(existing == row.copy(receivedAt = existing.receivedAt) &&
+                rows.samples(source.id, row.recordId, row.revision) == samples)
+            return
+        }
+        rows.insert(row)
+        rows.insertSamples(samples)
+    }
+
+    override suspend fun history(latestOnly: Boolean): List<HistoryItem> = database.withTransaction {
+        rows.history(latestOnly).map { row ->
+            val owner = checkNotNull(rows.source(row.sourceId))
+            val source = Source(SourceId(owner.id), ConnectionId(owner.connectionId), owner.label, owner.synthetic)
+            val samples = rows.samples(row.sourceId, row.recordId, row.revision).map { Sample(Instant.parse(it.time), it.value) }
+            val measurement = Measurement(row.recordId, row.revision, MetricId(row.metricId), UnitCode(row.unit),
+                ObservedInterval(Instant.parse(row.start), row.endExclusive?.let(Instant::parse),
+                    row.startOffset?.let(ZoneOffset::of), row.endOffset?.let(ZoneOffset::of),
+                    row.localDate?.let(LocalDate::parse), row.zone?.let(ZoneId::of)),
+                Provenance(row.device?.let(::DeviceRef), row.originApp, row.sensor, Method(row.method)),
+                row.value, samples)
+            HistoryItem(source, rows.connection(owner.connectionId)?.state == ConnectionState.CONNECTED.name,
+                measurement, row.digest, Instant.parse(row.receivedAt))
+        }
+    }
+
+    override suspend fun inspectOriginal(digest: String): OriginalStatus =
+        withContext(Dispatchers.IO) { originals.inspect(digest) }
+
+    override suspend fun saveObservation(observation: Observation) =
+        rows.upsert(ObservationRow(observation.id, observation.occurredAt.toString(), observation.note, observation.editedAt?.toString()))
+
+    override suspend fun observations(): List<Observation> =
+        rows.observations().map { Observation(it.id, Instant.parse(it.occurredAt), it.note, it.editedAt?.let(Instant::parse)) }
+
+    override suspend fun putSetting(key: String, value: String) = rows.upsert(SettingRow(key, value))
+    override suspend fun setting(key: String): String? = rows.setting(key)
+
+    companion object {
+        fun open(context: Context): ResearchRepository =
+            RoomResearchRepository(ResearchDatabase.open(context), OriginalFiles(File(context.filesDir, "originals")))
+    }
+}
+
+private class InvalidPage : RuntimeException()
+private fun requirePage(condition: Boolean) { if (!condition) throw InvalidPage() }
+
+/** The database refers only to complete files. An interrupted write may leave an unreferenced blob. */
+internal class OriginalFiles(private val directory: File) {
+    fun store(original: Original): OriginalRow {
+        val digest = hash(original.bytes)
+        val target = File(directory, digest)
+        if (inspect(digest) != OriginalStatus.AVAILABLE) {
+            Files.createDirectories(directory.toPath())
+            val temporary = File.createTempFile("original-", ".tmp", directory)
+            try {
+                FileOutputStream(temporary).use { stream ->
+                    stream.write(original.bytes)
+                    stream.fd.sync()
+                }
+                Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temporary.delete()
+            }
+        }
+        return OriginalRow(digest, original.mediaType, original.bytes.size)
+    }
+
+    fun inspect(digest: String): OriginalStatus {
+        if (!digest.matches(Regex("[0-9a-f]{64}"))) return OriginalStatus.MISSING
+        val target = File(directory, digest)
+        if (!target.isFile) return OriginalStatus.MISSING
+        return try {
+            if (hash(target.readBytes()) == digest) OriginalStatus.AVAILABLE else OriginalStatus.CORRUPT
+        } catch (_: java.io.IOException) {
+            OriginalStatus.CORRUPT
+        }
+    }
+
+    private fun hash(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+}
