@@ -29,6 +29,6 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Test, lint and build unsigned APK
-        run: ./gradlew --no-daemon :core:test :connectors:test :app:testDebugUnitTest :data:compileDebugAndroidTestKotlin :app:lintDebug :data:lintDebug :app:assembleDebug
+        run: ./gradlew --no-daemon :core:test :connectors:test :update:testDebugUnitTest :app:testDebugUnitTest :data:compileDebugAndroidTestKotlin :update:compileDebugAndroidTestKotlin :app:lintDebug :data:lintDebug :update:lintDebug :app:assembleDebug
       - name: Verify checked-in Room schemas
         run: git diff --exit-code -- data/schemas && test -z "$(git ls-files --others --exclude-standard -- data/schemas)"

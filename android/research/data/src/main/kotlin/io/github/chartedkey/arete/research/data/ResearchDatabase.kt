@@ -74,6 +74,9 @@ internal interface ResearchDao {
     @Query("SELECT EXISTS(SELECT 1 FROM devices WHERE connectionId = :connectionId AND ref = :ref)")
     suspend fun hasDevice(connectionId: String, ref: String): Boolean
     @Query("SELECT * FROM metrics WHERE id = :id") suspend fun metric(id: String): MetricRow?
+    @Query("SELECT DISTINCT digest FROM measurement_revisions WHERE digest IS NOT NULL")
+    suspend fun referencedDigests(): List<String>
+
     @Query("SELECT * FROM original_blobs WHERE digest = :digest") suspend fun original(digest: String): OriginalRow?
     @Query("SELECT * FROM checkpoints WHERE sourceId = :sourceId") suspend fun checkpoint(sourceId: String): CheckpointRow?
     @Query("SELECT * FROM metric_availability WHERE sourceId = :sourceId") suspend fun availability(sourceId: String): List<AvailabilityRow>

@@ -163,8 +163,15 @@ class RoomResearchRepository internal constructor(
     override suspend fun putSetting(key: String, value: String) = rows.upsert(SettingRow(key, value))
     override suspend fun setting(key: String): String? = rows.setting(key)
 
+    suspend fun validateAfterUpdate(): Boolean = withContext(Dispatchers.IO) {
+        val sqliteHealthy = database.openHelper.readableDatabase.query("PRAGMA quick_check(1)").use {
+            it.moveToFirst() && it.getString(0) == "ok"
+        }
+        sqliteHealthy && rows.referencedDigests().all { originals.inspect(it) == OriginalStatus.AVAILABLE }
+    }
+
     companion object {
-        fun open(context: Context): ResearchRepository =
+        fun open(context: Context): RoomResearchRepository =
             RoomResearchRepository(ResearchDatabase.open(context), OriginalFiles(File(context.filesDir, "originals")))
     }
 }
@@ -198,7 +205,16 @@ internal class OriginalFiles(private val directory: File) {
         val target = File(directory, digest)
         if (!target.isFile) return OriginalStatus.MISSING
         return try {
-            if (hash(target.readBytes()) == digest) OriginalStatus.AVAILABLE else OriginalStatus.CORRUPT
+            val hasher = MessageDigest.getInstance("SHA-256")
+            target.inputStream().use { stream ->
+                val buffer = ByteArray(64 * 1024)
+                var count = stream.read(buffer)
+                while (count >= 0) {
+                    hasher.update(buffer, 0, count)
+                    count = stream.read(buffer)
+                }
+            }
+            if (hasher.digest().joinToString("") { "%02x".format(it) } == digest) OriginalStatus.AVAILABLE else OriginalStatus.CORRUPT
         } catch (_: java.io.IOException) {
             OriginalStatus.CORRUPT
         }
