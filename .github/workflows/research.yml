@@ -93,7 +93,7 @@ jobs:
           adb shell am start -W -n io.github.chartedkey.arete.research/.MainActivity
           adb logcat -d -s ActivityTaskManager > "$RUNNER_TEMP/arete-activity.log"
           grep -F 'Displayed io.github.chartedkey.arete.research/.MainActivity' "$RUNNER_TEMP/arete-activity.log"
-          adb shell am start -W -a io.github.chartedkey.arete.research.OPEN_UPDATES -n io.github.chartedkey.arete.research/.MainActivity
+          adb shell am start -W -f 0x34000000 -a io.github.chartedkey.arete.research.OPEN_UPDATES -n io.github.chartedkey.arete.research/.MainActivity
           adb shell uiautomator dump /sdcard/arete-view.xml
           adb exec-out cat /sdcard/arete-view.xml > "$RUNNER_TEMP/arete-view.xml"
           grep -Fq 'Обновление приложения' "$RUNNER_TEMP/arete-view.xml"

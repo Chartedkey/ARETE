@@ -63,10 +63,10 @@ class AndroidUpdateTest {
             val installed = AndroidApks(context).installed()
             settings.pending(pending.copy(version = installed.version.versionCode, signer = checkNotNull(installed.signerDigest)))
             var checked = false
-            val restarted = ResearchUpdateEngine(context) {
+            val restarted = ResearchUpdateEngine(context, validateStorage = {
                 checked = true
                 true
-            }
+            })
             restarted.start()
             assertTrue(checked)
             assertEquals(UpdatePhase.INSTALLED, restarted.state.value.phase)
