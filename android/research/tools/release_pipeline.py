@@ -196,6 +196,10 @@ def deliver(log, releases, entry, apk, public, now):
     """The log saves atomically and compares its branch head on every write."""
     old = plan_release(log.ledger, entry)
     code, channel = str(old["code"]), old["channel"]
+    current = log.index(channel)
+    previous = checked_index(log, channel, public) if current else None
+    if not previous and any(row["channel"] == channel and row["state"] == "published" for row in log.ledger.values()):
+        raise ValueError("Published channel has no index")
     if code not in log.ledger:
         log.ledger[code] = old
         log.save("Reserve Research versionCode " + code)
@@ -205,8 +209,6 @@ def deliver(log, releases, entry, apk, public, now):
     releases.ensure_draft_and_asset(old, apk)
     published_at = releases.publish_and_verify(old)
     ready = {**old, "publishedAt": published_at, "state": "published"}
-    current = log.index(channel)
-    previous = checked_index(log, channel, public) if current else None
     sequence = previous["feedSequence"] + 1 if previous else 1
     log.set_index(channel, sign_index(make_payload(ready, sequence, max(now, datetime.fromisoformat(published_at))), public))
     log.ledger[code] = ready
