@@ -117,11 +117,13 @@ class PipelineTest(unittest.TestCase):
         log = MemoryIndex()
         releases = FixtureReleases("2026-12-13T00:00:00Z")
         deliver(log, releases, entry(), asset_name("0.1.0"), self.public, self.now)
+        deliver(log, releases, entry(2, "0.1.1", "stable"), asset_name("0.1.1"), self.public, self.now)
         original = log.index("test")
         releases.published[1] = ("mutated.apk", "a" * 64)
         with self.assertRaises(ValueError):
             renew_due(log, releases, self.public, self.now + timedelta(days=24))
         self.assertEqual(log.index("test"), original)
+        self.assertEqual(checked_index(log, "stable", self.public)["feedSequence"], 2)
 
     def test_stale_index_writer_cannot_replace_newer_commit(self):
         remote = self.folder / "index.git"

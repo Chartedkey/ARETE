@@ -248,17 +248,28 @@ def checked_index(log, channel, public):
 
 
 def renew_due(log, releases, public, now):
+    failures = []
     for channel in CHANNELS:
-        raw = log.index(channel)
-        if not raw:
-            if any(row["state"] == "published" and row["channel"] == channel for row in log.ledger.values()):
-                raise ValueError("Published channel has no index")
-            continue
-        value = checked_index(log, channel, public)
-        if datetime.fromisoformat(value["expiresAt"]) - now > timedelta(days=7):
-            continue
-        releases.verify_public(log.ledger[str(value["versionCode"])])
-        private = base64.b64decode(os.environ["RESEARCH_METADATA_KEY_B64"], validate=True)
-        result = renew(raw, channel, KEY_ID, public, hashlib.sha256(public).hexdigest(), private, now)
-        log.set_index(channel, result)
-        log.save("Renew verified Research " + channel + " index")
+        try:
+            renew_channel(log, releases, public, now, channel)
+        except (ValueError, KeyError) as failure:
+            # One expired or damaged channel must not prevent renewal of the other.
+            failures.append(f"{channel}: {failure}")
+    if failures:
+        raise ValueError("Index renewal failed: " + " | ".join(failures))
+
+
+def renew_channel(log, releases, public, now, channel):
+    raw = log.index(channel)
+    if not raw:
+        if any(row["state"] == "published" and row["channel"] == channel for row in log.ledger.values()):
+            raise ValueError("Published channel has no index")
+        return
+    value = checked_index(log, channel, public)
+    if datetime.fromisoformat(value["expiresAt"]) - now > timedelta(days=7):
+        return
+    releases.verify_public(log.ledger[str(value["versionCode"])])
+    private = base64.b64decode(os.environ["RESEARCH_METADATA_KEY_B64"], validate=True)
+    result = renew(raw, channel, KEY_ID, public, hashlib.sha256(public).hexdigest(), private, now)
+    log.set_index(channel, result)
+    log.save("Renew verified Research " + channel + " index")
