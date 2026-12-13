@@ -26,6 +26,7 @@ build() {
     -u RESEARCH_METADATA_KEY_PASSWORD "$gradle" "$@"
 }
 for key in cert.der spki.der; do test -s "$work/$key"; done
+mkdir -m 700 "$work/fixture-assets"
 python3 - "$work" <<'PY'
 import base64
 import hashlib
@@ -33,7 +34,7 @@ import json
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
-(root / "research-update-trust.json").write_text(json.dumps({
+(root / "fixture-assets" / "research-update-trust.json").write_text(json.dumps({
     "keyId": "research-index-1",
     "metadataSpkiBase64": base64.b64encode((root / "spki.der").read_bytes()).decode(),
     "apkCertificateSha256": hashlib.sha256((root / "cert.der").read_bytes()).hexdigest(),
@@ -43,14 +44,14 @@ for code in 1 2; do
   version="0.1.$((code - 1))"
   channel=test
   if test "$code" = 2; then channel=stable; fi
-  build --no-daemon "-PresearchFixtureAssets=$work" "-PresearchVersionCode=$code" \
+  build --no-daemon "-PresearchFixtureAssets=$work/fixture-assets" "-PresearchVersionCode=$code" \
     "-PresearchVersionName=$version" "-PresearchUpdateChannel=$channel" :app:assembleReleaseFixture
   cp app/build/outputs/apk/releaseFixture/app-releaseFixture-unsigned.apk "$work/unsigned-$code.apk"
 done
 build --no-daemon :app:researchReleaseDependencies
 # The normal production build may never acquire the fixture input.
 if ! test -f app/release-trust/research-update-trust.json; then
-  if build --no-daemon "-PresearchFixtureAssets=$work" :app:preReleaseBuild > "$work/guard.log" 2>&1; then exit 1; fi
+  if build --no-daemon "-PresearchFixtureAssets=$work/fixture-assets" :app:preReleaseBuild > "$work/guard.log" 2>&1; then exit 1; fi
   grep -F 'Release requires the approved public Research trust configuration' "$work/guard.log"
 fi
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools python3 - "$work" "$tools" <<'PY'
@@ -63,7 +64,7 @@ from release_pipeline import (asset_name, audit_dependencies, deliver, load_trus
 from test_release_pipeline import FixtureReleases, MemoryIndex, entry
 
 work, tools = map(Path, sys.argv[1:])
-trust = work / "research-update-trust.json"
+trust = work / "fixture-assets" / "research-update-trust.json"
 _, _, public = load_trust(trust)
 policy = Path("tools/release_policy.json")
 audit_dependencies("app/build/reports/research-release/dependencies.txt", policy)
@@ -107,13 +108,13 @@ project = root / "production-check"
 shutil.copytree(Path.cwd(), project, ignore=shutil.ignore_patterns("build", ".gradle", ".kotlin", "__pycache__", "local.properties"))
 release = project / "app" / "release-trust"
 release.mkdir(exist_ok=True)
-trust = json.loads((root / "research-update-trust.json").read_text())
+trust = json.loads((root / "fixture-assets" / "research-update-trust.json").read_text())
 trust["apkCertificateSha256"] = "0" * 64
 (release / "research-update-trust.json").write_text(json.dumps(trust))
 PY
 (
   cd "$work/production-check"
-  build --no-daemon "-PresearchFixtureAssets=$work" :app:assembleRelease
+  build --no-daemon "-PresearchFixtureAssets=$work/fixture-assets" :app:assembleRelease
 )
 python3 - "$work" <<'PY'
 from pathlib import Path
@@ -124,6 +125,6 @@ project = root / "production-check"
 with zipfile.ZipFile(project / "app/build/outputs/apk/release/app-release-unsigned.apk") as apk:
     installed = apk.read("assets/research-update-trust.json")
     assert installed == (project / "app/release-trust/research-update-trust.json").read_bytes()
-    assert installed != (root / "research-update-trust.json").read_bytes()
+    assert installed != (root / "fixture-assets" / "research-update-trust.json").read_bytes()
 print("Production packaging ignores the separate signed-APK fixture trust file")
 PY

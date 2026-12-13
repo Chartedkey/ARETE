@@ -70,6 +70,15 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
     }
 }
 
+tasks.matching { it.name == "preReleaseFixtureBuild" }.configureEach {
+    doFirst {
+        val assets = fixtureAssets.orNull?.let(::file)
+        require(assets?.list()?.toSet() == setOf("research-update-trust.json")) {
+            "The synthetic fixture asset directory must contain only public research-update-trust.json."
+        }
+    }
+}
+
 tasks.register("researchReleaseDependencies") {
     val runtime = configurations.named("releaseRuntimeClasspath")
     val output = layout.buildDirectory.file("reports/research-release/dependencies.txt")
