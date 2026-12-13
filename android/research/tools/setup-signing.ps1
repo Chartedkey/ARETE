@@ -51,6 +51,7 @@ function Get-AreteTool([string]$Name) {
 }
 
 function Initialize-AreteTools([string[]]$Names, [string]$Directory) {
+    $ProgressPreference = 'SilentlyContinue'
     $nativeArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($nativeArch -notin @('AMD64','ARM64')) { throw 'Переносимая настройка поддерживает Windows x64 и Windows 11 ARM64.' }
     $arm = $nativeArch -eq 'ARM64'
@@ -227,13 +228,14 @@ function Invoke-AreteSetup {
     if (!$BackupDirectory) { $BackupDirectory = Select-BackupDirectory }
     if (!$BackupDirectory) { throw 'Выберите папку для резервной копии.' }
     $keytool = Get-Command keytool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (!$keytool) { throw 'Установите JDK 17 с https://adoptium.net/temurin/releases/ и добавьте bin в PATH. Android Studio не требуется.' }
-    $KeyDirectory = (OutsideGit $KeyDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar)
-    $BackupDirectory = (OutsideGit $BackupDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    if (!$keytool) { throw 'Не удалось найти keytool. Повторите запуск и разрешите подготовку переносимых утилит.' }
+    $KeyDirectory = OutsideGit $KeyDirectory
+    $BackupDirectory = OutsideGit $BackupDirectory
     $separator = [IO.Path]::DirectorySeparatorChar
-    if (!$KeyDirectory -or !$BackupDirectory -or $KeyDirectory -ieq $BackupDirectory -or
-        $KeyDirectory.StartsWith($BackupDirectory + $separator, [StringComparison]::OrdinalIgnoreCase) -or
-        $BackupDirectory.StartsWith($KeyDirectory + $separator, [StringComparison]::OrdinalIgnoreCase)) {
+    $keyPrefix = $KeyDirectory.TrimEnd($separator) + $separator
+    $backupPrefix = $BackupDirectory.TrimEnd($separator) + $separator
+    if ($keyPrefix.StartsWith($backupPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $backupPrefix.StartsWith($keyPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Основной каталог и каталог резервных копий должны быть раздельными.'
     }
 
@@ -348,7 +350,7 @@ function Invoke-AreteSetup {
             $keyArgs = @('-genkeypair','-storetype','PKCS12','-keystore',$tempApk,'-alias','arete-research','-keyalg','RSA',
                 '-keysize','3072','-validity','12000','-dname','CN=ARETE Research','-storepass:env','ARETE_SETUP_P12_PASSWORD')
             & $keytool.Source @keyArgs *> $null
-            if ($LASTEXITCODE -ne 0) { throw 'JDK не создал PKCS12. Проверьте версию JDK и права на каталог.' }
+            if ($LASTEXITCODE -ne 0) { throw 'keytool не создал PKCS12. Проверьте доступ на запись в локальную папку ключей.' }
             [AreteSigningKeys]::CreateMetadata($tempMetadata, $metadataText)
             [void][AreteSigningKeys]::ApkCertificate($tempApk, $apkText)
             [void][AreteSigningKeys]::MetadataPublic($tempMetadata, $metadataText)
@@ -395,6 +397,7 @@ function Invoke-AreteSetup {
 
         if ($ConfigureGitHub) {
             $expected = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+            $repoState = Get-AreteGitHubSetupState
             Assert-AretePublicTrust $repoState.MainTrust $expected
             Assert-AretePublicTrust $repoState.DraftTrust $expected
             foreach ($environment in @('research-release','research-metadata-renewal')) {
