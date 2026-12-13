@@ -59,8 +59,14 @@ jobs:
           sudo chmod g+rw /dev/kvm
           sdkmanager_path=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -1)
           test -x "$sdkmanager_path"
-          "$sdkmanager_path" 'system-images;android-35;default;x86_64'
-          printf 'no\n' | "${sdkmanager_path%/*}/avdmanager" create avd --name arete-ci --package 'system-images;android-35;default;x86_64'
+          "$sdkmanager_path" 'platform-tools' 'emulator' 'system-images;android-35;default;x86_64'
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/arete-avd"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          printf 'no\n' | "${sdkmanager_path%/*}/avdmanager" create avd --name arete-ci \
+            --path "$ANDROID_AVD_HOME/arete-ci.avd" --package 'system-images;android-35;default;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx arete-ci
           "$ANDROID_HOME/emulator/emulator" -avd arete-ci -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/arete-emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'status=$?; if test "$status" != 0; then tail -80 "$RUNNER_TEMP/arete-emulator.log"; fi; kill "$emulator_pid" 2>/dev/null || true' EXIT

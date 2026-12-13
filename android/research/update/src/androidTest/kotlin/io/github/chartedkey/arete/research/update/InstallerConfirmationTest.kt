@@ -28,8 +28,9 @@ class FixtureInstallReceiver : BroadcastReceiver() {
 
 @RunWith(AndroidJUnit4::class)
 class InstallerConfirmationTest {
-    @Test fun androidConfirmationCanBeDeclined() = runBlocking {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("confirmFixture") == "true")
+    @Test fun androidConfirmationReportsUserDecision() = runBlocking {
+        val decision = InstrumentationRegistry.getArguments().getString("confirmFixture")
+        assumeTrue(decision in setOf("accept", "decline"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val installer = AndroidInstall(context)
         assertTrue("Fixture installer permission must be granted in Android Settings", installer.allowed())
@@ -47,7 +48,9 @@ class InstallerConfirmationTest {
             assertEquals(PackageInstaller.STATUS_PENDING_USER_ACTION, status(requested))
             val confirmation = requireNotNull(requested.confirmationIntent()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(confirmation)
-            assertEquals(UpdateError.INSTALL_REJECTED, installerError(status(nextStatus(pending))))
+            val result = status(nextStatus(pending))
+            if (decision == "accept") assertEquals(PackageInstaller.STATUS_SUCCESS, result)
+            else assertEquals(UpdateError.INSTALL_REJECTED, installerError(result))
         } finally {
             installer.abandon(id)
         }
