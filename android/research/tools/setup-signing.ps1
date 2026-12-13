@@ -213,7 +213,7 @@ function Invoke-AreteSetup {
         }
         if ($login -ine 'Chartedkey') {
             Write-Host 'Подтвердите вход в GitHub в браузере от имени Chartedkey.'
-            & gh auth login --hostname github.com --web --git-protocol https --skip-ssh-key --scopes repo
+            & gh auth login --hostname github.com --web --git-protocol https --scopes repo
             if ($LASTEXITCODE -ne 0) { throw 'Авторизация GitHub не завершена.' }
             $login = Invoke-AreteGitHub @('api','user','--jq','.login')
             if ($login -ine 'Chartedkey') { throw 'GitHub CLI должен быть авторизован под владельцем Chartedkey.' }
@@ -362,6 +362,7 @@ function Invoke-AreteSetup {
         }
         & $keytool.Source -list -storetype PKCS12 -keystore $apk -alias arete-research -storepass:env ARETE_SETUP_P12_PASSWORD *> $null
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать alias arete-research в PKCS12.' }
+        Remove-Item Env:ARETE_SETUP_P12_PASSWORD -ErrorAction SilentlyContinue
         $certificate = [AreteSigningKeys]::ApkCertificate($apk, $apkText)
         $spki = [AreteSigningKeys]::MetadataPublic($metadata, $metadataText)
         $apkPin = [AreteSigningKeys]::Pin($certificate)
@@ -441,14 +442,22 @@ $toolsDirectory = $null
 $originalPath = $env:PATH
 try {
     $modern = $PSVersionTable.PSVersion -ge [version]'7.4'
+    $installedPwsh = $null
+    if (!$modern -and !$PrepareToolsOnly) {
+        $candidate = Get-AreteTool pwsh
+        if ($candidate) {
+            $version = & $candidate -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+            if ($LASTEXITCODE -eq 0 -and ($version -as [version]) -ge [version]'7.4') { $installedPwsh = $candidate }
+        }
+        if ($ApkPassword -or $MetadataPassword -or $RecoveryPassphrase) {
+            throw 'Защищённые параметры можно передавать только из уже запущенного PowerShell 7.'
+        }
+    }
     $needed = @()
-    if (!$modern -or $PrepareToolsOnly) { $needed += 'pwsh' }
+    if ((!$modern -and !$installedPwsh) -or $PrepareToolsOnly) { $needed += 'pwsh' }
     if ($PrepareToolsOnly -or !(Get-AreteTool keytool)) { $needed += 'keytool' }
     if ($ConfigureGitHub -and ($PrepareToolsOnly -or !(Get-AreteTool gh))) { $needed += 'gh' }
     if ($needed.Count) {
-        if (!$modern -and ($ApkPassword -or $MetadataPassword -or $RecoveryPassphrase)) {
-            throw 'Защищённые параметры можно передавать только из уже запущенного PowerShell 7.'
-        }
         if ($env:OS -ne 'Windows_NT') { throw 'Автоматическая подготовка переносимых утилит доступна на Windows.' }
         if (!$AllowPortableTools) {
             Write-Host ('Нужны временные утилиты: ' + ($needed -join ', ') + '. Архивы будут получены из официальных релизов и проверены по SHA-256.')
@@ -470,16 +479,17 @@ try {
             Write-Output 'Официальные архивы прошли проверку и запуск.'
             return
         }
-        if (!$modern) {
-            $forward = @('-NoLogo','-NoProfile','-STA','-File',$PSCommandPath,'-KeyDirectory',$KeyDirectory)
-            if ($BackupDirectory) { $forward += @('-BackupDirectory',$BackupDirectory) }
-            foreach ($flag in @('CheckOnly','ConfigureGitHub','Create')) {
-                if ($PSBoundParameters[$flag]) { $forward += "-$flag" }
-            }
-            & $prepared.pwsh @forward
-            if ($LASTEXITCODE -ne 0) { throw 'Настройка завершилась с ошибкой. Проверьте сообщение выше.' }
-            return
+        if ($prepared.ContainsKey('pwsh')) { $installedPwsh = $prepared.pwsh }
+    }
+    if (!$modern) {
+        $forward = @('-NoLogo','-NoProfile','-STA','-File',$PSCommandPath,'-KeyDirectory',$KeyDirectory)
+        if ($BackupDirectory) { $forward += @('-BackupDirectory',$BackupDirectory) }
+        foreach ($flag in @('CheckOnly','ConfigureGitHub','Create','AllowPortableTools')) {
+            if ($PSBoundParameters[$flag]) { $forward += "-$flag" }
         }
+        & $installedPwsh @forward
+        if ($LASTEXITCODE -ne 0) { throw 'Настройка завершилась с ошибкой. Проверьте сообщение выше.' }
+        return
     }
 
     Invoke-AreteSetup
