@@ -22,11 +22,13 @@ jobs:
         working-directory: android/research
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
         with:
           distribution: temurin
           java-version: '17'
       - name: Test, lint and build unsigned APK
-        run: ./gradlew --no-daemon :core:test :connectors:test :app:testDebugUnitTest :app:lintDebug :data:lintDebug :app:assembleDebug
+        run: ./gradlew --no-daemon :core:test :connectors:test :app:testDebugUnitTest :data:compileDebugAndroidTestKotlin :app:lintDebug :data:lintDebug :app:assembleDebug
       - name: Verify checked-in Room schemas
         run: git diff --exit-code -- data/schemas && test -z "$(git ls-files --others --exclude-standard -- data/schemas)"

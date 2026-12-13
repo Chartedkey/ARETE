@@ -137,7 +137,8 @@ class RepositoryTest {
                 db.execSQL("INSERT INTO settings (`key`, value) VALUES ('appearance', 'DARK')")
             }
             migration.runMigrationsAndValidate(migratedName, 2, true, ResearchDatabase.MIGRATION_1_2).close()
-            ResearchDatabase.open(context, migratedName).use { db ->
+            val db = ResearchDatabase.open(context, migratedName)
+            try {
                 val migrated = RoomResearchRepository(db, OriginalFiles(directory))
                 val original = Observation("old", epoch, "synthetic note")
                 assertEquals(listOf(original), migrated.observations())
@@ -145,6 +146,8 @@ class RepositoryTest {
                 val edited = original.copy(note = "edited", editedAt = epoch.plusSeconds(5))
                 migrated.saveObservation(edited)
                 assertEquals(listOf(edited), migrated.observations())
+            } finally {
+                db.close()
             }
         } finally {
             context.deleteDatabase(migratedName)
