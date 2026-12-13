@@ -213,9 +213,14 @@ function Invoke-AreteSetup {
             }
         }
         if ($login -ine 'Chartedkey') {
-            Write-Host 'Подтвердите вход в GitHub в браузере от имени Chartedkey.'
-            & gh auth login --hostname github.com --web --git-protocol https --scopes repo
-            if ($LASTEXITCODE -ne 0) { throw 'Авторизация GitHub не завершена.' }
+            Write-Host 'Откройте показанный GitHub CLI адрес в браузере и подтвердите вход от имени Chartedkey.'
+            $previousPrompt = $env:GH_PROMPT_DISABLED
+            try {
+                # The browser flow does not need a Git installation or a Git credential helper.
+                $env:GH_PROMPT_DISABLED = '1'
+                & gh auth login --hostname github.com --web --scopes repo
+                if ($LASTEXITCODE -ne 0) { throw 'Авторизация GitHub не завершена.' }
+            } finally { $env:GH_PROMPT_DISABLED = $previousPrompt }
             $login = Invoke-AreteGitHub @('api','user','--jq','.login')
             if ($login -ine 'Chartedkey') { throw 'GitHub CLI должен быть авторизован под владельцем Chartedkey.' }
         }
