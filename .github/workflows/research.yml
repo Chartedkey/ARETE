@@ -5,13 +5,13 @@ on:
     paths:
       - android/research/**
       - .github/workflows/research.yml
-      - .github/workflows/research-renew-index.yml
+      - .github/workflows/research-release.yml
   push:
     branches: [main]
     paths:
       - android/research/**
       - .github/workflows/research.yml
-      - .github/workflows/research-renew-index.yml
+      - .github/workflows/research-release.yml
 
 permissions:
   contents: read
@@ -106,3 +106,39 @@ jobs:
             io.github.chartedkey.arete.research.update.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-update-tests.log"
           grep -F 'OK (5 tests)' "$RUNNER_TEMP/arete-update-tests.log"
+
+  release-dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned APK signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager_path=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -1)
+          test -x "$sdkmanager_path"
+          "$sdkmanager_path" 'build-tools;35.0.0'
+      - name: Exercise two synthetic signed releases without network publication
+        run: android/research/tools/dry-run-release.sh
+
+  signing-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Create, reuse and restore synthetic signing keys
+        shell: pwsh
+        run: ./android/research/tools/test-setup-signing.ps1

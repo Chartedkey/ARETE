@@ -39,10 +39,11 @@ class ResearchUpdateEngine internal constructor(
     private val clock: Clock,
     initialChannel: UpdateChannel = UpdateChannel.TEST,
 ) {
-    constructor(context: Context, validateStorage: suspend () -> Boolean, initialChannel: UpdateChannel = UpdateChannel.TEST) : this(
-        context.applicationContext, validateStorage, GitHubTransport(context.applicationContext),
-        UpdateTrust.metadataKeys, UpdateTrust.apkCertificateSha256, Clock.systemUTC(), initialChannel,
-    )
+    constructor(context: Context, validateStorage: suspend () -> Boolean, initialChannel: UpdateChannel = UpdateChannel.TEST) :
+        this(context.applicationContext, validateStorage, initialChannel, UpdateTrust.read(context.applicationContext))
+
+    private constructor(context: Context, validateStorage: suspend () -> Boolean, initialChannel: UpdateChannel, trust: UpdateTrust) :
+        this(context, validateStorage, GitHubTransport(context), trust.keys, trust.signer, Clock.systemUTC(), initialChannel)
 
     private val apks = AndroidApks(context)
     private val installer = AndroidInstall(context)

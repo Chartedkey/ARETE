@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 val internalKey = providers.environmentVariable("RESEARCH_INTERNAL_DEBUG_KEYSTORE").orNull
+val releaseVersion = providers.gradleProperty("researchVersionName").orElse("0.1.0").get()
+val releaseCode = providers.gradleProperty("researchVersionCode").orElse("1").get().toInt()
+require(releaseVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+")) && releaseCode in 1..2_100_000_000)
+val fixtureAssets = providers.gradleProperty("researchFixtureAssets")
 val updateChannel = providers.gradleProperty("researchUpdateChannel").orElse("test").get()
 require(updateChannel in setOf("test", "stable")) { "researchUpdateChannel must be test or stable." }
 android {
@@ -13,11 +17,15 @@ android {
         applicationId = "io.github.chartedkey.arete.research"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = releaseCode
+        versionName = releaseVersion
         buildConfigField("String", "INITIAL_UPDATE_CHANNEL", "\"$updateChannel\"")
     }
     buildTypes {
+        create("releaseFixture") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+        }
         debug {
             versionNameSuffix = "-internal"
             if (internalKey == null) {
@@ -28,6 +36,10 @@ android {
                 signingConfig = signingConfigs.getByName("debug").apply { storeFile = existingKey }
             }
         }
+    }
+    sourceSets {
+        getByName("release").assets.srcDir("release-trust")
+        getByName("releaseFixture").assets.srcDir(fixtureAssets.orElse(layout.buildDirectory.dir("empty-fixture").map { it.asFile.path }))
     }
     buildFeatures {
         compose = true
@@ -47,4 +59,38 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.compose.material3:material3:1.3.2")
+}
+
+
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    doFirst {
+        require(layout.projectDirectory.file("release-trust/research-update-trust.json").asFile.isFile) {
+            "Release requires the approved public Research trust configuration."
+        }
+    }
+}
+
+tasks.matching { it.name == "preReleaseFixtureBuild" }.configureEach {
+    doFirst {
+        val assets = fixtureAssets.orNull?.let(::file)
+        require(assets?.list()?.toSet() == setOf("research-update-trust.json")) {
+            "The synthetic fixture asset directory must contain only public research-update-trust.json."
+        }
+    }
+}
+
+tasks.register("researchReleaseDependencies") {
+    val runtime = configurations.named("releaseRuntimeClasspath")
+    val output = layout.buildDirectory.file("reports/research-release/dependencies.txt")
+    outputs.file(output)
+    outputs.upToDateWhen { false }
+    doLast {
+        val dependencies = runtime.get().incoming.resolutionResult.allComponents
+            .mapNotNull { it.id as? org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+            .map { "${it.group}:${it.module}:${it.version}" }.distinct().sorted()
+        output.get().asFile.apply {
+            parentFile.mkdirs()
+            writeText(dependencies.joinToString("\n", postfix = "\n"))
+        }
+    }
 }

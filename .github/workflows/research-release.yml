@@ -1,0 +1,153 @@
+name: Research signing and publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operation
+        type: choice
+        options: [release, renew]
+        required: true
+      channel:
+        description: Release channel
+        type: choice
+        options: [test, stable]
+      version:
+        description: Release version, for example 0.1.0
+        type: string
+      version_code:
+        description: New global versionCode
+        type: string
+      notes:
+        description: Release notes in Russian
+        type: string
+  schedule:
+    - cron: '21 7 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: research-publication
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Chartedkey/ARETE' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'release' && github.actor == github.repository_owner && vars.RESEARCH_RELEASE_LIVE == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Validate release input and test unsigned code
+        working-directory: android/research
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          [[ "$CHANNEL" == test || "$CHANNEL" == stable ]]
+          [[ "$VERSION" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]]
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( VERSION_CODE <= 2100000000 ))
+          test -f app/release-trust/research-update-trust.json
+          ./gradlew --no-daemon :core:test :connectors:test :update:testDebugUnitTest :app:lintDebug :data:lintDebug :update:lintDebug
+          python3 -m unittest discover -s tools -p 'test_*.py'
+          git diff --exit-code -- data/schemas
+
+  release:
+    needs: verify
+    if: needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    environment: research-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build unsigned non-debug APK and inventory
+        working-directory: android/research
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon "-PresearchUpdateChannel=$CHANNEL" "-PresearchVersionName=$VERSION" \
+            "-PresearchVersionCode=$VERSION_CODE" :app:assembleRelease :app:researchReleaseDependencies
+      - name: Install pinned APK verification tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager_path=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -1)
+          test -x "$sdkmanager_path"
+          "$sdkmanager_path" 'build-tools;35.0.0'
+      - name: Sign, verify, publish and announce
+        working-directory: android/research
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESEARCH_RELEASE_LIVE: ${{ vars.RESEARCH_RELEASE_LIVE }}
+          RESEARCH_APK_STORE_B64: ${{ secrets.RESEARCH_APK_STORE_B64 }}
+          RESEARCH_APK_STORE_PASSWORD: ${{ secrets.RESEARCH_APK_STORE_PASSWORD }}
+          RESEARCH_METADATA_KEY_B64: ${{ secrets.RESEARCH_METADATA_KEY_B64 }}
+          RESEARCH_METADATA_KEY_PASSWORD: ${{ secrets.RESEARCH_METADATA_KEY_PASSWORD }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          test -x "$tools/apksigner"
+          python3 tools/release_github.py release --channel "$CHANNEL" --version "$VERSION" --code "$VERSION_CODE" \
+            --commit "$GITHUB_SHA" --notes "$NOTES" --unsigned app/build/outputs/apk/release/app-release-unsigned.apk \
+            --trust app/release-trust/research-update-trust.json --policy tools/release_policy.json \
+            --tools "$tools" --inventory app/build/reports/research-release/dependencies.txt
+
+  renew:
+    if: github.repository == 'Chartedkey/ARETE' && github.ref == 'refs/heads/main' && vars.RESEARCH_RENEWAL_LIVE == 'true' && (github.event_name == 'schedule' || (inputs.operation == 'renew' && github.actor == github.repository_owner))
+    runs-on: ubuntu-latest
+    environment: research-metadata-renewal
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned APK verification tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager_path=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -1)
+          test -x "$sdkmanager_path"
+          "$sdkmanager_path" 'build-tools;35.0.0'
+      - name: Check signed channels and renew due indices
+        working-directory: android/research
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESEARCH_RENEWAL_LIVE: ${{ vars.RESEARCH_RENEWAL_LIVE }}
+          RESEARCH_METADATA_KEY_B64: ${{ secrets.RESEARCH_METADATA_KEY_B64 }}
+          RESEARCH_METADATA_KEY_PASSWORD: ${{ secrets.RESEARCH_METADATA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          test -x "$tools/apksigner"
+          python3 tools/release_github.py renew --trust app/release-trust/research-update-trust.json \
+            --policy tools/release_policy.json --tools "$tools"
+      - name: Report renewal failure to the Actions run
+        if: failure()
+        run: echo "::error::Индекс ARETE Research не продлён. Владелец должен проверить последний подписанный индекс и опубликованный APK."
