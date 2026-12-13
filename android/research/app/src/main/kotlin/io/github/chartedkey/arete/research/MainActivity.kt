@@ -17,6 +17,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.chartedkey.arete.research.connectors.demoAdapters
@@ -33,7 +34,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { ResearchApp(model) }
+        setContent {
+            val useDark = when (model.state.appearance) {
+                Appearance.SYSTEM -> isSystemInDarkTheme()
+                Appearance.LIGHT -> false
+                Appearance.DARK -> true
+            }
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !useDark
+                    isAppearanceLightNavigationBars = !useDark
+                }
+            }
+            ResearchApp(model, useDark)
+        }
     }
 }
 
@@ -119,13 +133,8 @@ private val dark = darkColorScheme(
 )
 
 @Composable
-private fun ResearchApp(model: ResearchScreenModel) {
+private fun ResearchApp(model: ResearchScreenModel, useDark: Boolean) {
     val state = model.state
-    val useDark = when (state.appearance) {
-        Appearance.SYSTEM -> isSystemInDarkTheme()
-        Appearance.LIGHT -> false
-        Appearance.DARK -> true
-    }
     var tab by rememberSaveable { mutableStateOf(Tab.OVERVIEW) }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
     MaterialTheme(colorScheme = if (useDark) dark else light) {
