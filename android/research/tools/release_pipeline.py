@@ -255,6 +255,8 @@ def renew_due(log, releases, public, now):
         except (ValueError, KeyError) as failure:
             # One expired or damaged channel must not prevent renewal of the other.
             failures.append(f"{channel}: {failure}")
+        except subprocess.CalledProcessError:
+            failures.append(f"{channel}: cryptographic or APK verification failed")
     if failures:
         raise ValueError("Index renewal failed: " + " | ".join(failures))
 

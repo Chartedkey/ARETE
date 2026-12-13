@@ -243,7 +243,7 @@ def main():
             renew_due(log, releases, public, now)
             return
         validate_request(args.channel, args.version, args.code, args.commit)
-        if args.commit != os.environ["GITHUB_SHA"] or os.environ["GITHUB_ACTOR"] != "Chartedkey":
+        if args.commit != os.environ["GITHUB_SHA"] or os.environ["GITHUB_ACTOR"].casefold() != "chartedkey":
             raise ValueError("Release requires dispatch by the owner from the selected main commit")
         if not args.notes or len(args.notes.encode("utf-16-le")) // 2 > 4000 or any(
                 (ord(ch) < 32 or 127 <= ord(ch) <= 159) and ch not in "\n\t" for ch in args.notes):
