@@ -139,6 +139,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Create, reuse and restore synthetic signing keys
+      - name: Prepare and run official portable tools from Windows PowerShell 5.1
+        shell: powershell
+        run: .\android\research\tools\setup-signing.ps1 -PrepareToolsOnly -AllowPortableTools -ConfigureGitHub
+      - name: Create, reuse and restore synthetic signing keys and check the public draft flow
         shell: pwsh
-        run: ./android/research/tools/test-setup-signing.ps1
+        run: pwsh -NoLogo -NoProfile -File ./android/research/tools/test-setup-signing.ps1
