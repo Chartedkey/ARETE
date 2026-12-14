@@ -155,5 +155,62 @@ class RepositoryTest {
         Unit
     }
 
+    @Test fun migrationFromReleasedV2PreservesSourcesAndCheckpoints() = runBlocking {
+        val migratedName = "research-v2-${UUID.randomUUID()}.db"
+        try {
+            migration.createDatabase(migratedName, 2).use { db ->
+                db.execSQL("INSERT INTO connections VALUES ('old', 'fixture', NULL, 'Old', 'DISCONNECTED')")
+                db.execSQL("INSERT INTO sources VALUES ('old-source', 'old', 'Old', 1)")
+                db.execSQL("INSERT INTO checkpoints VALUES ('old-source', 7, 'continue')")
+                db.execSQL("INSERT INTO observations (id, occurredAt, note, editedAt) VALUES ('old-note', '2026-10-25T01:30:00Z', 'saved', NULL)")
+            }
+            migration.runMigrationsAndValidate(migratedName, 3, true, ResearchDatabase.MIGRATION_2_3).close()
+            val db = ResearchDatabase.open(context, migratedName)
+            try {
+                val migrated = RoomResearchRepository(db, OriginalFiles(directory))
+                assertEquals(ConnectionState.DISCONNECTED, migrated.connections().single().state)
+                assertEquals(Checkpoint(7, "continue"), migrated.checkpoint(SourceId("old-source")))
+                assertEquals(listOf(Observation("old-note", epoch, "saved")), migrated.observations())
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(migratedName)
+        }
+        Unit
+    }
+
+    @Test fun garminStyleReplayCorrectionsAndDemoDeletionPreserveRealHistory() = runBlocking {
+        val real = RoomResearchRepository(database, OriginalFiles(directory))
+        val realId = ConnectionId("garmin")
+        val realSource = SourceId("garmin-source")
+        real.register(Connection(realId, ProviderId("garmin.personal"), null, "Garmin", ConnectionState.CONNECTED),
+            Source(realSource, realId, "Garmin", false), emptyList(), listOf(MetricDefinition(hrv, "HRV", unit, ValueKind.SCALAR)))
+        register(source)
+        accept(null, measure("demo"))
+        val measured = Measurement("day", 1, hrv, unit, interval, Provenance(null, "Garmin", null, Method("garmin_hrv")),
+            42.0, originalKey = raw.key)
+        val originalWithoutFact = Original("empty", "application/json", "{}".encodeToByteArray())
+        val firstPage = ResearchPage(listOf(measured), listOf(raw, originalWithoutFact), mapOf(hrv to Availability.AVAILABLE),
+            "next", retainOriginals = true, assignLocalRevisions = true)
+        val first = (real.savePage(realSource, null, firstPage) as WriteOutcome.Accepted).checkpoint
+        val replay = (real.savePage(realSource, first, firstPage.copy(nextCursor = "replay")) as WriteOutcome.Accepted).checkpoint
+        assertEquals(1, real.history(false).count { it.source.id == realSource })
+        val correction = firstPage.copy(measurements = listOf(measured.copy(value = 43.0)), nextCursor = null)
+        val last = (real.savePageWithSettings(realSource, replay, correction, mapOf("checkpoint-fixture" to "complete"))
+            as WriteOutcome.Accepted).checkpoint
+        assertEquals("complete", real.setting("checkpoint-fixture"))
+        real.disconnect(realId)
+        real.deleteDemoHistory()
+        val history = real.history(false)
+        assertTrue(history.all { !it.source.synthetic && !it.sourceIsConnected })
+        assertEquals(listOf(43.0, 42.0), history.map { it.measurement.value })
+        assertEquals(listOf(2L, 1L), history.map { it.measurement.revision })
+        assertEquals(last, real.checkpoint(realSource))
+        assertEquals(2, database.rows().referencedDigests().size)
+        assertTrue(real.validateAfterUpdate())
+        assertEquals(WriteOutcome.Disconnected, real.savePage(realSource, last, correction))
+    }
+
     private fun Measurement.withoutLocalKey() = copy(originalKey = null)
 }

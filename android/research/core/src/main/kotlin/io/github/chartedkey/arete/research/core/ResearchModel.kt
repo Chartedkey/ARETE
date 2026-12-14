@@ -116,6 +116,8 @@ data class ResearchPage(
     val originals: List<Original>,
     val availability: Map<MetricId, Availability>,
     val nextCursor: String?,
+    val retainOriginals: Boolean = false,
+    val assignLocalRevisions: Boolean = false,
 )
 
 data class Observation(val id: String, val occurredAt: Instant, val note: String, val editedAt: Instant? = null)

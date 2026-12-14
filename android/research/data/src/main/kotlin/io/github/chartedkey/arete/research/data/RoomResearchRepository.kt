@@ -54,17 +54,47 @@ class RoomResearchRepository internal constructor(
 
     override suspend fun disconnect(connectionId: ConnectionId) = rows.disconnect(connectionId.value)
 
+    suspend fun setConnectionState(connectionId: ConnectionId, state: ConnectionState) =
+        rows.setConnectionState(connectionId.value, state.name)
+
+    suspend fun deleteDemoHistory() {
+        val unused = database.withTransaction {
+            val demoConnections = rows.demoConnections()
+            rows.deleteDemoSamples()
+            rows.deleteDemoMeasurements()
+            rows.deleteDemoOriginals()
+            rows.deleteDemoAvailability()
+            rows.deleteDemoCheckpoints()
+            rows.deleteDemoSources()
+            for (ids in demoConnections.chunked(500)) {
+                rows.deleteDevices(ids)
+                rows.deleteConnections(ids)
+            }
+            rows.unreferencedOriginals().also { digests -> digests.forEach { rows.deleteOriginal(it) } }
+        }
+        database.withTransaction {
+            for (digest in unused) if (rows.original(digest) == null) {
+                withContext(Dispatchers.IO) { originals.delete(digest) }
+            }
+        }
+    }
+
     override suspend fun checkpoint(sourceId: SourceId): Checkpoint? =
         rows.checkpoint(sourceId.value)?.let { Checkpoint(it.page, it.nextCursor) }
 
     override suspend fun availability(sourceId: SourceId): Map<MetricId, Availability> =
         rows.availability(sourceId.value).associate { MetricId(it.metricId) to Availability.valueOf(it.status) }
 
-    override suspend fun savePage(sourceId: SourceId, expected: Checkpoint?, page: ResearchPage): WriteOutcome {
+    override suspend fun savePage(sourceId: SourceId, expected: Checkpoint?, page: ResearchPage): WriteOutcome =
+        savePageWithSettings(sourceId, expected, page, emptyMap())
+
+    suspend fun savePageWithSettings(sourceId: SourceId, expected: Checkpoint?, page: ResearchPage,
+        settings: Map<String, String>): WriteOutcome {
         val byKey = page.originals.associateBy { it.key }
         val nextCursor = page.nextCursor
         val referenced = page.measurements.mapNotNull { it.originalKey }.toSet()
-        if (byKey.size != page.originals.size || byKey.keys != referenced || byKey.keys.any(String::isBlank) ||
+        if (byKey.size != page.originals.size || !byKey.keys.containsAll(referenced) ||
+            (!page.retainOriginals && byKey.keys != referenced) || byKey.keys.any(String::isBlank) ||
             page.originals.any { it.mediaType.isBlank() } ||
             (nextCursor != null && (nextCursor.isBlank() || nextCursor == expected?.nextCursor))) {
             return WriteOutcome.InvalidPage
@@ -84,16 +114,18 @@ class RoomResearchRepository internal constructor(
                     val previous = rows.original(blob.digest)
                     requirePage(previous == null || previous == blob)
                     if (previous == null) rows.insert(blob)
+                    if (page.retainOriginals) rows.insert(SourceOriginalRow(sourceId.value, blob.digest))
                 }
                 val received = clock.instant().toString()
                 for (measurement in page.measurements) {
                     val digest = stored[measurement.originalKey]?.digest
-                    saveMeasurement(source, measurement, digest, received)
+                    saveMeasurement(source, measurement, digest, received, page.assignLocalRevisions)
                 }
                 for (metric in page.availability.keys) requirePage(rows.metric(metric.value) != null)
                 rows.upsert(page.availability.map { (id, value) -> AvailabilityRow(sourceId.value, id.value, value.name) })
                 val next = Checkpoint((expected?.page ?: 0) + 1, page.nextCursor)
                 rows.upsert(CheckpointRow(sourceId.value, next.page, next.nextCursor))
+                settings.forEach { (key, value) -> rows.upsert(SettingRow(key, value)) }
                 WriteOutcome.Accepted(next)
             }
         } catch (_: InvalidPage) {
@@ -101,7 +133,8 @@ class RoomResearchRepository internal constructor(
         }
     }
 
-    private suspend fun saveMeasurement(source: SourceRow, measurement: Measurement, digest: String?, received: String) {
+    private suspend fun saveMeasurement(source: SourceRow, measurement: Measurement, digest: String?, received: String,
+        assignLocalRevision: Boolean) {
         val metric = rows.metric(measurement.metricId.value)
         val interval = measurement.interval
         val end = interval.endExclusive
@@ -124,6 +157,15 @@ class RoomResearchRepository internal constructor(
         )
         val samples = measurement.samples.mapIndexed { index, sample ->
             SampleRow(source.id, row.recordId, row.revision, index, sample.time.toString(), sample.value)
+        }
+        if (assignLocalRevision) {
+            val latest = rows.latestRevision(source.id, row.recordId)
+            if (latest != null && latest == row.copy(revision = latest.revision, digest = latest.digest, receivedAt = latest.receivedAt)
+                && rows.samples(source.id, row.recordId, latest.revision) == samples.map { it.copy(revision = latest.revision) }) return
+            val revision = (latest?.revision ?: 0L) + 1
+            rows.insert(row.copy(revision = revision))
+            rows.insertSamples(samples.map { it.copy(revision = revision) })
+            return
         }
         val existing = rows.revision(source.id, row.recordId, row.revision)
         if (existing != null) {
@@ -181,6 +223,8 @@ private fun requirePage(condition: Boolean) { if (!condition) throw InvalidPage(
 
 /** The database refers only to complete files. An interrupted write may leave an unreferenced blob. */
 internal class OriginalFiles(private val directory: File) {
+    fun delete(digest: String) { File(directory, digest).delete() }
+
     fun store(original: Original): OriginalRow {
         val digest = hash(original.bytes)
         val target = File(directory, digest)
