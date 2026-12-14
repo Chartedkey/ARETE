@@ -63,7 +63,7 @@ jobs:
           sudo chmod g+rw /dev/kvm
           sdkmanager_path=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -1)
           test -x "$sdkmanager_path"
-          "$sdkmanager_path" 'platform-tools' 'emulator' 'system-images;android-35;default;x86_64'
+          "$sdkmanager_path" 'platform-tools' 'emulator' 'build-tools;35.0.0' 'system-images;android-35;default;x86_64'
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           export ANDROID_USER_HOME="$HOME/.android"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/arete-avd"
@@ -80,7 +80,8 @@ jobs:
               -alias androiddebugkey -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 30
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
-          ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest
+          ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
+            -PresearchVersionName=0.2.2 -PresearchVersionCode=5
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
             if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
@@ -89,7 +90,22 @@ jobs:
           test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
           adb shell input keyevent KEYCODE_WAKEUP
           adb shell wm dismiss-keyguard
+          adb shell wm size 720x1280
+          adb shell wm density 240
+          public_apk="$RUNNER_TEMP/ARETE-Research-0.2.1.apk"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
+            -o "$public_apk" https://github.com/Chartedkey/ARETE/releases/download/research-test-v0.2.1/ARETE-Research-0.2.1.apk
+          printf '%s  %s\n' aea16a9116e38d1ea9dc0490c22528e22a9ea1008d86de28878b102625fdfc0a "$public_apk" | sha256sum --check
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$apksigner" verify --print-certs "$public_apk" > "$RUNNER_TEMP/arete-public-cert.txt"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: ba1cbe653b8981f032c4cc1efe0cc1701274fb52c9599b592dad39e8f3a23eea' \
+            "$RUNNER_TEMP/arete-public-cert.txt"
+          "$apksigner" sign --ks "$RESEARCH_INTERNAL_DEBUG_KEYSTORE" --ks-key-alias androiddebugkey --ks-pass pass:android \
+            --out "$RUNNER_TEMP/arete-upgrade-baseline.apk" "$public_apk"
+          adb install "$RUNNER_TEMP/arete-upgrade-baseline.apk"
+          python3 tools/android-training-smoke.py seed
           adb install -r app/build/outputs/apk/debug/app-debug.apk
+          python3 tools/android-training-smoke.py verify
           adb shell am start -W -n io.github.chartedkey.arete.research/.MainActivity
           adb logcat -d -s ActivityTaskManager > "$RUNNER_TEMP/arete-activity.log"
           grep -F 'Displayed io.github.chartedkey.arete.research/.MainActivity' "$RUNNER_TEMP/arete-activity.log"
@@ -100,16 +116,23 @@ jobs:
           adb install -r data/build/outputs/apk/androidTest/debug/data-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.data.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-data-tests.log"
-          grep -F 'OK (9 tests)' "$RUNNER_TEMP/arete-data-tests.log"
+          grep -F 'OK (14 tests)' "$RUNNER_TEMP/arete-data-tests.log"
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
-          grep -F 'OK (6 tests)' "$RUNNER_TEMP/arete-app-tests.log"
+          grep -F 'OK (7 tests)' "$RUNNER_TEMP/arete-app-tests.log"
           adb install -r update/build/outputs/apk/androidTest/debug/update-debug-androidTest.apk
           adb shell am instrument -w -e class io.github.chartedkey.arete.research.update.AndroidUpdateTest,io.github.chartedkey.arete.research.update.UpdateOfferTest \
             io.github.chartedkey.arete.research.update.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-update-tests.log"
           grep -F 'OK (5 tests)' "$RUNNER_TEMP/arete-update-tests.log"
+          python3 tools/android-training-smoke.py capture "$RUNNER_TEMP/arete-training-screens"
+      - name: Save synthetic training screens
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: research-training-screens
+          path: ${{ runner.temp }}/arete-training-screens/*.png
+          if-no-files-found: ignore
 
   release-dry-run:
     runs-on: ubuntu-latest

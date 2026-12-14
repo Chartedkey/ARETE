@@ -85,6 +85,42 @@ class GarminAdapter internal constructor(
     suspend fun forget(id: ConnectionId) = session(id).disconnect()
     suspend fun requestCount(id: ConnectionId): Long = session(id).requestCount
 
+    suspend fun trainingPage(connection: Connection, first: LocalDate, last: LocalDate, offset: Int):
+            GarminTrainingResult<List<TrainingSummary>> = trainingRequest(connection) {
+        require(first <= last && offset >= 0)
+        val path = "/activitylist-service/activities/search/activities?start=$offset&limit=$GARMIN_ACTIVITY_PAGE_SIZE" +
+            "&startDate=$first&endDate=$last"
+        get(path).let { response ->
+            if (response.status == 204) GarminTrainingResult.Data(emptyList())
+            else response.trainingResult { it.parseActivityPage() }
+        }
+    }
+
+    suspend fun trainingDetail(connection: Connection, id: String): GarminTrainingResult<TrainingProviderRecord> =
+        trainingRequest(connection) {
+            requireActivityId(id)
+            get("/activity-service/activity/$id").trainingResult { it.parseActivityDetail(id) }
+        }
+
+    suspend fun trainingFile(connection: Connection, id: String, target: java.io.File, maxBytes: Long, etag: String?):
+            GarminTrainingResult<GarminDownloaded> = trainingRequest(connection) {
+        requireActivityId(id)
+        download("/download-service/files/activity/$id", target, maxBytes, etag)
+            .trainingResult { GarminDownloaded(it.etag) }
+    }
+
+    private suspend fun <T> trainingRequest(connection: Connection, request: suspend GarminAuthorization.() -> GarminTrainingResult<T>):
+            GarminTrainingResult<T> {
+        if (connection.provider != GARMIN_PROVIDER || connection.state != ConnectionState.CONNECTED) {
+            return GarminTrainingResult.Interrupted(SourceFailure.NotConnected)
+        }
+        return try {
+            session(connection.id).request()
+        } catch (failure: GarminFailure) {
+            GarminTrainingResult.Interrupted(failure.problem)
+        }
+    }
+
     override suspend fun read(connection: Connection, cursor: String?): PageResult {
         val position = GarminCursor.decode(cursor) ?: return PageResult.Failed(SourceFailure.InvalidCursor)
         return fetch(connection, GarminRequest(position.endpoint, position.date, position.date), position.end, legacyPath = true).let {

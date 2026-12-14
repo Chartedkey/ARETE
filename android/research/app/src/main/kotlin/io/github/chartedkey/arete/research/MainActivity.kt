@@ -239,6 +239,60 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         }
     }
 
+    var trainingProgress by mutableStateOf<String?>(null)
+        private set
+    var trainingMessage by mutableStateOf<String?>(null)
+        private set
+    private var trainingJob: Job? = null
+
+    suspend fun trainingEntries() = graph.training.entries()
+    suspend fun trainingVersions(key: TrainingKey) = graph.training.versions(key, includeFitData = false)
+    suspend fun trainingLocalOriginal(key: TrainingKey) = graph.training.localOriginalStatus(key)
+    suspend fun trainingRevisionHistory(key: TrainingKey) = graph.training.revisionHistory(key)
+    suspend fun trainingRevision(key: TrainingKey, ref: TrainingRevisionRef) = graph.training.readRevision(key, ref)
+
+    fun collectTraining(connection: Connection, first: LocalDate, last: LocalDate) = trainingOperation {
+        graph.trainingSync.collect(connection, first, last) { trainingProgress = it }
+    }
+
+    fun retryTraining(connection: Connection, key: TrainingKey, force: Boolean) = trainingOperation {
+        graph.trainingSync.retry(connection, key, force)
+    }
+
+    fun replayTraining(key: TrainingKey) = trainingOperation { graph.trainingSync.replay(key) }
+
+    fun replayTrainingJson(key: TrainingKey) = trainingOperation { graph.trainingSync.replayProvider(key) }
+
+    fun cancelTraining() { trainingJob?.cancel() }
+
+    private fun trainingOperation(operation: suspend () -> String) {
+        if (state.busy) return
+        trainingJob = perform {
+            trainingMessage = null
+            trainingProgress = "Подготовка"
+            try {
+                trainingMessage = operation()
+            } catch (_: GarminSyncBusy) {
+                trainingMessage = "Уже выполняется синхронизация Garmin."
+            } catch (failure: GarminFailure) {
+                trainingMessage = when (val reason = failure.problem) {
+                    SourceFailure.AuthorizationRequired -> "Требуется повторная авторизация Garmin."
+                    is SourceFailure.RateLimited -> reason.retryAtEpochSeconds?.let {
+                        "Garmin ограничил запросы до ${localTime(java.time.Instant.ofEpochSecond(it), ZoneId.systemDefault())}."
+                    } ?: "Garmin ограничил запросы. Повторите попытку позже."
+                    else -> "Сбор прерван. Сохранена позиция для продолжения."
+                }
+            } catch (cancelled: CancellationException) {
+                trainingMessage = "Сбор остановлен. Сохранённые данные доступны."
+                throw cancelled
+            } catch (_: Exception) {
+                trainingMessage = "Операция с тренировками прервана. Сохранённые данные доступны."
+            } finally {
+                trainingProgress = null
+            }
+        }
+    }
+
     fun changeAppearance(appearance: Appearance) = write {
         repository.putSetting("appearance", appearance.name)
     }
@@ -295,6 +349,7 @@ private fun ResearchApp(
     val state = model.state
     var tab by rememberSaveable { mutableStateOf(Tab.OVERVIEW) }
     var showSummary by rememberSaveable { mutableStateOf(false) }
+    var showTraining by rememberSaveable { mutableStateOf(false) }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
     var garminDialog by remember { mutableStateOf(false) }
     var garminReplacement by remember { mutableStateOf<Connection?>(null) }
@@ -307,6 +362,10 @@ private fun ResearchApp(
             androidx.activity.compose.BackHandler { setShowUpdates(false) }
             UpdateScreen(update, model, { setShowUpdates(false) }, openInstallAccess, openConfirmation,
                 notificationsAllowed, openNotificationAccess)
+            return@MaterialTheme
+        }
+        if (showTraining) {
+            TrainingScreen(model) { showTraining = false }
             return@MaterialTheme
         }
         androidx.activity.compose.BackHandler(tab == Tab.OVERVIEW && showSummary) { showSummary = false }
@@ -354,6 +413,7 @@ private fun ResearchApp(
                                 OutlinedButton(onClick = { showSummary = !showSummary }) {
                                     Text(if (summary) "К источникам" else "Суточная сводка")
                                 }
+                                if (!summary) OutlinedButton(onClick = { showTraining = true }) { Text("Тренировки") }
                             }
                             if (summary) {
                                 measurementDay(checkNotNull(day), model, summary = true)

@@ -50,7 +50,7 @@ internal class GarminSync(
 
     private val lock = Mutex()
 
-    private suspend fun <T> exclusive(run: suspend () -> T): T {
+    suspend fun <T> exclusive(run: suspend () -> T): T {
         if (!lock.tryLock()) throw GarminSyncBusy()
         try { return run() } finally { lock.unlock() }
     }
@@ -224,11 +224,11 @@ internal class GarminSync(
     private suspend fun retryAt(): Instant? =
         repository.setting("garmin.personal.retryAt")?.let(Instant::parse)?.takeIf { it > now() }
 
-    private suspend fun enforceRateLimit() {
+    suspend fun enforceRateLimit() {
         retryAt()?.let { throw GarminFailure(SourceFailure.RateLimited(it.epochSecond)) }
     }
 
-    private suspend fun saveRateLimit(failure: SourceFailure.RateLimited) {
+    suspend fun saveRateLimit(failure: SourceFailure.RateLimited) {
         val now = now()
         val retry = failure.retryAtEpochSeconds?.let(Instant::ofEpochSecond)?.takeIf { it > now } ?: now.plusSeconds(60)
         updater.coordinatedWrite { repository.putSetting("garmin.personal.retryAt", retry.toString()) }
