@@ -227,8 +227,8 @@ def deliver(log, releases, entry, apk, public, now):
     if old["state"] == "published":
         releases.verify_public(old)
         return
-    releases.ensure_draft_and_asset(old, apk)
-    published_at = releases.publish_and_verify(old)
+    release_id = releases.ensure_draft_and_asset(old, apk)
+    published_at = releases.publish_and_verify(old, release_id)
     ready = {**old, "publishedAt": published_at, "state": "published"}
     sequence = previous["feedSequence"] + 1 if previous else 1
     log.set_index(channel, sign_index(make_payload(ready, sequence, max(now, datetime.fromisoformat(published_at))), public))
