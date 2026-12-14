@@ -45,19 +45,34 @@ class TrainingRepository internal constructor(private val database: ResearchData
             check(dao.checkpoint(expected.source.value)?.toModel() == expected && !expected.complete)
             val hash = if (page.isEmpty()) null else fingerprint(page.map { it.id }.sorted().joinToString("\n"))
             check(page.size <= pageSize && (hash == null || hash != expected.pageHash))
-            for ((id, document, sourceRecord) in page) {
-                val key = TrainingKey(expected.source, id)
-                val state = dao.activity(key.source.value, key.externalId) ?: TrainingRow(
-                    key.source.value, id, null, null, null, "PENDING", "PENDING", "PENDING", "PENDING", null, null, null, null,
-                )
-                dao.upsert(state.copy(type = document.type ?: state.type, date = document.start?.date?.toString() ?: state.date,
-                    summary = TrainingStatus.AVAILABLE.name))
-                require(sourceRecord == null || sourceRecord.data == document)
-                saveVersion(key, TrainingOrigin.PROVIDER_SUMMARY, document, sourceRecord = sourceRecord)
-            }
+            saveSummaries(expected.source, page)
             expected.copy(offset = Math.addExact(expected.offset, page.size), pageHash = hash,
                 complete = page.size < pageSize, retryAt = null).also { dao.upsert(it.toRow()) }
         }
+
+    suspend fun importProviderSummaries(source: SourceId, page: List<TrainingSummary>, allowDisconnected: Boolean = false) {
+        database.withTransaction {
+            if (!allowDisconnected) requireConnected(source)
+            val pending = if (allowDisconnected) page.filter { item ->
+                val latest = dao.latest(source.value, item.id, TrainingOrigin.PROVIDER_SUMMARY.name, "")
+                latest?.cleanedDigest != null && latest.cleanedDigest == item.sourceRecord?.let { fingerprint(it.original.bytes) }
+            } else page
+            saveSummaries(source, pending)
+        }
+    }
+
+    private suspend fun saveSummaries(source: SourceId, page: List<TrainingSummary>) {
+        for ((id, document, sourceRecord) in page) {
+            val key = TrainingKey(source, id)
+            val state = dao.activity(key.source.value, key.externalId) ?: TrainingRow(
+                key.source.value, id, null, null, null, "PENDING", "PENDING", "PENDING", "PENDING", null, null, null, null,
+            )
+            dao.upsert(state.copy(type = document.type ?: state.type, date = document.start?.date?.toString() ?: state.date,
+                summary = TrainingStatus.AVAILABLE.name))
+            require(sourceRecord == null || sourceRecord.data == document)
+            saveVersion(key, TrainingOrigin.PROVIDER_SUMMARY, document, sourceRecord = sourceRecord)
+        }
+    }
 
     suspend fun finish(checkpoint: TrainingCheckpoint) = database.withTransaction {
         requireConnected(checkpoint.source)

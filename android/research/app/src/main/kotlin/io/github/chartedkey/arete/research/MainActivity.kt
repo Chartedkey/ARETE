@@ -30,6 +30,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.chartedkey.arete.research.connectors.demoAdapters
+import io.github.chartedkey.arete.research.connectors.googlehealth.*
 import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import io.github.chartedkey.arete.research.connectors.garmin.GarminFailure
 import io.github.chartedkey.arete.research.connectors.garmin.GarminSyncMode
@@ -131,9 +132,9 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
     private val repository = graph.repository
     val updater = graph.updateEngine
     private var downloadJob: Job? = null
-    private val registry = AdapterRegistry(demoAdapters() + graph.garminAdapter)
+    private val registry = AdapterRegistry(demoAdapters() + listOf(graph.garminAdapter, graph.googleAdapter))
     private val garmin = graph.garminSync
-    val adapters = registry.descriptors.filter { it.provider != GARMIN_PROVIDER }
+    val adapters = registry.descriptors.filter { it.provider != GARMIN_PROVIDER && it.provider != GOOGLE_HEALTH }
     val garminMetrics = checkNotNull(registry.find(GARMIN_PROVIDER)).descriptor.metrics
     var garminStatus by mutableStateOf<Map<ConnectionId, GarminStatus>>(emptyMap())
         private set
@@ -303,11 +304,90 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         repository.putSetting("appearance", appearance.name)
     }
 
+    val googleSession get() = graph.googleSession
+    var googleMessage by mutableStateOf<String?>(null)
+        private set
+    var googleProgress by mutableStateOf<String?>(null)
+        private set
+    var googleDevices by mutableStateOf<List<HealthDeviceDiagnostic>>(emptyList())
+        private set
+    private var googleJob: Job? = null
+
+    fun connectGoogleHealth(result: com.google.android.gms.auth.api.identity.AuthorizationResult, account: android.accounts.Account?) = googleOperation {
+        googleDevices = emptyList()
+        graph.googleSync.connect(googleSession.install(result, account))
+        "Разрешения Google Health проверены."
+    }
+
+    fun connectGoogleDiagnostic(token: String) = googleOperation {
+        googleDevices = emptyList()
+        graph.googleSync.connect(googleSession.installDiagnostic(token))
+        "Диагностический Bearer проверен через Google Health. Токен действует только в памяти."
+    }
+
+    fun googleAuthorizationFeedback(message: String) { googleMessage = message }
+
+    fun collectGoogle(connection: Connection, start: LocalDate, mode: HealthSyncMode) = googleOperation {
+        graph.googleSync.collect(connection, start, LocalDate.now(), mode) { googleProgress = it }
+    }
+
+    fun replayGoogle(connection: Connection) = googleOperation {
+        graph.googleSync.replay(connection) { googleProgress = it }
+    }
+
+    fun diagnoseGoogle() = googleOperation {
+        googleDevices = graph.googleSync.devices()
+        "Устройств в ответе Google Health · ${googleDevices.size}."
+    }
+
+    fun disconnectGoogle(connection: Connection, revoke: Boolean) = googleOperation {
+        graph.googleSync.disconnect(connection, revoke)
+        googleDevices = emptyList()
+        "Google Health отключён. Сохранённая история доступна."
+    }
+
+    suspend fun googleStatus(connection: Connection, first: LocalDate) = Triple(
+        repository.setting(GoogleHealthSync.setting(connection.id, "lastSuccess")),
+        repository.dailyCoverage(GoogleHealthSync.source(connection.id), first, LocalDate.now()),
+        repository.latestMeasurement(GoogleHealthSync.source(connection.id)),
+    )
+
+    suspend fun googleTrainingSeries(key: TrainingKey, first: java.time.Instant, last: java.time.Instant) =
+        repository.measurementsBetween(key.source, first, last, 6000)
+
+    fun cancelGoogle() { googleJob?.cancel() }
+
+    private fun googleOperation(operation: suspend () -> String) {
+        if (state.busy) return
+        googleJob = perform {
+            googleProgress = "Подготовка Google Health"
+            googleMessage = null
+            try {
+                googleMessage = operation()
+            } catch (cancelled: CancellationException) {
+                googleMessage = "Остановлено. Полученные страницы и позиция сохранены."
+                throw cancelled
+            } catch (failure: HealthFailure) {
+                googleMessage = when (failure.status) {
+                    401 -> "Сессия истекла. Подтвердите доступ Google Health."
+                    403 -> "Google Health отклонил запрос. Проверьте разрешения."
+                    409 -> "Play services не вернули аккаунт для отзыва. Отзовите доступ в настройках аккаунта Google."
+                    429 -> "Достигнут лимит Google Health. Следующая попытка · ${failure.retryAt ?: "позже"}."
+                    else -> "Не удалось выполнить операцию Google Health · HTTP ${failure.status}."
+                }
+            } catch (_: Exception) {
+                googleMessage = "Не удалось выполнить операцию Google Health. Сохранённая история доступна."
+            } finally {
+                googleProgress = null
+            }
+        }
+    }
+
     private suspend fun refreshScreen() {
         val connections = repository.connections()
         val appearance = repository.setting("appearance")
         garminStatus = connections.filter { it.provider == GARMIN_PROVIDER }.associate { it.id to garmin.status(it.id) }
-        state = ScreenState(connections, repository.history(true), repository.measurementCatalog(),
+        state = ScreenState(connections, repository.recentHistory(), repository.measurementCatalog(),
             Appearance.entries.firstOrNull { it.name == appearance } ?: Appearance.SYSTEM, busy = false)
     }
 
@@ -440,7 +520,8 @@ private fun ResearchApp(
                                     Text("Демонстрационные источники", style = MaterialTheme.typography.titleSmall)
                                     TextButton(onClick = { showAdapters = true }, enabled = !state.busy) { Text("Добавить демо-источник") }
                                 }
-                                items(state.connections.filter { it.provider != GARMIN_PROVIDER }, key = { it.id.value }) { connection ->
+                                item { GoogleHealthPanel(model) }
+                                items(state.connections.filter { it.provider != GARMIN_PROVIDER && it.provider != GOOGLE_HEALTH }, key = { it.id.value }) { connection ->
                                     Panel {
                                         Text(connection.label, style = MaterialTheme.typography.titleMedium)
                                         if (connection.state == ConnectionState.CONNECTED) {
@@ -454,7 +535,10 @@ private fun ResearchApp(
                                 }
                             }
                         }
-                        Tab.COMPARE -> measurements(state.recent, garminLabels)
+                        Tab.COMPARE -> {
+                            if (state.connections.any { it.provider == GOOGLE_HEALTH }) item { GoogleDayComparison(model) }
+                            measurements(state.recent, garminLabels)
+                        }
                         Tab.ARCHIVE -> measurementDay(checkNotNull(day), model, summary = false)
                         Tab.SETTINGS -> item {
                             Panel {

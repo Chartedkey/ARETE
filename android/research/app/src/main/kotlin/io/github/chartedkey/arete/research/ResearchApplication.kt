@@ -1,6 +1,8 @@
 package io.github.chartedkey.arete.research
 
 import android.app.Application
+import io.github.chartedkey.arete.research.connectors.googlehealth.GoogleHealthAdapter
+import io.github.chartedkey.arete.research.connectors.googlehealth.GoogleHealthApi
 import java.io.File
 import io.github.chartedkey.arete.research.data.RoomResearchRepository
 import io.github.chartedkey.arete.research.connectors.garmin.GarminAdapter
@@ -14,6 +16,12 @@ class ResearchApplication : Application(), UpdateEngineOwner {
     internal val garminSync by lazy { GarminSync(repository, garminAdapter, updateEngine) }
     internal val training by lazy { repository.training(File(noBackupFilesDir, "training-originals")) }
     internal val trainingSync by lazy { GarminTrainingSync(repository, training, garminAdapter, garminSync, updateEngine) }
+    internal val googleSession by lazy { GoogleHealthSession(this) }
+    internal val googleApi by lazy { GoogleHealthApi(googleSession) }
+    internal val googleAdapter by lazy { GoogleHealthAdapter() }
+    internal val googleSync by lazy {
+        GoogleHealthSync(repository, training, updateEngine, googleSession, googleApi, googleAdapter)
+    }
     override val updateEngine by lazy {
         val channel = UpdateChannel.entries.single { it.wire == BuildConfig.INITIAL_UPDATE_CHANNEL }
         ResearchUpdateEngine(this, { repository.validateAfterUpdate() && training.validateOriginals() }, channel)

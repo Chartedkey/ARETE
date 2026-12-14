@@ -59,6 +59,7 @@ data class TrainingDocument(
     val segments: List<TrainingSegment> = emptyList(),
     val fileCreatorModelCode: String? = null,
     val activityClocks: List<TrainingTime> = emptyList(),
+    val sourceAttribution: OriginAttribution? = null,
 )
 
 data class TrainingProviderRecord(val data: TrainingDocument, val original: Original, val normalizer: String)

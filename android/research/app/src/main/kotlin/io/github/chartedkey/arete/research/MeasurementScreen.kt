@@ -253,6 +253,19 @@ private fun RevisionHistory(entry: HistoryItem, title: String, zone: ZoneId, mod
 @Composable
 internal fun MeasurementValues(measurement: Measurement, zone: ZoneId) {
     val unit = measurement.unit
+    measurement.provenance.attribution?.let { origin ->
+        Text(listOfNotNull(origin.platform ?: "Платформа неизвестна", origin.manufacturer,
+            origin.model ?: "модель не подтверждена", origin.recordingMethod, origin.family,
+            measurement.provenance.originApp, origin.classification).joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall)
+        measurement.interval.endExclusive?.let { end ->
+            val start = measurement.interval.start
+            Text("${utcTime(start)} — ${utcTime(end)} UTC", style = MaterialTheme.typography.bodySmall)
+            val from = measurement.interval.startOffset?.let { start.atOffset(it) }
+            val until = measurement.interval.endOffset?.let { end.atOffset(it) }
+            if (from != null && until != null) Text("$from — $until · время источника", style = MaterialTheme.typography.bodySmall)
+        }
+    }
     if (measurement.samples.isEmpty()) {
         Text(formatMeasurement(measurement.value, unit), style = MaterialTheme.typography.titleSmall)
         return

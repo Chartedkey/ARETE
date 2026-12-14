@@ -448,8 +448,8 @@ class RepositoryTest {
                 db.execSQL("INSERT INTO checkpoints VALUES ('old-source', 7, 'continue')")
                 db.execSQL("INSERT INTO daily_coverage VALUES ('old-source', '2026-10-25', 'hrv', 'AVAILABLE', 0)")
             }
-            migration.runMigrationsAndValidate(oldName, 6, true,
-                ResearchDatabase.MIGRATION_4_5, ResearchDatabase.MIGRATION_5_6).close()
+            migration.runMigrationsAndValidate(oldName, 7, true,
+                ResearchDatabase.MIGRATION_4_5, ResearchDatabase.MIGRATION_5_6, ResearchDatabase.MIGRATION_6_7).close()
             val db = ResearchDatabase.open(context, oldName)
             try {
                 val updated = RoomResearchRepository(db, files)
@@ -468,6 +468,35 @@ class RepositoryTest {
             context.deleteDatabase(oldName)
         }
         Unit
+    }
+
+    @Test fun googleArchiveStaysSeparateAndCanReplayAfterDisconnect() = runBlocking {
+        register(source, synthetic = false)
+        val google = SourceId("google-health.fixture")
+        val owner = ConnectionId("google-fixture")
+        val metric = MetricId("google-health.heart-rate.fixture")
+        repo.register(Connection(owner, ProviderId("google-health"), AccountRef("opaque-fixture"), "Google", ConnectionState.CONNECTED),
+            Source(google, owner, "Google", false), emptyList(), listOf(MetricDefinition(metric, "HR", UnitCode("bpm"), ValueKind.SCALAR)))
+        accept(null, measure("garmin-fixture"))
+        val attribution = OriginAttribution("HEALTH_KIT", "Apple", updated = epoch, originalRecordHash = "opaque")
+        val measurement = Measurement("google-fixture", 1, metric, UnitCode("bpm"), interval,
+            Provenance(null, "com.apple.health", null, Method.UNKNOWN, attribution), 0.0, originalKey = "page")
+        val original = Original("page", "application/vnd.arete.google-health+json", "{}".encodeToByteArray())
+        val page = ResearchPage(listOf(measurement), listOf(original), emptyMap(), "opaque-cursor",
+            retainOriginals = true, assignLocalRevisions = true)
+        val saved = repo.savePage(google, null, page) as WriteOutcome.Accepted
+        assertTrue(repo.savePage(google, saved.checkpoint, page.copy(nextCursor = null)) is WriteOutcome.Accepted)
+        val current = repo.history(true).single { it.source.id == google }
+        assertEquals(0.0, current.measurement.value)
+        assertEquals(attribution, current.measurement.provenance.attribution)
+        assertNotNull(current.originalDigest)
+        assertEquals(1, repo.measurementRevisions(google, "google-fixture").size)
+        repo.disconnect(owner)
+        val corrected = page.copy(measurements = listOf(measurement.copy(value = 1.0)))
+        assertTrue(repo.replayPage(google, corrected) {})
+        assertEquals(listOf(1.0, 0.0), repo.measurementRevisions(google, "google-fixture").map { it.measurement.value })
+        assertTrue(repo.history(true).any { it.measurement.recordId == "garmin-fixture" })
+        assertTrue(repo.validateAfterUpdate())
     }
 
     @Test fun invalidMeasurementRollsBackFactsAndCheckpoint() = runBlocking {

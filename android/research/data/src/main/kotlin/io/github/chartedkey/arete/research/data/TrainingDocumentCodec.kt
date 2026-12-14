@@ -13,6 +13,7 @@ internal object TrainingDocumentCodec {
             .put("start", document.start?.let(::encodeTime)).put("end", document.end?.let(::encodeTime))
             .put("device", document.device?.value).put("fileCreator", document.fileCreatorModelCode)
             .put("values", encodeValues(document.values))
+            .put("sourceAttribution", document.sourceAttribution?.toJson())
             .put("activityClocks", document.activityClocks.takeIf { it.isNotEmpty() }?.let { clocks ->
                 JSONArray(clocks.map(::encodeTime))
             }).toString())
@@ -65,7 +66,8 @@ internal object TrainingDocumentCodec {
         return TrainingDocument(header.string("type"), header.optJSONObject("start")?.let(::decodeTime),
             header.optJSONObject("end")?.let(::decodeTime), header.string("device")?.let(::DeviceRef),
             values(header), points, segments, header.string("fileCreator"),
-            if (clocks == null) emptyList() else (0 until clocks.length()).map { decodeTime(clocks.getJSONObject(it)) })
+            if (clocks == null) emptyList() else (0 until clocks.length()).map { decodeTime(clocks.getJSONObject(it)) },
+            header.optJSONObject("sourceAttribution")?.toAttribution())
     }
 
     private fun encodeTime(time: TrainingTime) = JSONObject().put("utc", time.instant?.toString())
@@ -95,4 +97,17 @@ internal object TrainingDocumentCodec {
     private fun JSONObject.basis(name: String) = string(name)?.let(TrainingTimeBasis::valueOf)
     private fun JSONObject.instant(name: String) = string(name)?.let(Instant::parse)
     private fun JSONArray.ints() = (0 until length()).map { opt(it) as? Int }
+}
+
+internal fun OriginAttribution.toJson() = JSONObject()
+    .put("platform", platform).put("manufacturer", manufacturer).put("model", model)
+    .put("recording", recordingMethod).put("family", family).put("record", sourceRecord)
+    .put("created", created?.toString()).put("updated", updated?.toString())
+    .put("fingerprint", originalRecordHash).put("classification", classification)
+
+internal fun JSONObject.toAttribution(): OriginAttribution {
+    fun text(key: String) = opt(key) as? String
+    return OriginAttribution(text("platform"), text("manufacturer"), text("model"), text("recording"), text("family"),
+        text("record"), text("created")?.let(Instant::parse), text("updated")?.let(Instant::parse),
+        text("fingerprint"), text("classification"))
 }
