@@ -8,8 +8,10 @@ import io.github.chartedkey.arete.research.update.ResearchUpdateEngine
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -75,7 +77,8 @@ internal class GoogleHealthSync(
                 val lastCheck = repo.setting(key("through"))?.let(LocalDate::parse)
                 maxOf(first, minOf(last, lastCheck ?: last).minusDays(2))
             } else first
-            HealthPlan(first, last, mode, UUID.randomUUID().toString(), planHealthWindows(lower, last, mode, coverage))
+            val windows = runInterruptible(Dispatchers.Default) { planHealthWindows(lower, last, mode, coverage) }
+            HealthPlan(first, last, mode, UUID.randomUUID().toString(), windows)
         }
         var checkpoint = storedCheckpoint
         var position = if (plan === loaded) HealthPosition.decode(checkNotNull(repo.setting(key("position")))) else HealthPosition()
@@ -83,7 +86,7 @@ internal class GoogleHealthSync(
                            requests: Long? = 1, success: Boolean = false) {
             val cursor = if (next.index >= plan.windows.size) null else "${plan.id}/${next.index}/${next.page}/${next.restarted}"
             val settings = buildMap {
-                put(key("plan"), plan.encode())
+                if (requests == null) put(key("plan"), plan.encode())
                 put(key("position"), next.encode())
                 if (success) put(key("lastSuccess"), Instant.now().toString())
                 if (cursor == null && plan.windows.isNotEmpty() && mode != HealthSyncMode.MISSING) {
@@ -108,7 +111,8 @@ internal class GoogleHealthSync(
             val window = plan.windows[position.index]
             progress("${window.resource.path} · ${window.first} · ${position.index + 1} / ${plan.windows.size}")
             val result = try {
-                adapter.normalize(window, api.page(window, position.token), source.value)
+                val response = api.page(window, position.token)
+                runInterruptible(Dispatchers.Default) { adapter.normalize(window, response, source.value) }
             } catch (failure: HealthFailure) {
                 val status = when (failure.status) {
                     401 -> {
@@ -158,7 +162,7 @@ internal class GoogleHealthSync(
             currentCoroutineContext().ensureActive()
             progress("Локальная нормализация · ${index + 1} / ${digests.size}")
             val original = repo.readSourceOriginal(source, digest) ?: continue
-            val result = adapter.replay(original)
+            val result = runInterruptible(Dispatchers.Default) { adapter.replay(original) }
             updater.coordinatedWrite {
                 check(repo.replayPage(source, result.page) {
                     if (result.exercises.isNotEmpty()) training.importProviderSummaries(source, result.exercises, allowDisconnected = true)
@@ -194,6 +198,7 @@ internal fun planHealthWindows(first: LocalDate, last: LocalDate, mode: HealthSy
         val marker = MetricId("google-health.${resource.path}")
         var end = last.plusDays(1)
         while (end > first) {
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
             val from = maxOf(first, end.minusDays(resource.time.windowDays))
             if (mode != HealthSyncMode.MISSING || healthDays(from, end).any { day ->
                 known[day to marker]?.let { it.status == Availability.AVAILABLE && !it.provisional } != true

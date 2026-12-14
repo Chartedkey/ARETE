@@ -111,6 +111,7 @@ class GoogleHealthAdapter : SourceAdapter {
             throw HealthFailure(422)
         }
         val points = response.objects(listKey).map { point ->
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
             archiveObject(if (rollup) "DailyRollupDataPoint" else "DataPoint", point, namespace)
         }
         return normalizeClean(window, points, token, (payload?.length() ?: 0) - points.size)
@@ -138,6 +139,7 @@ class GoogleHealthAdapter : SourceAdapter {
             .put("endExclusive", window.endExclusive.toString()).put("points", JSONArray(points))
         val original = Original("page", HEALTH_ARCHIVE_MEDIA, envelope.toString().encodeToByteArray())
         for (point in points) {
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
             val value = if (rollup) point else point.obj(resource.field)
             val interval = value?.observation(resource.time)
             if (value == null || interval == null) { malformed++; continue }

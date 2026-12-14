@@ -18,8 +18,16 @@ private val schemas by lazy {
         .bufferedReader().use { it.readText() })
 }
 
-internal fun healthHash(value: String): String =
-    MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+internal fun healthHash(value: String): String {
+    val digits = "0123456789abcdef"
+    val hash = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+    return buildString(hash.size * 2) {
+        for (byte in hash) {
+            append(digits[(byte.toInt() ushr 4) and 15])
+            append(digits[byte.toInt() and 15])
+        }
+    }
+}
 
 internal fun archiveObject(type: String, input: JSONObject, namespace: String): JSONObject {
     fun clean(value: Any?, rule: Any): Any? {
