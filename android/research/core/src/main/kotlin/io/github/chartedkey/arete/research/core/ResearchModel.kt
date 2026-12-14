@@ -27,7 +27,7 @@ import java.time.ZoneOffset
 }
 
 enum class ConnectionState { CONNECTED, DISCONNECTED, AUTH_REQUIRED }
-enum class Availability { AVAILABLE, EMPTY, NOT_SYNCED, UNSUPPORTED, DENIED, PARTIAL, ERROR }
+enum class Availability { AVAILABLE, EMPTY, NOT_SYNCED, UNSUPPORTED, DENIED, PARTIAL, ERROR, NOT_REQUESTED }
 enum class ValueKind { SCALAR, SERIES }
 
 data class Connection(
@@ -106,6 +106,12 @@ data class Measurement(
 
 data class Original(val key: String, val mediaType: String, val bytes: ByteArray)
 
+/** Coverage is scoped to the source by its page. The date is the vendor calendar date. */
+data class DailyCoverage(val date: LocalDate, val metricId: MetricId, val status: Availability, val provisional: Boolean = false)
+
+data class SyncTotals(val requests: Long = 0, val records: Long = 0, val gaps: Long = 0,
+    val corrections: Long = 0, val errors: Long = 0)
+
 data class Checkpoint(val page: Long, val nextCursor: String?) {
     init { require(page > 0) }
     val complete: Boolean get() = nextCursor == null
@@ -116,6 +122,9 @@ data class ResearchPage(
     val originals: List<Original>,
     val availability: Map<MetricId, Availability>,
     val nextCursor: String?,
+    val retainOriginals: Boolean = false,
+    val assignLocalRevisions: Boolean = false,
+    val dailyCoverage: List<DailyCoverage> = emptyList(),
 )
 
 data class Observation(val id: String, val occurredAt: Instant, val note: String, val editedAt: Instant? = null)

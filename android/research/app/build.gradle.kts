@@ -17,6 +17,7 @@ android {
         applicationId = "io.github.chartedkey.arete.research"
         minSdk = 28
         targetSdk = 36
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = releaseCode
         versionName = releaseVersion
         buildConfigField("String", "INITIAL_UPDATE_CHANNEL", "\"$updateChannel\"")
@@ -59,6 +60,8 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.compose.material3:material3:1.3.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
 
 
