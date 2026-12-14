@@ -16,6 +16,10 @@ import java.time.ZoneOffset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+data class MeasurementCatalog(val sources: List<Source>, val metrics: List<MetricDefinition>)
+data class SourceDayCoverage(val sourceId: SourceId, val coverage: DailyCoverage)
+data class MeasurementDay(val items: List<HistoryItem>, val coverage: List<SourceDayCoverage>)
+
 class RoomResearchRepository internal constructor(
     private val database: ResearchDatabase,
     private val originals: OriginalFiles,
@@ -220,20 +224,51 @@ class RoomResearchRepository internal constructor(
     }
 
     override suspend fun history(latestOnly: Boolean): List<HistoryItem> = database.withTransaction {
-        rows.history(latestOnly).map { row ->
-            val owner = checkNotNull(rows.source(row.sourceId))
-            val source = Source(SourceId(owner.id), ConnectionId(owner.connectionId), owner.label, owner.synthetic)
-            val samples = rows.samples(row.sourceId, row.recordId, row.revision).map { Sample(Instant.parse(it.time), it.value) }
-            val measurement = Measurement(row.recordId, row.revision, MetricId(row.metricId), UnitCode(row.unit),
-                ObservedInterval(Instant.parse(row.start), row.endExclusive?.let(Instant::parse),
-                    row.startOffset?.let(ZoneOffset::of), row.endOffset?.let(ZoneOffset::of),
-                    row.localDate?.let(LocalDate::parse), row.zone?.let(ZoneId::of)),
-                Provenance(row.device?.let(::DeviceRef), row.originApp, row.sensor, Method(row.method)),
-                row.value, samples)
-            HistoryItem(source, rows.connection(owner.connectionId)?.state == ConnectionState.CONNECTED.name,
-                measurement, row.digest, Instant.parse(row.receivedAt))
-        }
+        rows.history(latestOnly).map { historyItem(it) }
     }
+
+    suspend fun measurementCatalog(): MeasurementCatalog = database.withTransaction {
+        MeasurementCatalog(rows.sources().map { it.toSource() }, rows.metrics().map {
+            MetricDefinition(MetricId(it.id), it.label, UnitCode(it.unit), ValueKind.valueOf(it.kind))
+        })
+    }
+
+    /** Match the recorded calendar date first (e.g. the sleep wake date). Use the viewer's day for undated records. */
+    suspend fun measurementDay(date: LocalDate, zone: ZoneId, sourceId: SourceId?, metricId: MetricId?,
+                               summary: Boolean): MeasurementDay = database.withTransaction {
+        val start = date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val items = rows.measurementsOn(date.toString(), start, end, sourceId?.value, metricId?.value, summary)
+            .map { historyItem(it) }
+        val sources = rows.sources().filter { sourceId == null || it.id == sourceId.value }
+            .filter { !summary || !it.synthetic }.map { it.id }.toSet()
+        val metrics = rows.metrics().filter { metricId == null || it.id == metricId.value }
+            .filter { !summary || it.kind == ValueKind.SCALAR.name }.map { it.id }.toSet()
+        val coverage = rows.coverageOn(date.toString()).filter { it.sourceId in sources && it.metricId in metrics }.map {
+            SourceDayCoverage(SourceId(it.sourceId),
+                DailyCoverage(date, MetricId(it.metricId), Availability.valueOf(it.status), it.provisional))
+        }
+        MeasurementDay(items, coverage)
+    }
+
+    suspend fun measurementRevisions(sourceId: SourceId, recordId: String): List<HistoryItem> = database.withTransaction {
+        rows.revisions(sourceId.value, recordId).map { historyItem(it) }
+    }
+
+    private suspend fun historyItem(row: MeasurementRow): HistoryItem {
+        val owner = checkNotNull(rows.source(row.sourceId))
+        val samples = rows.samples(row.sourceId, row.recordId, row.revision).map { Sample(Instant.parse(it.time), it.value) }
+        val measurement = Measurement(row.recordId, row.revision, MetricId(row.metricId), UnitCode(row.unit),
+            ObservedInterval(Instant.parse(row.start), row.endExclusive?.let(Instant::parse),
+                row.startOffset?.let(ZoneOffset::of), row.endOffset?.let(ZoneOffset::of),
+                row.localDate?.let(LocalDate::parse), row.zone?.let(ZoneId::of)),
+            Provenance(row.device?.let(::DeviceRef), row.originApp, row.sensor, Method(row.method)),
+            row.value, samples)
+        return HistoryItem(owner.toSource(), rows.connection(owner.connectionId)?.state == ConnectionState.CONNECTED.name,
+            measurement, row.digest, Instant.parse(row.receivedAt))
+    }
+
+    private fun SourceRow.toSource() = Source(SourceId(id), ConnectionId(connectionId), label, synthetic)
 
     override suspend fun inspectOriginal(digest: String): OriginalStatus =
         withContext(Dispatchers.IO) { originals.inspect(digest) }

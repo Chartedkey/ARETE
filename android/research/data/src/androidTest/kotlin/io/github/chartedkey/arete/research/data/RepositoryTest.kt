@@ -22,7 +22,7 @@ class RepositoryTest {
     private val name = "test-${UUID.randomUUID()}.db"
     private val directory = File(context.cacheDir, name)
     private lateinit var database: ResearchDatabase
-    private lateinit var repo: ResearchRepository
+    private lateinit var repo: RoomResearchRepository
 
     private val hrv = MetricId("hrv")
     private val unit = UnitCode("ms")
@@ -46,13 +46,14 @@ class RepositoryTest {
         directory.deleteRecursively()
     }
 
-    private suspend fun register(id: SourceId, providerId: ProviderId = provider) {
+    private suspend fun register(id: SourceId, providerId: ProviderId = provider, synthetic: Boolean = true,
+                                 additionalMetrics: List<MetricDefinition> = emptyList()) {
         val connectionId = ConnectionId(id.value)
         repo.register(
             Connection(connectionId, providerId, AccountRef(id.value), id.value, ConnectionState.CONNECTED),
-            Source(id, connectionId, id.value, true),
+            Source(id, connectionId, id.value, synthetic),
             listOf(Device(connectionId, DeviceRef("watch"), "Watch", null), Device(connectionId, DeviceRef("sensor"), "Sensor", "synthetic")),
-            listOf(MetricDefinition(hrv, "HRV", unit, ValueKind.SCALAR)),
+            listOf(MetricDefinition(hrv, "HRV", unit, ValueKind.SCALAR)) + additionalMetrics,
         )
     }
 
@@ -116,6 +117,73 @@ class RepositoryTest {
         assertTrue(repo.history(false).none { it.sourceIsConnected })
         assertEquals(empty, repo.checkpoint(source))
         assertEquals(WriteOutcome.Disconnected, write(empty, corrected))
+    }
+
+    @Test fun daySummarySelectsRealScalarsByCalendarDateAndKeepsCoverageDistinct() = runBlocking {
+        val demo = SourceId("demo")
+        val series = MetricId("night-series")
+        val absent = MetricId("oxygen")
+        val day = LocalDate.of(2026, 10, 25)
+        val zone = ZoneId.of("Europe/Berlin")
+        register(source, synthetic = false, additionalMetrics = listOf(
+            MetricDefinition(series, "Night series", unit, ValueKind.SERIES),
+            MetricDefinition(absent, "Oxygen", UnitCode("%"), ValueKind.SCALAR),
+        ))
+        register(demo)
+        val overnight = measure("overnight", value = 42.0).copy(interval = ObservedInterval(
+            Instant.parse("2026-10-24T20:00:00Z"), localDate = day,
+        ))
+        val points = listOf(Sample(epoch.minusSeconds(3600), 41.0), Sample(epoch, null))
+        val timeSeries = measure("series", metric = series, value = null).copy(
+            interval = ObservedInterval(points.first().time, localDate = day), samples = points,
+        )
+        val realCoverage = listOf(
+            DailyCoverage(day, hrv, Availability.AVAILABLE, provisional = true),
+            DailyCoverage(day, series, Availability.PARTIAL),
+            DailyCoverage(day, absent, Availability.EMPTY),
+            DailyCoverage(day.minusDays(1), hrv, Availability.ERROR),
+        )
+        assertTrue(repo.savePage(source, null, ResearchPage(listOf(overnight, timeSeries), listOf(raw),
+            emptyMap(), null, dailyCoverage = realCoverage)) is WriteOutcome.Accepted)
+        assertTrue(repo.savePage(demo, null, ResearchPage(listOf(measure("overnight", value = 0.0)), listOf(raw),
+            emptyMap(), null, dailyCoverage = listOf(DailyCoverage(day, hrv, Availability.EMPTY)))) is WriteOutcome.Accepted)
+        repo.disconnect(ConnectionId(source.value))
+
+        val summary = repo.measurementDay(day, zone, null, null, summary = true)
+        assertEquals(overnight.withoutLocalKey(), summary.items.single().measurement)
+        assertFalse(summary.items.single().sourceIsConnected)
+        assertEquals(setOf(realCoverage[0], realCoverage[2]), summary.coverage.map { it.coverage }.toSet())
+        assertTrue(summary.coverage.all { it.sourceId == source })
+        assertTrue(repo.measurementDay(day.minusDays(1), zone, null, null, summary = true).items.isEmpty())
+
+        val archive = repo.measurementDay(day, zone, source, series, summary = false)
+        assertEquals(points, archive.items.single().measurement.samples)
+        assertEquals(realCoverage[1], archive.coverage.single().coverage)
+        val demoArchive = repo.measurementDay(day, zone, demo, hrv, summary = false)
+        assertEquals(0.0, demoArchive.items.single().measurement.value)
+        assertTrue(demoArchive.items.single().source.synthetic)
+    }
+
+    @Test fun correctedDateDoesNotExposeOldRevisionAndLocalDayIncludesBothDstOffsets() = runBlocking {
+        register(source)
+        val zone = ZoneId.of("Europe/Berlin")
+        val day = LocalDate.of(2026, 10, 25)
+        fun undated(id: String, instant: String) = measure(id).copy(interval = ObservedInterval(Instant.parse(instant)))
+        val initial = measure("corrected", value = 39.0)
+        val first = accept(null, initial,
+            undated("before", "2026-10-24T21:59:59Z"), undated("summer", "2026-10-25T00:30:00Z"),
+            undated("winter", "2026-10-25T01:30:00Z"), undated("end", "2026-10-25T22:59:59Z"),
+            undated("after", "2026-10-25T23:00:00Z"))
+        val corrected = initial.copy(revision = 2L, value = 40.0, interval = interval.copy(localDate = day.plusDays(1)))
+        accept(first, corrected)
+
+        val firstDay = repo.measurementDay(day, zone, source, hrv, summary = false)
+        assertEquals(setOf("summer", "winter", "end"), firstDay.items.map { it.measurement.recordId }.toSet())
+        val secondDay = repo.measurementDay(day.plusDays(1), zone, source, hrv, summary = false)
+        assertEquals(setOf("corrected", "after"), secondDay.items.map { it.measurement.recordId }.toSet())
+        val revisions = repo.measurementRevisions(source, "corrected")
+        assertEquals(listOf(corrected.withoutLocalKey(), initial.withoutLocalKey()), revisions.map { it.measurement })
+        assertTrue(revisions.all { it.originalDigest != null })
     }
 
     @Test fun invalidMeasurementRollsBackFactsAndCheckpoint() = runBlocking {
