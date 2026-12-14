@@ -1,0 +1,81 @@
+"""Exercise the emulator UI with synthetic data from the published build and Android tests."""
+
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PACKAGE = "io.github.chartedkey.arete.research"
+UI = "/sdcard/arete-training-smoke.xml"
+
+
+def adb(*args, binary=False):
+    return subprocess.check_output(["adb", *args], timeout=25, text=not binary)
+
+
+def launch():
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+
+
+def find(label, prefix=False):
+    for _ in range(10):
+        adb("shell", "uiautomator", "dump", UI)
+        tree = ET.fromstring(adb("exec-out", "cat", UI))
+        for node in tree.iter("node"):
+            text = node.attrib.get("text", "")
+            if text == label or prefix and text.startswith(label):
+                return node
+        time.sleep(1)
+    raise RuntimeError(f"Emulator UI did not show {label!r}")
+
+
+def tap(label, prefix=False):
+    node = find(label, prefix)
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+    adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+
+
+def seed_previous_version():
+    launch()
+    tap("Добавить демо-источник")
+    tap("Демо 1")
+    find("Демо 1 · ", prefix=True)
+    tap("Сравнение")
+    # The published 0.2.1 displays numeric measures with the same unit formatter.
+    find("37 мс")
+    adb("shell", "am", "force-stop", PACKAGE)
+
+
+def verify_migrated_history():
+    launch()
+    find("Демо 1 · ", prefix=True)
+    tap("Сравнение")
+    find("37 мс")
+    launch()
+
+
+def capture_training(output):
+    output.mkdir(parents=True, exist_ok=True)
+    launch()
+    tap("Тренировки")
+    find("Загрузка истории")
+    find("Синтетический пример")
+    (output / "training-history.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    tap("Открыть тренировку")
+    find("Обработка оригинала · доступно")
+    (output / "training-activity.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+
+
+if __name__ == "__main__":
+    action = sys.argv[1]
+    if action == "seed":
+        seed_previous_version()
+    elif action == "verify":
+        verify_migrated_history()
+    elif action == "capture":
+        capture_training(Path(sys.argv[2]))
+    else:
+        raise SystemExit("Expected seed, verify, or capture")
