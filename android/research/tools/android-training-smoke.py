@@ -77,20 +77,10 @@ def capture_training(output):
 
 def capture_google_health(output):
     launch()
-    find("Суточная сводка")
-    label = "Диагностический Bearer"
-    for attempt in range(5):
-        nodes = visible_nodes()
-        candidates = [node for node in nodes if node.attrib.get("text", "").strip() == label]
-        if candidates:
-            tap_node(candidates[0])
-            find("Временная диагностика")
-            (output / "google-health-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
-            return
-        if attempt != 4:
-            adb("shell", "input", "swipe", "360", "980", "360", "730", "450")
-    visible = [node.attrib["text"] for node in nodes if node.attrib.get("text")]
-    raise RuntimeError(f"Emulator did not reach Google Health controls. Visible labels: {visible!r}")
+    tap("Google Health · Fitbit")
+    tap("Диагностический Bearer")
+    find("Временная диагностика")
+    (output / "google-health-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
 
 
 if __name__ == "__main__":

@@ -436,6 +436,7 @@ private fun ResearchApp(
     var tab by rememberSaveable { mutableStateOf(Tab.OVERVIEW) }
     var showSummary by rememberSaveable { mutableStateOf(false) }
     var showTraining by rememberSaveable { mutableStateOf(false) }
+    var showGoogleHealth by rememberSaveable { mutableStateOf(false) }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
     var garminDialog by remember { mutableStateOf(false) }
     var garminReplacement by remember { mutableStateOf<Connection?>(null) }
@@ -452,6 +453,10 @@ private fun ResearchApp(
         }
         if (showTraining) {
             TrainingScreen(model) { showTraining = false }
+            return@MaterialTheme
+        }
+        if (showGoogleHealth) {
+            GoogleHealthScreen(model) { showGoogleHealth = false }
             return@MaterialTheme
         }
         androidx.activity.compose.BackHandler(tab == Tab.OVERVIEW && showSummary) { showSummary = false }
@@ -499,7 +504,10 @@ private fun ResearchApp(
                                 OutlinedButton(onClick = { showSummary = !showSummary }) {
                                     Text(if (summary) "К источникам" else "Суточная сводка")
                                 }
-                                if (!summary) OutlinedButton(onClick = { showTraining = true }) { Text("Тренировки") }
+                                if (!summary) {
+                                    OutlinedButton(onClick = { showTraining = true }) { Text("Тренировки") }
+                                    OutlinedButton(onClick = { showGoogleHealth = true }) { Text("Google Health · Fitbit") }
+                                }
                             }
                             if (summary) {
                                 measurementDay(checkNotNull(day), model, summary = true)
@@ -520,7 +528,6 @@ private fun ResearchApp(
                                     Text("Демонстрационные источники", style = MaterialTheme.typography.titleSmall)
                                     TextButton(onClick = { showAdapters = true }, enabled = !state.busy) { Text("Добавить демо-источник") }
                                 }
-                                item { GoogleHealthPanel(model) }
                                 items(state.connections.filter { it.provider != GARMIN_PROVIDER && it.provider != GOOGLE_HEALTH }, key = { it.id.value }) { connection ->
                                     Panel {
                                         Text(connection.label, style = MaterialTheme.typography.titleMedium)

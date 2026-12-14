@@ -3,10 +3,12 @@ package io.github.chartedkey.arete.research
 import android.app.Activity
 import android.accounts.Account
 import android.accounts.AccountManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
@@ -26,7 +28,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun GoogleHealthPanel(model: ResearchScreenModel) {
+internal fun GoogleHealthScreen(model: ResearchScreenModel, close: () -> Unit) {
+    BackHandler(onBack = close)
+    Scaffold { padding ->
+        LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item { TextButton(onClick = close) { Text("К обзору") } }
+            item { GoogleHealthPanel(model) }
+        }
+    }
+}
+
+@Composable
+private fun GoogleHealthPanel(model: ResearchScreenModel) {
     val context = LocalContext.current
     val job = rememberCoroutineScope()
     var consentBusy by remember { mutableStateOf(false) }
