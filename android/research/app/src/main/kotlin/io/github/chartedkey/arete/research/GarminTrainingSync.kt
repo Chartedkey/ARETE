@@ -5,7 +5,12 @@ import io.github.chartedkey.arete.research.connectors.garmin.*
 import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.data.*
 import io.github.chartedkey.arete.research.update.ResearchUpdateEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -21,6 +26,9 @@ internal class GarminTrainingSync(
     private val updater: ResearchUpdateEngine,
     private val decoder: FitTrainingDecoder = FitTrainingDecoder(),
 ) {
+    private val lastFitAttempts = MutableStateFlow<Map<TrainingKey, FitDownloadDiagnostic>>(emptyMap())
+    val fitAttempts = lastFitAttempts.asStateFlow()
+
     suspend fun collect(connection: Connection, first: LocalDate, last: LocalDate, progress: (String) -> Unit): String =
         garminSync.exclusive {
             val source = SourceId("garmin.${connection.id.value}")
@@ -133,26 +141,55 @@ internal class GarminTrainingSync(
         }
         val state = checkNotNull(training.work(key))
         val request = fitDownloadRequest(state, force) ?: return
-        val stage = training.staging()
+        downloadFit(connection, key, request)
+    }
+
+    private suspend fun downloadFit(connection: Connection, key: TrainingKey, request: FitDownloadRequest) {
+        var stage: File? = null
+        var attempt = FitDownloadDiagnostic(FitDownloadStage.STORAGE)
+        fun diagnostic(value: FitDownloadDiagnostic) { attempt = value }
+        fun phase(value: FitDownloadStage) { attempt = attempt.copy(stage = value) }
         try {
-            val download = File(stage, "download")
-            var result = garmin.trainingFile(connection, key.externalId, download, TRAINING_DOWNLOAD_LIMIT, request.etag)
+            val directory = training.staging()
+            stage = directory
+            val download = File(directory, "download")
+            phase(FitDownloadStage.REQUEST)
+            var result = garmin.trainingFile(connection, key.externalId, download, TRAINING_DOWNLOAD_LIMIT,
+                request.etag, ::diagnostic)
             if (result == GarminTrainingResult.NotModified && request.etag != null) {
                 val stillPresent = updater.coordinatedWrite { training.confirmNotModified(key, request.etag) }
                 if (stillPresent) return
-                result = garmin.trainingFile(connection, key.externalId, download, TRAINING_DOWNLOAD_LIMIT, null)
+                phase(FitDownloadStage.REQUEST)
+                result = garmin.trainingFile(connection, key.externalId, download, TRAINING_DOWNLOAD_LIMIT,
+                    null, ::diagnostic)
             }
             when (result) {
                 is GarminTrainingResult.Data -> {
-                    val staged = training.unpack(download, stage)
+                    phase(FitDownloadStage.ARCHIVE)
+                    val staged = training.unpack(download, directory)
+                    var decoded = 0
+                    phase(FitDownloadStage.STORAGE)
                     updater.coordinatedWrite {
-                        training.storeOriginals(key, staged, decoder.version, result.value.etag) { decode(it.file) }
+                        training.storeOriginals(key, staged, decoder.version, result.value.etag) {
+                            phase(FitDownloadStage.DECODER)
+                            val document = decode(it.file)
+                            if (document != null) decoded++
+                            phase(FitDownloadStage.STORAGE)
+                            document
+                        }
                     }
+                    phase(if (decoded == staged.size) FitDownloadStage.COMPLETE else FitDownloadStage.DECODER)
                 }
-                GarminTrainingResult.NotModified -> updateOriginalStatus(key, TrainingStatus.INVALID)
+                GarminTrainingResult.NotModified -> {
+                    phase(FitDownloadStage.HTTP)
+                    updateOriginalStatus(key, TrainingStatus.INVALID)
+                }
                 is GarminTrainingResult.Unavailable -> updateOriginalStatus(key, result.status)
                 is GarminTrainingResult.Interrupted -> throw GarminFailure(result.failure)
             }
+        } catch (_: TrainingStorageException) {
+            phase(FitDownloadStage.STORAGE)
+            updateOriginalStatus(key, TrainingStatus.ERROR)
         } catch (_: TrainingFileException) {
             updateOriginalStatus(key, TrainingStatus.INVALID)
         } catch (_: java.util.zip.ZipException) {
@@ -162,8 +199,15 @@ internal class GarminTrainingSync(
         } catch (failure: GarminFailure) {
             if (failure.problem == SourceFailure.Transport) updateOriginalStatus(key, TrainingStatus.ERROR)
             throw failure
+        } catch (cancelled: CancellationException) {
+            phase(FitDownloadStage.CANCELLED)
+            throw cancelled
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { stage.deleteRecursively() }
+            lastFitAttempts.update { previous ->
+                val updated = (previous - key) + (key to attempt)
+                if (updated.size > 200) updated - updated.keys.first() else updated
+            }
+            withContext(NonCancellable + Dispatchers.IO) { stage?.deleteRecursively() }
         }
     }
 

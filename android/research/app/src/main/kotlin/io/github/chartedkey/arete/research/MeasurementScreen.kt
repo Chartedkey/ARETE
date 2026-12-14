@@ -296,7 +296,7 @@ internal fun formatMeasurement(value: Double?, unit: UnitCode): String {
     return "${number.format(value)} ${displayUnit(unit)}"
 }
 
-private fun displayUnit(unit: UnitCode): String = when (unit.value) {
+internal fun displayUnit(unit: UnitCode): String = when (unit.value) {
     "bpm" -> "уд/мин"
     "ms" -> "мс"
     "breaths/min" -> "дых./мин"

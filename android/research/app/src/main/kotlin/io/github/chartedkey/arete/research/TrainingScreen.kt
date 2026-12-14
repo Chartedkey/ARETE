@@ -10,11 +10,17 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.github.chartedkey.arete.research.connectors.garmin.FitContentEncoding
+import io.github.chartedkey.arete.research.connectors.garmin.FitDownloadDiagnostic
+import io.github.chartedkey.arete.research.connectors.garmin.FitDownloadStage
 import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import io.github.chartedkey.arete.research.core.*
 import kotlinx.coroutines.CancellationException
+import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.Locale
+import kotlin.math.roundToLong
 
 @Composable
 internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
@@ -131,6 +137,7 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
     val local by produceState<Result<OriginalStatus?>?>(null, entry.key, busy) {
         value = trainingRead { model.trainingLocalOriginal(entry.key) }
     }
+    val attempts by model.fitAttempts.collectAsState()
     val fileStatus = local?.getOrNull()
     val needsRepair = fileStatus == OriginalStatus.MISSING || fileStatus == OriginalStatus.CORRUPT
     var showHistory by rememberSaveable(entry.key) { mutableStateOf(false) }
@@ -143,6 +150,7 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
             Text("Сводка · ${trainingStatus(entry.summary)}")
             Text("Подробности · ${trainingStatus(entry.detail)}")
             Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
+            attempts[entry.key]?.let { Text(fitDiagnosticText(it), style = MaterialTheme.typography.bodySmall) }
             Text("Актуальные файлы FIT · " + when (fileStatus) {
                 OriginalStatus.AVAILABLE -> "целостность подтверждена"
                 OriginalStatus.MISSING -> "один или несколько файлов отсутствуют"
@@ -365,22 +373,64 @@ private fun TrainingValueText(value: TrainingValue) {
     Text("${trainingMetric(value.metric)} · ${trainingValue(value)}$estimate", style = MaterialTheme.typography.bodyMedium)
 }
 
-private fun trainingValue(value: TrainingValue): String = when (value.unit) {
-    "s" -> {
-        val seconds = value.value.toLong()
-        "${seconds / 3600} ч ${seconds / 60 % 60} мин ${seconds % 60} с"
+internal fun trainingValue(value: TrainingValue, locale: Locale = Locale.getDefault()): String {
+    if (value.unit == "s") {
+        val seconds = value.value.roundToLong()
+        return "${seconds / 3600} ч ${seconds / 60 % 60} мин ${seconds % 60} с"
     }
-    "rpm" -> formatMeasurement(value.value, UnitCode("об/мин"))
-    "m/s" -> formatMeasurement(value.value, UnitCode("м/с"))
-    "kg" -> formatMeasurement(value.value, UnitCode("кг"))
-    "C" -> formatMeasurement(value.value, UnitCode("°C"))
-    "W" -> formatMeasurement(value.value, UnitCode("Вт"))
-    "m" -> formatMeasurement(value.value, UnitCode("м"))
-    "mm" -> formatMeasurement(value.value, UnitCode("мм"))
-    "deg" -> formatMeasurement(value.value, UnitCode("°"))
-    "mL" -> formatMeasurement(value.value, UnitCode("мл"))
-    "fit_code", "garmin_code" -> "код ${value.value.toInt()}"
-    else -> formatMeasurement(value.value, UnitCode(value.unit))
+    if (value.unit in setOf("fit_code", "garmin_code")) return "код ${value.value.toInt()}"
+    val digits = when (value.unit) {
+        "bpm", "rpm", "kcal", "count", "W" -> 0
+        "deg" -> 6
+        "m/s", "kg" -> 2
+        else -> 1
+    }
+    val unit = when (value.unit) {
+        "rpm" -> "об/мин"
+        "m/s" -> "м/с"
+        "kg" -> "кг"
+        "C" -> "°C"
+        "W" -> "Вт"
+        "m" -> "м"
+        "mm" -> "мм"
+        "deg" -> "°"
+        "mL" -> "мл"
+        else -> displayUnit(UnitCode(value.unit))
+    }
+    val number = NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = digits }
+    return "${number.format(value.value)} $unit"
+}
+
+internal fun fitDiagnosticText(value: FitDownloadDiagnostic): String {
+    val stage = when (value.stage) {
+        FitDownloadStage.REQUEST -> "не получен ответ Garmin"
+        FitDownloadStage.HTTP -> "ответ Garmin без файла"
+        FitDownloadStage.REDIRECT -> "перенаправление заблокировано"
+        FitDownloadStage.CONTENT_ENCODING -> "кодирование ответа не поддерживается"
+        FitDownloadStage.TRANSFER -> "ошибка передачи"
+        FitDownloadStage.SIZE_LIMIT -> "превышен лимит загрузки"
+        FitDownloadStage.STORAGE -> "ошибка записи в локальное хранилище"
+        FitDownloadStage.RECEIVED -> "ответ получен"
+        FitDownloadStage.ARCHIVE -> "ошибка чтения оригинала или распаковки ZIP"
+        FitDownloadStage.DECODER -> "один или несколько оригиналов не декодированы"
+        FitDownloadStage.COMPLETE -> "оригиналы сохранены и обработаны"
+        FitDownloadStage.UNCHANGED -> "локальные файлы проверены, обновлений нет"
+        FitDownloadStage.CANCELLED -> "загрузка отменена"
+    }
+    val encoding = when (value.encoding) {
+        FitContentEncoding.IDENTITY -> "identity"
+        FitContentEncoding.GZIP -> "gzip"
+        FitContentEncoding.OTHER -> "другое кодирование"
+        null -> "—"
+    }
+    return buildString {
+        append("Диагностика FIT · ").append(stage)
+        append("\nHTTP ").append(value.status ?: "—")
+        append(" · ").append(value.mediaType?.label ?: "тип не указан")
+        append(" · ").append(encoding)
+        append("\nПолучено байтов по HTTP · ").append(value.receivedBytes ?: "—")
+        value.declaredBytes?.let { append(" из ").append(it) }
+    }
 }
 
 private fun trainingMetric(id: String): String = metricLabels[id] ?: id

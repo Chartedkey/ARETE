@@ -1,31 +1,18 @@
 package io.github.chartedkey.arete.research.connectors.garmin
 
 import io.github.chartedkey.arete.research.core.SourceFailure
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.File
-import java.io.FileOutputStream
-import java.io.InputStream
-import java.net.URI
 import java.time.Instant
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.HttpsURLConnection
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
-private const val HOST = "personal.connectapi.garmin.com"
 internal const val TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
-private const val TOKEN_LIMIT = 16 * 1024
-private const val DATA_LIMIT = 1024 * 1024
 private val keyFormat = Regex("[A-Za-z0-9._~+/-]{16,8192}=*")
-private val ETAG_PATTERN = Regex("""(?:W/)?"[a-zA-Z0-9._:-]{1,128}"""")
 private val jwtFormat = Regex("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
 
 fun validGarminKey(key: String) = key.length in 16..8192 && key.matches(keyFormat)
@@ -61,78 +48,9 @@ internal class GarminResponse(val status: Int, val body: String? = null, val ret
 internal fun interface GarminTransport {
     suspend fun request(path: String, authorization: String, tokenExchange: Boolean): GarminResponse
 
-    suspend fun download(path: String, authorization: String, target: File, maxBytes: Long, etag: String?): GarminResponse =
+    suspend fun download(path: String, authorization: String, target: File, maxBytes: Long, etag: String?,
+                         diagnostic: (FitDownloadDiagnostic) -> Unit): GarminResponse =
         throw GarminFailure(SourceFailure.Transport)
-}
-
-internal class GarminHttpsTransport : GarminTransport {
-    override suspend fun request(path: String, authorization: String, tokenExchange: Boolean): GarminResponse =
-        open(path, authorization, tokenExchange, if (tokenExchange) "*/*" else "application/json", null) { input, _ ->
-            val limit = if (tokenExchange) TOKEN_LIMIT else DATA_LIMIT
-            val output = ByteArrayOutputStream()
-            transfer(input, limit.toLong(), output::write)
-            output.toByteArray().decodeToString(throwOnInvalidSequence = true)
-        }
-
-    override suspend fun download(path: String, authorization: String, target: File, maxBytes: Long, etag: String?) =
-        open(path, authorization, false, "application/zip, application/octet-stream", etag) { input, length ->
-            if (length > maxBytes) throw BodyLimit()
-            FileOutputStream(target).use { output ->
-                val copied = transfer(input, maxBytes, output::write)
-                if (length >= 0 && length != copied) throw IOException("Incomplete activity download")
-                output.fd.sync()
-            }
-            null
-        }
-
-    private suspend fun open(path: String, authorization: String, tokenExchange: Boolean, accepts: String, etag: String?,
-                             read: (InputStream, Long) -> String?): GarminResponse = runInterruptible(Dispatchers.IO) {
-        require(path.startsWith('/') && !path.startsWith("//") && (path == TOKEN_PATH) == tokenExchange)
-        val url = URI("https://$HOST$path").toURL()
-        val connection = url.openConnection() as HttpsURLConnection
-        try {
-            connection.instanceFollowRedirects = false
-            connection.useCaches = false
-            connection.connectTimeout = 8000
-            connection.readTimeout = 8000
-            connection.requestMethod = if (tokenExchange) "POST" else "GET"
-            connection.setRequestProperty("Authorization", authorization)
-            connection.setRequestProperty("Accept", accepts)
-            etag?.let { connection.setRequestProperty("If-None-Match", it) }
-            if (tokenExchange) {
-                connection.setFixedLengthStreamingMode(0)
-                connection.doOutput = true
-                connection.outputStream.close()
-            }
-            val status = connection.responseCode
-            val body = if (status == 200) connection.inputStream.use { read(it, connection.contentLengthLong) } else null
-            val retry = connection.getHeaderField("Retry-After")?.trim()?.let { header ->
-                header.toLongOrNull()?.takeIf { it >= 0 }?.let { runCatching { Instant.now().plusSeconds(it) }.getOrNull() }
-                    ?: runCatching { ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant() }.getOrNull()
-            }
-            val validator = connection.getHeaderField("ETag")?.takeIf { it.matches(ETAG_PATTERN) }
-            GarminResponse(status, body, retry, etag = validator)
-        } catch (_: BodyLimit) {
-            GarminResponse(413)
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun transfer(input: InputStream, limit: Long, write: (ByteArray, Int, Int) -> Unit): Long {
-        val buffer = ByteArray(8192)
-        var size = 0L
-        while (true) {
-            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
-            val count = input.read(buffer)
-            if (count < 0) return size
-            size += count
-            if (size > limit) throw BodyLimit()
-            write(buffer, 0, count)
-        }
-    }
-
-    private class BodyLimit : RuntimeException()
 }
 
 internal class GarminAuthorization(
@@ -165,8 +83,9 @@ internal class GarminAuthorization(
         transport.request(path, it, false)
     }
 
-    suspend fun download(path: String, target: File, maxBytes: Long, etag: String?): GarminResponse = authorized {
-        transport.download(path, it, target, maxBytes, etag)
+    suspend fun download(path: String, target: File, maxBytes: Long, etag: String?,
+                         diagnostic: (FitDownloadDiagnostic) -> Unit): GarminResponse = authorized {
+        transport.download(path, it, target, maxBytes, etag, diagnostic)
     }
 
     private suspend fun authorized(read: suspend (String) -> GarminResponse): GarminResponse = mutex.withLock {

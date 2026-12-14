@@ -12,6 +12,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.Base64
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 @RunWith(AndroidJUnit4::class)
 class FitRuntimeTest {
@@ -45,9 +47,24 @@ class FitRuntimeTest {
                 val summary = TrainingDocument("running", TrainingTime(start, local, offset),
                     values = listOf(TrainingValue("heart_rate_avg", 142.0, "bpm", TrainingMethod.RECORDED)))
                 training.finish(training.savePage(checkpoint, listOf(TrainingSummary("1", summary)), 100))
-                val stored = training.unpack(file.copyTo(File(stage, "fixture.fit")), stage).single()
-                training.storeOriginals(TrainingKey(source, "1"), listOf(DecodedTrainingOriginal(stored, document)),
+                val storage = File(context.noBackupFilesDir, "training-originals")
+                assertEquals(storage.canonicalFile, stage.canonicalFile.parentFile)
+                val zip = File(stage, "download")
+                ZipOutputStream(zip.outputStream()).use { output ->
+                    output.putNextEntry(ZipEntry("activity/fixture.fit"))
+                    file.inputStream().use { it.copyTo(output) }
+                    output.closeEntry()
+                }
+                val key = TrainingKey(source, "1")
+                val stored = training.unpack(zip, stage).single()
+                training.storeOriginals(key, listOf(DecodedTrainingOriginal(stored, document)),
                     FitTrainingDecoder().version, null)
+                val installed = checkNotNull(training.verifiedOriginal(stored.original))
+                assertEquals(storage.canonicalFile, installed.canonicalFile.parentFile)
+                assertArrayEquals(file.readBytes(), installed.readBytes())
+                assertEquals(OriginalStatus.AVAILABLE, training.localOriginalStatus(key))
+                assertTrue(stage.deleteRecursively())
+                assertArrayEquals(file.readBytes(), installed.readBytes())
             } finally {
                 stage.deleteRecursively()
             }
