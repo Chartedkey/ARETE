@@ -3,6 +3,7 @@
 import argparse
 import base64
 from datetime import datetime, timezone
+from http.client import HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,11 @@ import re
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
 from release_pipeline import (CHANNELS, MAX_APK, apk_checks, asset_name, asset_url, audit_dependencies,
-                              deliver, known_secrets, load_trust, reject_secret, release_tag, renew_due,
+                              deliver, known_secrets, load_trust, plan_release, reject_secret, release_tag, renew_due,
                               sign_apk, sign_index, validate_request)
 from renew_index import read_json
 
@@ -24,15 +25,20 @@ LEDGER = "release-ledger.json"
 REF = "refs/heads/" + BRANCH
 
 
-def gh(*arguments, body=None):
+def gh(*arguments, body=None, output=subprocess.PIPE):
     if body is not None:
         arguments += ("--input", "-")
     result = subprocess.run(["gh", *arguments], input=None if body is None else json.dumps(body).encode(),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            stdout=output, stderr=subprocess.PIPE)
     if result.returncode:
         # Never reproduce authentication diagnostics, redirect URLs or signed asset tokens.
         raise RuntimeError(f"GitHub operation failed ({arguments[0]}, exit {result.returncode})")
     return result.stdout
+
+
+def check_recovery_artifact(reserved, receipt):
+    if any(reserved[key] != receipt[key] for key in ("size", "sha256", "signer", "minSdk")):
+        raise ValueError("Rebuilt APK differs from the reserved signed artifact. Recovery stopped before upload.")
 
 
 class IndexRepository:
@@ -98,8 +104,9 @@ class GitHubAssetRedirect(HTTPRedirectHandler):
 
 
 class GitHubReleases:
-    def __init__(self, work, tools, trust, policy, ledger):
+    def __init__(self, work, tools, trust, policy, ledger, draft_id=None):
         self.work, self.tools, self.trust, self.policy = work, tools, trust, policy
+        self.draft_id = draft_id
         repo = read_json(gh("api", "repos/" + REPO))
         if repo["private"]:
             raise ValueError("Research Releases require the approved public repository")
@@ -124,13 +131,31 @@ class GitHubReleases:
             raise ValueError("Duplicate GitHub release")
         return matches[0] if matches else None
 
+    def get(self, release_id):
+        return read_json(gh("api", f"repos/{REPO}/releases/{release_id}"))
+
+    def locate(self, entry):
+        if self.draft_id is not None:
+            release = self.get(self.draft_id)
+            self.check_release(entry, release)
+            if release["id"] != self.draft_id or release["body"] != entry["notes"]:
+                raise ValueError("Release ID or notes do not match the reservation")
+            return release
+        return self.find(release_tag(entry["channel"], entry["version"]))
+
     def check_release(self, entry, release):
         tag = release_tag(entry["channel"], entry["version"])
+        if (not isinstance(release, dict) or release.get("tag_name") != tag
+                or type(release.get("id")) is not int or release["id"] <= 0):
+            raise ValueError("Expected a GitHub release for the reserved tag")
+        if release.get("prerelease") is not (entry["channel"] == "test"):
+            raise ValueError("GitHub release is in the wrong channel")
+        self.check_tag(entry, tag)
+
+    def check_tag(self, entry, tag):
         tag_response = read_json(gh("api", f"repos/{REPO}/git/ref/tags/{tag}"))
         if tag_response["object"]["type"] != "commit" or tag_response["object"]["sha"] != entry["commit"]:
             raise ValueError("Release tag does not match the reserved source commit")
-        if release["prerelease"] != (entry["channel"] == "test"):
-            raise ValueError("GitHub release is in the wrong channel")
 
     def check_digest(self, entry, file):
         actual = apk_checks(file, entry["version"], entry["code"], self.trust, self.tools, self.policy)
@@ -139,27 +164,51 @@ class GitHubReleases:
 
     def ensure_draft_and_asset(self, entry, apk):
         tag = release_tag(entry["channel"], entry["version"])
-        release = self.find(tag)
+        release = self.locate(entry)
         if release is None:
             refs = read_json(gh("api", f"repos/{REPO}/git/matching-refs/tags/{tag}"))
             if not any(item["ref"] == "refs/tags/" + tag for item in refs):
                 gh("api", "--method", "POST", f"repos/{REPO}/git/refs",
                    body={"ref": "refs/tags/" + tag, "sha": entry["commit"]})
             # Never change an existing ref. When recovering from a failed create, verify it first.
-            self.check_release(entry, {"prerelease": entry["channel"] == "test"})
-            gh("api", "--method", "POST", f"repos/{REPO}/releases", body={
+            self.check_tag(entry, tag)
+            release = read_json(gh("api", "--method", "POST", f"repos/{REPO}/releases", body={
                 "tag_name": tag, "name": f"ARETE Research {entry['version']} ({entry['channel']})",
                 "draft": True, "prerelease": entry["channel"] == "test", "body": entry["notes"],
-            })
-            release = self.find(tag)
+            }))
+            if not isinstance(release, dict) or release.get("draft") is not True:
+                raise ValueError("GitHub did not return the newly created draft")
         self.check_release(entry, release)
         if not release["draft"]:
-            self.verify_public(entry)
-            return
+            self.verify_public(entry, release["id"])
+            return release["id"]
         if not release["assets"]:
             self.check_digest(entry, apk)
-            gh("release", "upload", tag, str(apk), "--repo", REPO)
-        self.verify_draft(entry, self.find(tag))
+            self.upload_asset(release["id"], apk, entry)
+            release = self.get(release["id"])
+            self.check_release(entry, release)
+        self.verify_draft(entry, release)
+        return release["id"]
+
+    def upload_asset(self, release_id, apk, entry):
+        # Use the known release ID and a fixed upload host. Never follow redirects with credentials.
+        connection = HTTPSConnection("uploads.github.com", timeout=120)
+        query = urlencode({"name": asset_name(entry["version"])})
+        try:
+            with apk.open("rb") as stream:
+                connection.request("POST", f"/repos/{REPO}/releases/{release_id}/assets?{query}", stream, {
+                    "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                    "Content-Type": "application/vnd.android.package-archive",
+                    "Content-Length": str(entry["size"]),
+                    "User-Agent": "ARETE Research Release",
+                })
+                with connection.getresponse() as response:
+                    if response.status != 201:
+                        raise RuntimeError(f"GitHub APK upload failed (HTTP {response.status})")
+        except HTTPException:
+            raise RuntimeError("GitHub APK upload did not return a valid HTTP response") from None
+        finally:
+            connection.close()
 
     def verify_draft(self, entry, release):
         name = asset_name(entry["version"])
@@ -167,23 +216,26 @@ class GitHubReleases:
         if len(assets) != 1 or assets[0]["name"] != name or assets[0]["size"] != entry["size"]:
             raise ValueError("Draft asset does not match the reservation. Existing files were kept.")
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
-            gh("release", "download", release["tag_name"], "--repo", REPO, "--pattern", name, "--dir", folder)
-            self.check_digest(entry, Path(folder) / name)
+            file = Path(folder) / name
+            with file.open("wb") as stream:
+                gh("api", f"repos/{REPO}/releases/assets/{assets[0]['id']}",
+                   "-H", "Accept: application/octet-stream", output=stream)
+            self.check_digest(entry, file)
 
-    def publish_and_verify(self, entry):
-        release = self.find(release_tag(entry["channel"], entry["version"]))
+    def publish_and_verify(self, entry, release_id):
+        release = self.get(release_id)
         self.check_release(entry, release)
         if release["draft"]:
             self.verify_draft(entry, release)
             gh("api", "--method", "PATCH", f"repos/{REPO}/releases/{release['id']}",
                body={"draft": False, "make_latest": "false"})
-        verified = self.verify_public(entry)
+        verified = self.verify_public(entry, release_id)
         if not verified.get("immutable", False):
             print("::warning::GitHub did not report an immutable release. The signed digest and version ledger remain enforced.")
         return verified["published_at"]
 
-    def verify_public(self, entry):
-        release = self.find(release_tag(entry["channel"], entry["version"]))
+    def verify_public(self, entry, release_id=None):
+        release = self.get(release_id) if release_id is not None else self.locate(entry)
         if release is None or release["draft"] or not release["published_at"]:
             raise ValueError("Expected a published Research release")
         self.check_release(entry, release)
@@ -215,7 +267,7 @@ class GitHubReleases:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("release", "renew"))
+    parser.add_argument("mode", choices=("release", "check-recovery", "resume", "renew"))
     parser.add_argument("--channel", choices=CHANNELS)
     parser.add_argument("--version")
     parser.add_argument("--code", type=int)
@@ -226,36 +278,55 @@ def main():
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--tools", type=Path, required=True)
     parser.add_argument("--inventory", type=Path)
+    parser.add_argument("--draft-id", type=int)
     args = parser.parse_args()
-    activation = "RESEARCH_RELEASE_LIVE" if args.mode == "release" else "RESEARCH_RENEWAL_LIVE"
+    renewal = args.mode == "renew"
+    recovery = args.mode in {"check-recovery", "resume"}
+    activation = "RESEARCH_RENEWAL_LIVE" if renewal else "RESEARCH_RELEASE_LIVE"
     if (os.getenv(activation) != "true" or os.getenv("GITHUB_REPOSITORY") != REPO or os.getenv("GITHUB_REF") != "refs/heads/main"
-            or os.getenv("GITHUB_EVENT_NAME") not in ({"workflow_dispatch"} if args.mode == "release" else {"schedule", "workflow_dispatch"})):
+            or os.getenv("GITHUB_EVENT_NAME") not in ({"schedule", "workflow_dispatch"} if renewal else {"workflow_dispatch"})):
         raise ValueError("Live Research workflow is disabled or not running from protected main")
-    if args.mode == "renew" and any(name.startswith("RESEARCH_APK_STORE_") for name in os.environ):
+    if renewal and any(name.startswith("RESEARCH_APK_STORE_") for name in os.environ):
         raise ValueError("Renewal environment must not receive the APK signing key")
+    if recovery and (args.draft_id is None or args.draft_id <= 0):
+        raise ValueError("Recovery requires an explicit positive GitHub draft release ID")
+    if not recovery and args.draft_id is not None:
+        raise ValueError("A draft ID is only supported during recovery")
     _, _, public = load_trust(args.trust)
     with tempfile.TemporaryDirectory(prefix="arete-release-") as directory:
         work = Path(directory)
         log = IndexRepository(work / "index")
-        releases = GitHubReleases(work, args.tools, args.trust, args.policy, log.ledger)
+        releases = GitHubReleases(work, args.tools, args.trust, args.policy, log.ledger, args.draft_id)
         now = datetime.now(timezone.utc).replace(microsecond=0)
-        if args.mode == "renew":
+        if renewal:
             renew_due(log, releases, public, now)
             return
         validate_request(args.channel, args.version, args.code, args.commit)
-        if args.commit != os.environ["GITHUB_SHA"] or os.environ["GITHUB_ACTOR"].casefold() != "chartedkey":
+        if (not recovery and args.commit != os.environ["GITHUB_SHA"]) or os.environ["GITHUB_ACTOR"].casefold() != "chartedkey":
             raise ValueError("Release requires dispatch by the owner from the selected main commit")
         if not args.notes or len(args.notes.encode("utf-16-le")) // 2 > 4000 or any(
                 (ord(ch) < 32 or 127 <= ord(ch) <= 159) and ch not in "\n\t" for ch in args.notes):
             raise ValueError("Release notes are empty or malformed")
         reject_secret(args.notes.encode("utf-8"), known_secrets())
+        request = dict(channel=args.channel, version=args.version, code=args.code, commit=args.commit, notes=args.notes)
+        if recovery:
+            if str(args.code) not in log.ledger:
+                raise ValueError("Recovery requires an existing versionCode reservation")
+            reserved = plan_release(log.ledger, request)
+            if reserved["state"] != "reserved":
+                raise ValueError("Recovery requires an unfinished versionCode reservation")
+            releases.locate(reserved)
         audit_dependencies(args.inventory, args.policy)
         # Verify the separately stored index signer before reserving or publishing any APK.
         sign_index({"probe": "ARETE Research release signer"}, public)
         apk = work / asset_name(args.version)
         receipt = sign_apk(args.unsigned, apk, args.tools, args.policy, args.trust, args.version, args.code)
-        entry = dict(channel=args.channel, version=args.version, code=args.code, commit=args.commit, notes=args.notes, **receipt)
-        deliver(log, releases, entry, apk, public, now)
+        if recovery:
+            check_recovery_artifact(reserved, receipt)
+            print(f"Rebuilt signed APK matches reserved SHA-256 {reserved['sha256']}")
+            if args.mode == "check-recovery":
+                return
+        deliver(log, releases, {**request, **receipt}, apk, public, now)
 
 
 if __name__ == "__main__":

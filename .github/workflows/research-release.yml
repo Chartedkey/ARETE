@@ -6,7 +6,7 @@ on:
       operation:
         description: Operation
         type: choice
-        options: [release, renew]
+        options: [release, check-recovery, resume, renew]
         required: true
       channel:
         description: Release channel
@@ -21,6 +21,12 @@ on:
       notes:
         description: Release notes in Russian
         type: string
+      source_commit:
+        description: Original source commit SHA for recovery operations
+        type: string
+      draft_id:
+        description: Existing GitHub release ID for recovery operations
+        type: string
   schedule:
     - cron: '21 7 * * *'
 
@@ -33,7 +39,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.repository == 'Chartedkey/ARETE' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'release' && github.actor == github.repository_owner && vars.RESEARCH_RELEASE_LIVE == 'true'
+    if: github.repository == 'Chartedkey/ARETE' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && contains(fromJSON('["release","check-recovery","resume"]'), inputs.operation) && github.actor == github.repository_owner && vars.RESEARCH_RELEASE_LIVE == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -71,12 +77,34 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
         with:
           distribution: temurin
           java-version: '17'
+      - name: Select approved source commit
+        id: source
+        env:
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+        run: |
+          set -euo pipefail
+          source_dir="$GITHUB_WORKSPACE/android/research"
+          if [[ "$OPERATION" == release ]]; then
+            [[ -z "$SOURCE_COMMIT" && -z "$DRAFT_ID" ]]
+            SOURCE_COMMIT="$GITHUB_SHA"
+          else
+            [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$DRAFT_ID" =~ ^[1-9][0-9]*$ ]]
+            git merge-base --is-ancestor "$SOURCE_COMMIT" "$GITHUB_SHA"
+            git worktree add --detach "$RUNNER_TEMP/research-source" "$SOURCE_COMMIT"
+            source_dir="$RUNNER_TEMP/research-source/android/research"
+            cmp "$source_dir/app/release-trust/research-update-trust.json" \
+              android/research/app/release-trust/research-update-trust.json
+          fi
+          printf 'directory=%s\ncommit=%s\n' "$source_dir" "$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
       - name: Build unsigned non-debug APK and inventory
-        working-directory: android/research
+        working-directory: ${{ steps.source.outputs.directory }}
         env:
           CHANNEL: ${{ inputs.channel }}
           VERSION: ${{ inputs.version }}
@@ -92,7 +120,7 @@ jobs:
           sdkmanager_path=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -1)
           test -x "$sdkmanager_path"
           "$sdkmanager_path" 'build-tools;35.0.0'
-      - name: Sign, verify, publish and announce
+      - name: Sign and run the selected release operation
         working-directory: android/research
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,14 +133,20 @@ jobs:
           VERSION: ${{ inputs.version }}
           VERSION_CODE: ${{ inputs.version_code }}
           NOTES: ${{ inputs.notes }}
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_DIR: ${{ steps.source.outputs.directory }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          DRAFT_ID: ${{ inputs.draft_id }}
         run: |
           set -euo pipefail
           tools="$ANDROID_HOME/build-tools/35.0.0"
           test -x "$tools/apksigner"
-          python3 tools/release_github.py release --channel "$CHANNEL" --version "$VERSION" --code "$VERSION_CODE" \
-            --commit "$GITHUB_SHA" --notes "$NOTES" --unsigned app/build/outputs/apk/release/app-release-unsigned.apk \
+          draft_args=()
+          if [[ -n "$DRAFT_ID" ]]; then draft_args=(--draft-id "$DRAFT_ID"); fi
+          python3 tools/release_github.py "$OPERATION" --channel "$CHANNEL" --version "$VERSION" --code "$VERSION_CODE" \
+            --commit "$SOURCE_COMMIT" --notes "$NOTES" --unsigned "$SOURCE_DIR/app/build/outputs/apk/release/app-release-unsigned.apk" \
             --trust app/release-trust/research-update-trust.json --policy tools/release_policy.json \
-            --tools "$tools" --inventory app/build/reports/research-release/dependencies.txt
+            --tools "$tools" --inventory "$SOURCE_DIR/app/build/reports/research-release/dependencies.txt" "${draft_args[@]}"
 
   renew:
     if: github.repository == 'Chartedkey/ARETE' && github.ref == 'refs/heads/main' && vars.RESEARCH_RENEWAL_LIVE == 'true' && (github.event_name == 'schedule' || (inputs.operation == 'renew' && github.actor == github.repository_owner))

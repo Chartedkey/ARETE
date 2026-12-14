@@ -47,8 +47,10 @@ class FixtureReleases:
     def ensure_draft_and_asset(self, record, apk):
         self.drafts.setdefault(record["code"], (apk, record["sha256"]))
         assert self.drafts[record["code"]][1] == record["sha256"]
+        return record["code"]
 
-    def publish_and_verify(self, record):
+    def publish_and_verify(self, record, release_id):
+        assert release_id == record["code"]
         if record["code"] not in self.published:
             self.published[record["code"]] = self.drafts[record["code"]]
             self.publish_count += 1
