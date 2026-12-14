@@ -182,6 +182,10 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
     val date = selectedDate ?: (pending?.first ?: LocalDate.now().minusDays(6)).toString()
     val first = runCatching { LocalDate.parse(date) }.getOrNull()?.takeIf { it <= LocalDate.now() && it.year >= 2009 }
     var coverage by remember { mutableStateOf(false) }
+    var diagnosticsOpen by rememberSaveable(connection.id.value) { mutableStateOf(false) }
+    val diagnostics by model.googleDiagnostics.collectAsState()
+    val pages = diagnostics[connection.id]
+
     val status by produceState<Triple<String?, List<DailyCoverage>, java.time.Instant?>?>(null, connection.id, first, busy, coverage) {
         value = if (first != null && !busy) model.googleStatus(connection, if (coverage) first else LocalDate.now()) else null
     }
@@ -207,6 +211,19 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
     }
     OutlinedTextField(date, { if (it.length <= 10) selectedDate = it }, label = { Text("Начало · ГГГГ-ММ-ДД") },
         singleLine = true, enabled = !busy)
+    if (pages != null) {
+        TextButton(onClick = { diagnosticsOpen = !diagnosticsOpen }) {
+            Text("Диагностика синхронизации")
+        }
+        if (diagnosticsOpen) {
+            Text("Последняя страница", style = MaterialTheme.typography.titleSmall)
+            Text(healthDiagnosticText(pages.latest), style = MaterialTheme.typography.bodySmall)
+            pages.problem?.takeIf { it != pages.latest }?.let {
+                Text("Последняя проблема", style = MaterialTheme.typography.titleSmall)
+                Text(healthDiagnosticText(it), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
     TextButton(onClick = { coverage = !coverage }, enabled = first != null && !busy) { Text("Покрытие периода") }
     if (online && first != null) {
         val continued = pending?.takeIf { it.first == first }

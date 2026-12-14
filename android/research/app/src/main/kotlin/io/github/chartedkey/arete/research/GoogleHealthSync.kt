@@ -8,7 +8,11 @@ import io.github.chartedkey.arete.research.update.ResearchUpdateEngine
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
@@ -36,6 +40,16 @@ internal class GoogleHealthSync(
     private val adapter: GoogleHealthAdapter,
 ) {
     private val mutex = Mutex()
+    private val pageDiagnostics = MutableStateFlow<Map<ConnectionId, HealthSyncDiagnostics>>(emptyMap())
+    val diagnostics = pageDiagnostics.asStateFlow()
+
+    private fun report(id: ConnectionId, value: HealthSyncDiagnostic) {
+        pageDiagnostics.update { previous ->
+            val problem = value.takeIf { it.reason != null && it.reason != HealthReason.CANCELLED } ?: previous[id]?.problem
+            val updated = (previous - id) + (id to HealthSyncDiagnostics(value, problem))
+            if (updated.size > 16) updated - updated.keys.first() else updated
+        }
+    }
 
     companion object {
         const val MAX_PAGES = 80
@@ -115,7 +129,8 @@ internal class GoogleHealthSync(
                 repo.savePageWithSettings(source, checkpoint, page.copy(nextCursor = cursor), settings, requests) {
                     if (exercises.isNotEmpty()) training.importProviderSummaries(source, exercises)
                 }
-            } as? WriteOutcome.Accepted ?: error("Google Health page was not committed")
+            }
+            if (accepted !is WriteOutcome.Accepted) throw HealthStorageRejected()
             checkpoint = accepted.checkpoint
             position = next
         }
@@ -125,10 +140,36 @@ internal class GoogleHealthSync(
             currentCoroutineContext().ensureActive()
             val window = plan.windows[position.index]
             progress("${window.resource.path} · ${window.first} · ${position.index + 1} / ${plan.windows.size}")
+            var diagnostic = HealthSyncDiagnostic(window.resource, window.first, window.endExclusive.minusDays(1), position.page + 1)
+            fun publish(value: HealthSyncDiagnostic) {
+                diagnostic = value
+                report(id, value)
+            }
+            publish(diagnostic)
+            suspend fun save(page: ResearchPage, next: HealthPosition, exercises: List<TrainingSummary> = emptyList(),
+                             success: Boolean = false) {
+                try {
+                    commit(page, next, exercises, success = success)
+                } catch (cancelled: CancellationException) {
+                    publish(diagnostic.copy(stage = HealthSyncStage.STORAGE, reason = HealthReason.CANCELLED))
+                    throw cancelled
+                } catch (failure: Exception) {
+                    val reason = if (failure is HealthStorageRejected) HealthReason.STORAGE_REJECTED else HealthReason.STORAGE_FAILURE
+                    publish(diagnostic.copy(stage = HealthSyncStage.STORAGE, reason = reason))
+                    throw failure
+                }
+            }
             val result = try {
                 val response = api.page(window, position.token)
-                runInterruptible(Dispatchers.Default) { adapter.normalize(window, response, source.value) }
+                publish(diagnostic.copy(stage = HealthSyncStage.NORMALIZATION, http = response.http))
+                runInterruptible(Dispatchers.Default) { adapter.normalize(window, response.json, source.value) }
             } catch (failure: HealthFailure) {
+                val stage = when (failure.reason) {
+                    HealthReason.BODY_READ, HealthReason.BODY_LIMIT, HealthReason.INVALID_JSON, HealthReason.INVALID_UTF8 -> HealthSyncStage.RESPONSE
+                    else -> diagnostic.stage
+                }
+                publish(diagnostic.copy(stage = stage, reason = failure.reason,
+                    http = if (failure.http.status == null && failure.http.responseBytes == null) diagnostic.http else failure.http))
                 val status = when (failure.status) {
                     401 -> {
                         updater.coordinatedWrite { repo.setConnectionState(id, ConnectionState.AUTH_REQUIRED) }
@@ -145,23 +186,50 @@ internal class GoogleHealthSync(
                     else -> Availability.ERROR
                 }
                 if (failure.status == 400 && position.token != null && !position.restarted) {
-                    commit(emptyHealthPage(), position.restartWindow())
+                    save(emptyHealthPage(), position.restartWindow())
                 } else {
                     val coverage = window.coverage(today, position.seen, status)
-                    commit(emptyHealthPage().copy(dailyCoverage = coverage), position.finishWindow(window, coverage))
+                    save(emptyHealthPage().copy(dailyCoverage = coverage), position.finishWindow(window, coverage))
                 }
                 continue
+            } catch (cancelled: CancellationException) {
+                publish(diagnostic.copy(reason = HealthReason.CANCELLED))
+                throw cancelled
+            } catch (failure: Exception) {
+                publish(diagnostic.copy(reason = HealthReason.UNEXPECTED))
+                throw failure
             }
             val seen = (position.seen + result.seenDates.map { "${window.resource.path}/$it" } +
                 result.page.measurements.map { "${it.metricId.value}/${it.interval.localDate}" }).toSet()
             val nextToken = result.nextToken
             val cyclic = nextToken != null && (nextToken == position.token || position.page >= 499)
-            val incomplete = result.malformed != 0 || position.partial || cyclic
+            val recordIssues = result.malformed != 0 || result.partialRecords != 0
+            val paginationIssue = when {
+                result.invalidCursor -> HealthReason.INVALID_CURSOR
+                cyclic -> HealthReason.PAGINATION_LIMIT
+                else -> null
+            }
+            val incomplete = recordIssues || position.partial || paginationIssue != null
             val finished = nextToken == null || cyclic
             val coverage = window.coverage(today, seen, if (finished && !incomplete) Availability.AVAILABLE else Availability.PARTIAL)
             val next = if (finished) position.finishWindow(window, coverage)
                 else position.copy(token = nextToken, page = position.page + 1, seen = seen, partial = incomplete)
-            commit(result.page.copy(dailyCoverage = coverage), next, result.exercises, success = finished && !incomplete)
+            val counts = diagnostic.copy(received = result.count, processed = result.count - result.malformed,
+                rejected = result.malformed, partial = result.partialRecords)
+            publish(counts.copy(stage = HealthSyncStage.STORAGE))
+            save(result.page.copy(dailyCoverage = coverage), next, result.exercises, success = finished && !incomplete)
+            publish(counts.copy(
+                stage = when {
+                    paginationIssue != null -> HealthSyncStage.CURSOR
+                    recordIssues -> HealthSyncStage.NORMALIZATION
+                    else -> HealthSyncStage.SAVED
+                },
+                reason = when {
+                    paginationIssue != null -> paginationIssue
+                    recordIssues -> HealthReason.INVALID_RECORDS
+                    else -> null
+                },
+            ))
         }
         position.outcome(plan.windows.size).message
     }
@@ -199,6 +267,8 @@ internal class GoogleHealthSync(
         throw HealthFailure(422)
     }
 }
+
+private class HealthStorageRejected : IllegalStateException("Google Health page was not committed")
 
 private fun emptyHealthPage() = ResearchPage(emptyList(), emptyList(), emptyMap(), null)
 

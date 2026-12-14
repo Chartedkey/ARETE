@@ -52,6 +52,12 @@ private val sleepKinds = mapOf("AWAKE" to "Бодрствование", "LIGHT" 
     "REM" to "REM", "ASLEEP" to "Сон (классический)", "RESTLESS" to "Беспокойный сон")
 
 private val activityCodes = listOf("ACTIVITY_LEVEL_TYPE_UNSPECIFIED", "SEDENTARY", "LIGHTLY_ACTIVE", "MODERATELY_ACTIVE", "VERY_ACTIVE")
+private val activeMinuteCodes = mapOf(
+    "ACTIVITY_LEVEL_UNSPECIFIED" to "ACTIVITY_LEVEL_TYPE_UNSPECIFIED",
+    "LIGHT" to "LIGHTLY_ACTIVE",
+    "MODERATE" to "MODERATELY_ACTIVE",
+    "VIGOROUS" to "VERY_ACTIVE",
+)
 private val zoneCodes = listOf("HEART_RATE_ZONE_TYPE_UNSPECIFIED", "LIGHT", "MODERATE", "VIGOROUS", "PEAK")
 private fun activityLevelMetric(code: String) = MetricDefinition(
     MetricId("google-health.active-minutes.$code"), "Активные минуты · $code", UnitCode("min"), ValueKind.SERIES)
@@ -91,8 +97,10 @@ data class HealthNormalizedPage(
     val exercises: List<TrainingSummary>,
     val count: Int,
     val malformed: Int,
+    val partialRecords: Int,
     val seenDates: Set<LocalDate>,
     val nextToken: String?,
+    val invalidCursor: Boolean = false,
 )
 
 class GoogleHealthAdapter : SourceAdapter {
@@ -105,16 +113,18 @@ class GoogleHealthAdapter : SourceAdapter {
         val rollup = window.resource.time == HealthTime.ROLLUP
         val listKey = if (rollup) "rollupDataPoints" else "dataPoints"
         val payload = response.optJSONArray(listKey)
-        if ((response.has(listKey) && payload == null) || (payload?.length() ?: 0) > 4000) throw HealthFailure(422)
+        if ((!response.isNull(listKey) && payload == null) || (payload?.length() ?: 0) > 4000) throw HealthFailure(422, reason = HealthReason.INVALID_PAGE)
         val token = response.text("nextPageToken")?.takeIf(String::isNotBlank)
-        if ((response.has("nextPageToken") && response.opt("nextPageToken") !is String) || (token?.length ?: 0) > 8192) {
-            throw HealthFailure(422)
-        }
+        val invalidCursor = (!response.isNull("nextPageToken") && response.opt("nextPageToken") !is String) ||
+            (token?.length ?: 0) > 8192
         val points = response.objects(listKey).map { point ->
             if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
-            archiveObject(if (rollup) "DailyRollupDataPoint" else "DataPoint", point, namespace)
+            var invalid = false
+            val clean = archiveObject(if (rollup) "DailyRollupDataPoint" else "DataPoint", point, namespace) { invalid = true }
+            CleanPoint(clean, invalid)
         }
-        return normalizeClean(window, points, token, (payload?.length() ?: 0) - points.size)
+        return normalizeClean(window, points, token.takeUnless { invalidCursor }, (payload?.length() ?: 0) - points.size)
+            .copy(invalidCursor = invalidCursor)
     }
 
     fun replay(original: Original): HealthNormalizedPage {
@@ -123,29 +133,33 @@ class GoogleHealthAdapter : SourceAdapter {
         require(envelope.getInt("format") == HEALTH_ARCHIVE_VERSION)
         val resource = HealthResource.valueOf(envelope.getString("resource"))
         val window = HealthWindow(resource, LocalDate.parse(envelope.getString("first")), LocalDate.parse(envelope.getString("endExclusive")))
-        val replay = normalizeClean(window, envelope.objects("points"), null, 0)
+        val replay = normalizeClean(window, envelope.objects("points").map { CleanPoint(it) }, null, 0)
         return replay.copy(page = replay.page.copy(originals = listOf(original.copy(key = "page"))))
     }
 
-    private fun normalizeClean(window: HealthWindow, points: List<JSONObject>, token: String?, unreadable: Int): HealthNormalizedPage {
+    private data class CleanPoint(val value: JSONObject, val invalidFields: Boolean = false)
+
+    private fun normalizeClean(window: HealthWindow, points: List<CleanPoint>, token: String?, unreadable: Int): HealthNormalizedPage {
         val resource = window.resource
         val rollup = resource.time == HealthTime.ROLLUP
         val measurements = linkedMapOf<String, Measurement>()
         val exercises = linkedMapOf<String, TrainingSummary>()
         val seenDates = mutableSetOf<LocalDate>()
         var malformed = unreadable
+        var partialRecords = 0
         val envelope = JSONObject().put("format", HEALTH_ARCHIVE_VERSION).put("normalizer", 1)
             .put("resource", resource.name).put("first", window.first.toString())
-            .put("endExclusive", window.endExclusive.toString()).put("points", JSONArray(points))
+            .put("endExclusive", window.endExclusive.toString()).put("points", JSONArray(points.map { it.value }))
         val original = Original("page", HEALTH_ARCHIVE_MEDIA, envelope.toString().encodeToByteArray())
-        for (point in points) {
+        for ((point, invalidFields) in points) {
             if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
             val value = if (rollup) point else point.obj(resource.field)
             val interval = value?.observation(resource.time)
             if (value == null || interval == null) { malformed++; continue }
             val date = checkNotNull(interval.localDate)
             if (date < window.first || date >= window.endExclusive) { malformed++; continue }
-            seenDates += date
+            var partial = invalidFields
+            var hasFact = false
             val dataSource = point.obj("dataSource")
             val device = dataSource?.obj("device")
             val recording = dataSource?.text("recordingMethod")
@@ -173,7 +187,11 @@ class GoogleHealthAdapter : SourceAdapter {
                        method: Method? = null) {
                 val identity = point.text("name") ?: healthHash("$resource/${interval.start}/${interval.endExclusive}/$dataSource/${attribution.classification}")
                 val recordId = "google/" + healthHash("$identity/${metric.id.value}/$suffix")
-                if (!amount.isFinite()) return
+                if (!amount.isFinite()) {
+                    partial = true
+                    return
+                }
+                hasFact = true
                 val series = metric.kind == ValueKind.SERIES
                 measurements[recordId] = Measurement(recordId, 1, metric.id, metric.canonicalUnit, time,
                     provenance.copy(method = method ?: provenance.method), amount.takeUnless { series },
@@ -187,7 +205,11 @@ class GoogleHealthAdapter : SourceAdapter {
                     for (stage in value.objects(key)) {
                         val code = special ?: stage.text("type") ?: continue
                         val metric = healthMetrics.find { it.id.value == "google-health.sleep.stage.$code" } ?: continue
-                        val whenStage = stage.interval(date) ?: continue
+                        val whenStage = stage.interval(date)
+                        if (whenStage == null) {
+                            partial = true
+                            continue
+                        }
                         val end = checkNotNull(whenStage.endExclusive)
                         record(metric, Duration.between(whenStage.start, end).toMillis() / 1000.0, whenStage, "${whenStage.start}/$key")
                     }
@@ -195,8 +217,11 @@ class GoogleHealthAdapter : SourceAdapter {
             }
             if (resource == HealthResource.ACTIVE_MINUTES) {
                 for (entry in value.objects("activeMinutesByActivityLevel")) {
-                    val code = entry.text("activityLevel") ?: continue
-                    entry.number("activeMinutes")?.let { record(activityLevelMetric(code), it, interval, code) }
+                    val sourceCode = entry.text("activityLevel")
+                    val metricCode = activeMinuteCodes[sourceCode] ?: sourceCode?.takeIf(activityCodes::contains)
+                    val minutes = entry.number("activeMinutes")
+                    if (metricCode == null || minutes == null || minutes < 0) partial = true
+                    else record(activityLevelMetric(metricCode), minutes, interval, metricCode)
                 }
             }
             if (resource == HealthResource.ACTIVITY_LEVEL) {
@@ -206,7 +231,11 @@ class GoogleHealthAdapter : SourceAdapter {
             }
             if (resource == HealthResource.ZONES) {
                 for (entry in value.objects("heartRateZones")) {
-                    val code = entry.text("heartRateZoneType") ?: continue
+                    val code = entry.text("heartRateZoneType")?.takeIf(zoneCodes::contains)
+                    if (code == null) {
+                        partial = true
+                        continue
+                    }
                     entry.number("minBeatsPerMinute")?.let { record(zoneMetric(code, "min"), it, interval, code) }
                     entry.number("maxBeatsPerMinute")?.let { record(zoneMetric(code, "max"), it, interval, code) }
                 }
@@ -215,12 +244,22 @@ class GoogleHealthAdapter : SourceAdapter {
                 record(resource.coverageMetric(), Duration.between(interval.start, checkNotNull(interval.endExclusive)).toMillis() / 1000.0, interval)
             }
             if (resource == HealthResource.EXERCISE) {
-                val summary = googleExercise(point, value, interval, attribution)
-                exercises[summary.id] = summary
+                val summary = googleExercise(point, value, interval, attribution) { partial = true }
+                // Training originals have a separate per-record storage limit.
+                val originalSize = checkNotNull(summary.sourceRecord).original.bytes.size
+                if (originalSize > 2 * 1024 * 1024) partial = true
+                else {
+                    exercises[summary.id] = summary
+                    hasFact = true
+                }
             }
+            if (hasFact) {
+                seenDates += date
+                if (partial) partialRecords++
+            } else malformed++
         }
         return HealthNormalizedPage(ResearchPage(measurements.values.toList(), listOf(original), emptyMap(), null,
-            retainOriginals = true, assignLocalRevisions = true), exercises.values.toList(), points.size, malformed, seenDates, token)
+            retainOriginals = true, assignLocalRevisions = true), exercises.values.toList(), points.size + unreadable, malformed, partialRecords, seenDates, token)
     }
 }
 
@@ -229,7 +268,13 @@ private fun JSONObject.numberAt(path: String): Double? {
     return if (split < 0) number(path) else obj(path.take(split))?.number(path.drop(split + 1))
 }
 
-internal fun JSONObject.date(): LocalDate? = runCatching { LocalDate.of(getInt("year"), getInt("month"), getInt("day")) }.getOrNull()
+internal fun JSONObject.date(): LocalDate? {
+    fun component(key: String, max: Int) = number(key)?.takeIf { it in 1.0..max.toDouble() && it % 1.0 == 0.0 }?.toInt()
+    val year = component("year", 9999) ?: return null
+    val month = component("month", 12) ?: return null
+    val day = component("day", 31) ?: return null
+    return runCatching { LocalDate.of(year, month, day) }.getOrNull()
+}
 internal fun JSONObject.offset(key: String): ZoneOffset? = text(key)?.removeSuffix("s")?.toDoubleOrNull()
     ?.takeIf { it % 1.0 == 0.0 && it in -64800.0..64800.0 }?.let { ZoneOffset.ofTotalSeconds(it.toInt()) }
 
@@ -259,12 +304,15 @@ private fun JSONObject.interval(parentDate: LocalDate? = null, useEnd: Boolean =
 }
 
 private fun googleExercise(point: JSONObject, value: JSONObject, interval: ObservedInterval,
-                           origin: OriginAttribution): TrainingSummary {
+                           origin: OriginAttribution, invalidField: () -> Unit): TrainingSummary {
     val end = checkNotNull(interval.endExclusive)
     val metrics = value.obj("metricsSummary")
     val values = buildList {
         fun value(key: String, raw: Double?, unit: String, method: TrainingMethod = TrainingMethod.RECORDED) {
-            raw?.let { add(TrainingValue(key, it, unit, method)) }
+            if (raw != null) {
+                if (raw.isFinite() && raw >= 0.0) add(TrainingValue(key, raw, unit, method))
+                else invalidField()
+            }
         }
         value("elapsed_time", Duration.between(interval.start, end).toMillis() / 1000.0, "s")
         value("moving_time", value.text("activeDuration")?.removeSuffix("s")?.toDoubleOrNull(), "s")
@@ -291,7 +339,11 @@ private fun googleExercise(point: JSONObject, value: JSONObject, interval: Obser
         else -> exercise.lowercase(Locale.ROOT)
     }
     val events = value.objects("exerciseEvents").mapNotNull { event ->
-        val instant = event.instant("eventTime") ?: return@mapNotNull null
+        val instant = event.instant("eventTime")
+        if (instant == null) {
+            invalidField()
+            return@mapNotNull null
+        }
         TrainingSegment("google_exercise_event", null, instant, event.text("exerciseEventType"), emptyList(),
             messageTimestamp = instant, endBasis = TrainingTimeBasis.MESSAGE_TIMESTAMP)
     }

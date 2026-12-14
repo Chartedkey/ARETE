@@ -305,6 +305,7 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
     }
 
     val googleSession get() = graph.googleSession
+    val googleDiagnostics get() = graph.googleSync.diagnostics
     var googleMessage by mutableStateOf<String?>(null)
         private set
     var googleProgress by mutableStateOf<String?>(null)
