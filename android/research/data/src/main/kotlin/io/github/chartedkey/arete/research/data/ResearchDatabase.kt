@@ -53,6 +53,16 @@ internal data class CheckpointRow(@PrimaryKey val sourceId: String, val page: Lo
     indices = [Index("metricId")])
 internal data class AvailabilityRow(val sourceId: String, val metricId: String, val status: String)
 
+@Entity(tableName = "daily_coverage", primaryKeys = ["sourceId", "date", "metricId"], foreignKeys = [
+    ForeignKey(SourceRow::class, ["id"], ["sourceId"]), ForeignKey(MetricRow::class, ["id"], ["metricId"]),
+], indices = [Index("metricId")])
+internal data class DailyCoverageRow(val sourceId: String, val date: String, val metricId: String, val status: String,
+    val provisional: Boolean)
+
+@Entity(tableName = "sync_totals", foreignKeys = [ForeignKey(SourceRow::class, ["id"], ["sourceId"])])
+internal data class SyncTotalsRow(@PrimaryKey val sourceId: String, val requests: Long, val records: Long,
+    val gaps: Long, val corrections: Long, val errors: Long)
+
 @Entity(tableName = "observations")
 internal data class ObservationRow(@PrimaryKey val id: String, val occurredAt: String, val note: String, val editedAt: String?)
 
@@ -71,6 +81,8 @@ internal interface ResearchDao {
     @Insert suspend fun insertSamples(rows: List<SampleRow>)
     @Upsert suspend fun upsert(row: CheckpointRow)
     @Upsert suspend fun upsert(rows: List<AvailabilityRow>)
+    @Upsert suspend fun upsertCoverage(rows: List<DailyCoverageRow>)
+    @Upsert suspend fun upsert(row: SyncTotalsRow)
     @Upsert suspend fun upsert(row: ObservationRow)
     @Upsert suspend fun upsert(row: SettingRow)
 
@@ -90,6 +102,8 @@ internal interface ResearchDao {
     @Query("DELETE FROM source_originals WHERE sourceId IN (SELECT id FROM sources WHERE synthetic = 1)") suspend fun deleteDemoOriginals()
     @Query("DELETE FROM checkpoints WHERE sourceId IN (SELECT id FROM sources WHERE synthetic = 1)") suspend fun deleteDemoCheckpoints()
     @Query("DELETE FROM metric_availability WHERE sourceId IN (SELECT id FROM sources WHERE synthetic = 1)") suspend fun deleteDemoAvailability()
+    @Query("DELETE FROM daily_coverage WHERE sourceId IN (SELECT id FROM sources WHERE synthetic = 1)") suspend fun deleteDemoCoverage()
+    @Query("DELETE FROM sync_totals WHERE sourceId IN (SELECT id FROM sources WHERE synthetic = 1)") suspend fun deleteDemoTotals()
     @Query("SELECT connectionId FROM sources GROUP BY connectionId HAVING MIN(synthetic) = 1") suspend fun demoConnections(): List<String>
     @Query("DELETE FROM sources WHERE synthetic = 1") suspend fun deleteDemoSources()
     @Query("DELETE FROM devices WHERE connectionId IN (:ids)") suspend fun deleteDevices(ids: List<String>)
@@ -99,8 +113,14 @@ internal interface ResearchDao {
     @Query("DELETE FROM original_blobs WHERE digest = :digest") suspend fun deleteOriginal(digest: String)
 
     @Query("SELECT * FROM original_blobs WHERE digest = :digest") suspend fun original(digest: String): OriginalRow?
+    @Query("SELECT digest FROM source_originals WHERE sourceId = :sourceId ORDER BY digest") suspend fun sourceOriginals(sourceId: String): List<String>
+    @Query("SELECT original_blobs.* FROM original_blobs JOIN source_originals USING(digest) WHERE sourceId = :sourceId AND digest = :digest")
+    suspend fun sourceOriginal(sourceId: String, digest: String): OriginalRow?
     @Query("SELECT * FROM checkpoints WHERE sourceId = :sourceId") suspend fun checkpoint(sourceId: String): CheckpointRow?
     @Query("SELECT * FROM metric_availability WHERE sourceId = :sourceId") suspend fun availability(sourceId: String): List<AvailabilityRow>
+    @Query("SELECT * FROM daily_coverage WHERE sourceId = :sourceId AND date BETWEEN :first AND :last ORDER BY date, metricId")
+    suspend fun dailyCoverage(sourceId: String, first: String, last: String): List<DailyCoverageRow>
+    @Query("SELECT * FROM sync_totals WHERE sourceId = :sourceId") suspend fun syncTotals(sourceId: String): SyncTotalsRow?
     @Query("SELECT * FROM observations ORDER BY occurredAt DESC, id") suspend fun observations(): List<ObservationRow>
     @Query("SELECT value FROM settings WHERE `key` = :key") suspend fun setting(key: String): String?
 
@@ -124,8 +144,8 @@ internal interface ResearchDao {
 @Database(
     entities = [ConnectionRow::class, SourceRow::class, DeviceRow::class, MetricRow::class, OriginalRow::class,
         MeasurementRow::class, SampleRow::class, CheckpointRow::class, AvailabilityRow::class, ObservationRow::class, SettingRow::class,
-        SourceOriginalRow::class],
-    version = 3,
+        SourceOriginalRow::class, DailyCoverageRow::class, SyncTotalsRow::class],
+    version = 4,
     exportSchema = true,
 )
 internal abstract class ResearchDatabase : RoomDatabase() {
@@ -143,8 +163,15 @@ internal abstract class ResearchDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_source_originals_digest` ON `source_originals` (`digest`)")
             }
         }
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `daily_coverage` (`sourceId` TEXT NOT NULL, `date` TEXT NOT NULL, `metricId` TEXT NOT NULL, `status` TEXT NOT NULL, `provisional` INTEGER NOT NULL, PRIMARY KEY(`sourceId`, `date`, `metricId`), FOREIGN KEY(`sourceId`) REFERENCES `sources`(`id`) ON UPDATE NO ACTION ON DELETE NO ACTION, FOREIGN KEY(`metricId`) REFERENCES `metrics`(`id`) ON UPDATE NO ACTION ON DELETE NO ACTION)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_daily_coverage_metricId` ON `daily_coverage` (`metricId`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `sync_totals` (`sourceId` TEXT NOT NULL, `requests` INTEGER NOT NULL, `records` INTEGER NOT NULL, `gaps` INTEGER NOT NULL, `corrections` INTEGER NOT NULL, `errors` INTEGER NOT NULL, PRIMARY KEY(`sourceId`), FOREIGN KEY(`sourceId`) REFERENCES `sources`(`id`) ON UPDATE NO ACTION ON DELETE NO ACTION)")
+            }
+        }
 
         fun open(context: Context, name: String = "research.db"): ResearchDatabase =
-            Room.databaseBuilder(context, ResearchDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+            Room.databaseBuilder(context, ResearchDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
     }
 }

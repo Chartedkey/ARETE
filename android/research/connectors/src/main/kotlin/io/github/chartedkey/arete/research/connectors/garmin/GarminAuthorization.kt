@@ -8,6 +8,7 @@ import java.time.Instant
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -25,7 +26,7 @@ private val jwtFormat = Regex("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"
 
 fun validGarminKey(key: String) = key.length in 16..8192 && key.matches(keyFormat)
 
-class GarminFailure(val problem: SourceFailure, internal val duringAuthorization: Boolean = false) : RuntimeException("Garmin request failed")
+class GarminFailure(val problem: SourceFailure) : RuntimeException("Garmin request failed")
 
 internal class GarminAccess(val token: String, val expiresAt: Instant) {
     override fun toString() = "GarminAccess(expiresAt=$expiresAt)"
@@ -84,13 +85,13 @@ internal class GarminHttpsTransport : GarminTransport {
                     while (true) {
                         val count = input.read(buffer)
                         if (count < 0) break
-                        if (output.size() + count > limit) throw IOException("Garmin response too large")
+                        if (output.size() + count > limit) return@runInterruptible GarminResponse(413)
                         output.write(buffer, 0, count)
                     }
                     output.toByteArray().decodeToString(throwOnInvalidSequence = true)
                 } else null
                 val retry = connection.getHeaderField("Retry-After")?.trim()?.let { header ->
-                    header.toLongOrNull()?.let { Instant.now().plusSeconds(it.coerceIn(0, 86400)) }
+                    header.toLongOrNull()?.takeIf { it >= 0 }?.let { runCatching { Instant.now().plusSeconds(it) }.getOrNull() }
                         ?: runCatching { ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant() }.getOrNull()
                 }
                 GarminResponse(status, body, retry)
@@ -109,6 +110,8 @@ internal class GarminAuthorization(
     private val mutex = Mutex()
     private var access: GarminAccess? = null
     private var activeKey: String? = null
+    private val requests = AtomicLong()
+    val requestCount: Long get() = requests.get()
 
     suspend fun connect(key: String) = mutex.withLock {
         if (!validGarminKey(key)) throw GarminFailure(SourceFailure.AuthorizationRequired)
@@ -151,25 +154,22 @@ internal class GarminAuthorization(
     }
 
     private suspend fun exchange(key: String): GarminAccess {
-        try {
-            val response = send(TOKEN_PATH, "ApiKey $key", true)
-            return when (response.status) {
-                200 -> parseGarminAccess(response.body.orEmpty(), now())
-                401, 403 -> throw GarminFailure(SourceFailure.AuthorizationRequired)
-                429 -> throw GarminFailure(SourceFailure.RateLimited(response.retryAt?.epochSecond))
-                else -> throw GarminFailure(SourceFailure.Transport)
-            }
-        } catch (failure: GarminFailure) {
-            throw GarminFailure(failure.problem, duringAuthorization = true)
+        val response = send(TOKEN_PATH, "ApiKey $key", true)
+        return when (response.status) {
+            200 -> parseGarminAccess(response.body.orEmpty(), now())
+            401, 403 -> throw GarminFailure(SourceFailure.AuthorizationRequired)
+            429 -> throw GarminFailure(SourceFailure.RateLimited(response.retryAt?.epochSecond))
+            else -> throw GarminFailure(SourceFailure.Transport)
         }
     }
 
     private suspend fun send(path: String, authorization: String, exchange: Boolean): GarminResponse {
         repeat(2) { attempt ->
             pause(if (attempt == 0) 250 else 1000)
+            requests.incrementAndGet()
             try {
                 val response = transport.request(path, authorization, exchange)
-                if (response.status !in 500..599 || attempt == 1) return response
+                if (response.status !in 500..599 || response.status == 501 || attempt == 1) return response
             } catch (_: IOException) {
                 if (attempt == 1) throw GarminFailure(SourceFailure.Transport)
             }

@@ -7,10 +7,17 @@ import io.github.chartedkey.arete.research.update.ResearchUpdateEngine
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
-internal data class GarminStatus(val start: LocalDate?, val lastSuccess: Instant?, val retryAt: Instant?, val inProgress: Boolean)
+internal data class GarminStatus(val start: LocalDate?, val lastSuccess: Instant?, val retryAt: Instant?,
+    val resumeMode: GarminSyncMode?, val totals: SyncTotals)
+internal class GarminSyncBusy : IllegalStateException()
+internal data class GarminCoverageReport(val first: LocalDate, val last: LocalDate,
+    val metrics: Map<MetricId, Map<Availability, Int>>)
 internal data class GarminProgress(val date: LocalDate, val completed: Long, val total: Long)
 private const val REQUESTS_PER_RUN = 210
 
@@ -18,18 +25,44 @@ internal class GarminSync(
     private val repository: RoomResearchRepository,
     private val adapter: GarminAdapter,
     private val updater: ResearchUpdateEngine,
+    private val fetchPage: suspend (Connection, GarminRequest, LocalDate) -> PageResult = adapter::fetch,
 ) {
     private fun key(id: ConnectionId, suffix: String) = "garmin.${id.value}.$suffix"
     private fun source(id: ConnectionId) = SourceId("garmin.${id.value}")
+
+    private val lock = Mutex()
+
+    private suspend fun <T> exclusive(run: suspend () -> T): T {
+        if (!lock.tryLock()) throw GarminSyncBusy()
+        try { return run() } finally { lock.unlock() }
+    }
+
+    private fun index(cursor: String?): Int? = cursor?.takeIf { it.startsWith("garmin2/") }
+        ?.substringAfter('/')?.toIntOrNull()?.takeIf { it >= 0 }
 
     suspend fun status(id: ConnectionId) = GarminStatus(
         repository.setting(key(id, "start"))?.let(LocalDate::parse),
         repository.setting(key(id, "lastSuccess"))?.let(Instant::parse),
         retryAt(),
-        GarminCursor.decode(repository.checkpoint(source(id))?.nextCursor) != null,
+        repository.checkpoint(source(id))?.nextCursor?.let {
+            if (index(it) == null) null else GarminPlan.restore(repository.setting(key(id, "plan")))?.mode
+        },
+        repository.syncTotals(source(id)),
     )
 
-    suspend fun connect(existing: Connection?, key: String, start: LocalDate): Connection {
+    suspend fun coverage(id: ConnectionId, first: LocalDate, last: LocalDate): GarminCoverageReport {
+        require(first in GarminCursor.earliest..last && last <= LocalDate.now())
+        val source = source(id)
+        val rows = repository.dailyCoverage(source, first, last)
+        val position = index(repository.checkpoint(source)?.nextCursor)
+        val encoded = repository.setting(key(id, "plan"))
+        return withContext(Dispatchers.Default) {
+            val pending = if (position == null) emptyList() else GarminPlan.restore(encoded)?.requests.orEmpty().drop(position)
+            GarminCoverageReport(first, last, summarizeGarminCoverage(first, last, rows, pending))
+        }
+    }
+
+    suspend fun connect(existing: Connection?, key: String, start: LocalDate): Connection = exclusive {
         val today = LocalDate.now()
         require(start in GarminCursor.earliest..today)
         enforceRateLimit()
@@ -59,10 +92,10 @@ internal class GarminSync(
             }
             throw failure
         }
-        return connection
+        connection
     }
 
-    suspend fun disconnect(connection: Connection) {
+    suspend fun disconnect(connection: Connection) = exclusive {
         updater.coordinatedWrite {
             adapter.forget(connection.id)
             repository.disconnect(connection.id)
@@ -72,6 +105,14 @@ internal class GarminSync(
     suspend fun collect(
         connection: Connection,
         start: LocalDate,
+        mode: GarminSyncMode = GarminSyncMode.INCREMENTAL,
+        progress: (GarminProgress) -> Unit,
+    ): String = exclusive { collectExclusive(connection, start, mode, progress) }
+
+    private suspend fun collectExclusive(
+        connection: Connection,
+        start: LocalDate,
+        mode: GarminSyncMode,
         progress: (GarminProgress) -> Unit,
     ): String {
         val id = connection.id
@@ -80,52 +121,85 @@ internal class GarminSync(
         require(start in GarminCursor.earliest..today)
         enforceRateLimit()
         var checkpoint = repository.checkpoint(sourceId)
-        var cursor = GarminCursor.decode(checkpoint?.nextCursor)
-        if (cursor?.start != start) {
-            val first = GarminCursor.start(start, today)
-            checkpoint = updater.coordinatedWrite {
-                repository.savePageWithSettings(sourceId, checkpoint, ResearchPage(emptyList(), emptyList(), emptyMap(), first.encode()),
-                    mapOf(key(id, "start") to start.toString(), key(id, "partial") to "false", key(id, "didRead") to "false")).accepted()
-            }
-            cursor = first
+        val storedIndex = index(checkpoint?.nextCursor)
+        val storedPlan = storedIndex?.let { GarminPlan.restore(repository.setting(key(id, "plan"))) }
+        val resume = storedPlan != null && storedPlan.first == start && storedPlan.mode == mode
+        val plan = if (resume) checkNotNull(storedPlan) else {
+            val coverage = repository.dailyCoverage(sourceId, start, today)
+            withContext(Dispatchers.Default) { GarminPlan.create(start, today, mode, coverage) }
         }
+        val requests = withContext(Dispatchers.Default) { plan.requests }
+        if (!resume) {
+            checkpoint = updater.coordinatedWrite {
+                val nextCursor = if (requests.isEmpty()) null else "garmin2/0"
+                repository.savePageWithSettings(sourceId, checkpoint, ResearchPage(emptyList(), emptyList(), emptyMap(), nextCursor),
+                    mapOf(key(id, "start") to start.toString(), key(id, "partial") to "false",
+                        key(id, "plan") to plan.encode())).accepted()
+            }
+        }
+        if (requests.isEmpty()) return "За выбранный период пропусков для догрузки нет."
+        val initial = if (resume) checkNotNull(storedIndex) else 0
+        check(initial in requests.indices)
         var partial = repository.setting(key(id, "partial")) == "true"
-        var didRead = repository.setting(key(id, "didRead")) == "true"
-        repeat(REQUESTS_PER_RUN) {
-            val position = checkNotNull(cursor)
-            progress(GarminProgress(position.date, position.completedRequests, position.totalRequests))
-            when (val result = adapter.read(connection, position.encode())) {
-                is PageResult.Failed -> {
-                    when (val failure = result.failure) {
-                        SourceFailure.AuthorizationRequired -> updater.coordinatedWrite {
-                            repository.setConnectionState(id, ConnectionState.AUTH_REQUIRED)
+        for (pageIndex in initial until minOf(initial + REQUESTS_PER_RUN, requests.size)) {
+            val request = requests[pageIndex]
+            progress(GarminProgress(request.last, pageIndex.toLong(), requests.size.toLong()))
+            val before = adapter.requestCount(id)
+            var committed = false
+            var cancelled = false
+            try {
+                when (val result = fetchPage(connection, request, LocalDate.now())) {
+                    is PageResult.Failed -> {
+                        when (val failure = result.failure) {
+                            SourceFailure.AuthorizationRequired -> updater.coordinatedWrite {
+                                repository.setConnectionState(id, ConnectionState.AUTH_REQUIRED)
+                            }
+                            is SourceFailure.RateLimited -> saveRateLimit(failure)
+                            else -> Unit
                         }
-                        is SourceFailure.RateLimited -> saveRateLimit(failure)
-                        else -> Unit
+                        throw GarminFailure(result.failure)
                     }
-                    throw GarminFailure(result.failure)
-                }
-                is PageResult.Received -> {
-                    val page = result.page
-                    partial = partial || page.availability.values.any { it == Availability.ERROR || it == Availability.DENIED }
-                    didRead = didRead || page.originals.isNotEmpty() || page.availability.values.all { it == Availability.EMPTY }
-                    checkpoint = updater.coordinatedWrite {
+                    is PageResult.Received -> {
+                        val page = result.page
+                        val error = page.dailyCoverage.any { it.status == Availability.ERROR || it.status == Availability.DENIED }
+                        partial = partial || error
+                        val done = pageIndex == requests.lastIndex
+                        val next = if (done) null else "garmin2/${pageIndex + 1}"
                         val settings = buildMap {
                             put(key(id, "partial"), partial.toString())
-                            put(key(id, "didRead"), didRead.toString())
-                            if (page.nextCursor == null && didRead && !partial) put(key(id, "lastSuccess"), Instant.now().toString())
+                            if (!error && page.dailyCoverage.any { it.status in setOf(Availability.AVAILABLE, Availability.PARTIAL, Availability.EMPTY) }) {
+                                put(key(id, "lastSuccess"), Instant.now().toString())
+                            }
                         }
-                        repository.savePageWithSettings(sourceId, checkpoint, page, settings).accepted()
+                        val attempts = adapter.requestCount(id) - before
+                        updater.coordinatedWrite {
+                            // Persist a received page and its checkpoint together, even if cancellation arrives here.
+                            withContext(NonCancellable) {
+                                checkpoint = repository.savePageWithSettings(sourceId, checkpoint, page.copy(nextCursor = next),
+                                    settings, requests = attempts).accepted()
+                                committed = true
+                            }
+                        }
+                        if (done) return if (partial) "Часть запросов завершилась ошибкой или была отклонена. Подробности в покрытии."
+                            else "Синхронизация завершена."
                     }
-                    cursor = GarminCursor.decode(checkpoint?.nextCursor)
-                    if (cursor == null) return when {
-                        partial -> "Часть запросов завершилась ошибкой или была отклонена. Повторите синхронизацию за тот же период."
-                        else -> "Синхронизация завершена."
+                }
+            } catch (failure: CancellationException) {
+                cancelled = true
+                throw failure
+            } finally {
+                if (!committed) withContext(NonCancellable) {
+                    val attempts = adapter.requestCount(id) - before
+                    if (attempts > 0) {
+                        // Pause at this request; failed attempts have no authority over the day's coverage.
+                        runCatching { updater.coordinatedWrite {
+                            repository.recordSyncAttempts(sourceId, attempts, if (cancelled) 0 else 1)
+                        } }
                     }
                 }
             }
         }
-        return "Часть истории сохранена. Нажмите «Продолжить синхронизацию», чтобы загрузить оставшийся период."
+        return "Часть истории сохранена. Продолжите выбранный режим, чтобы загрузить оставшийся период."
     }
 
     private suspend fun retryAt(): Instant? =

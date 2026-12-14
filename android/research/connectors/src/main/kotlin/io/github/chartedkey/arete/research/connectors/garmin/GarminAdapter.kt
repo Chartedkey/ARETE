@@ -12,8 +12,10 @@ import org.json.JSONTokener
 
 val GARMIN_PROVIDER = ProviderId("garmin.personal")
 
-internal enum class GarminEndpoint {
-    SLEEP, HRV_SUMMARY, HRV_SERIES, HEART, DAILY, BATTERY, OXYGEN;
+enum class GarminEndpoint(val ranged: Boolean) {
+    SLEEP(true), HRV_SUMMARY(true), HRV_SERIES(false), HEART(false), DAILY(true), BATTERY(true), OXYGEN(false);
+
+    val metricIds: List<MetricId> by lazy { GarminMetric.entries.filter { it.endpoint == this }.map { it.definition.id } }
 
     fun path(date: LocalDate): String = when (this) {
         SLEEP -> "/sleep-service/sleep/dailySleep?date=$date"
@@ -81,36 +83,45 @@ class GarminAdapter internal constructor(
 
     suspend fun authorize(id: ConnectionId, key: String) = session(id).connect(key)
     suspend fun forget(id: ConnectionId) = session(id).disconnect()
+    suspend fun requestCount(id: ConnectionId): Long = session(id).requestCount
 
     override suspend fun read(connection: Connection, cursor: String?): PageResult {
+        val position = GarminCursor.decode(cursor) ?: return PageResult.Failed(SourceFailure.InvalidCursor)
+        return fetch(connection, GarminRequest(position.endpoint, position.date, position.date), position.end, legacyPath = true).let {
+            if (it is PageResult.Received) PageResult.Received(it.page.copy(nextCursor = position.next()?.encode())) else it
+        }
+    }
+
+    suspend fun fetch(connection: Connection, request: GarminRequest, asOf: LocalDate): PageResult =
+        fetch(connection, request, asOf, legacyPath = false)
+
+    private suspend fun fetch(connection: Connection, request: GarminRequest, asOf: LocalDate, legacyPath: Boolean): PageResult {
         if (connection.provider != GARMIN_PROVIDER || connection.state != ConnectionState.CONNECTED) {
             return PageResult.Failed(SourceFailure.NotConnected)
         }
-        val position = GarminCursor.decode(cursor) ?: return PageResult.Failed(SourceFailure.InvalidCursor)
-        val metrics = GarminMetric.entries.filter { it.endpoint == position.endpoint }
-        val next = position.next()?.encode()
         fun status(availability: Availability) = PageResult.Received(
-            ResearchPage(emptyList(), emptyList(), metrics.associate { it.definition.id to availability }, next)
+            ResearchPage(emptyList(), emptyList(), request.metrics.associateWith { availability }, null,
+                dailyCoverage = request.coverage(availability, asOf))
         )
         return try {
-            val response = session(connection.id).get(position.endpoint.path(position.date))
+            val response = session(connection.id).get(if (legacyPath) request.endpoint.path(request.first) else request.path())
             when (response.status) {
                 200 -> {
                     val body = response.body?.takeUnless(String::isBlank)?.let { JSONTokener(it).nextValue() }
                     if (body == null || body == JSONObject.NULL || body is JSONObject || body is JSONArray) {
-                        PageResult.Received(normalizeGarmin(position, body, response.sensitiveValues))
+                        PageResult.Received(normalizeGarminResponse(request, body, asOf, response.sensitiveValues, legacyPath))
                     } else status(Availability.ERROR)
                 }
-                204, 404 -> status(Availability.EMPTY)
+                204 -> PageResult.Received(normalizeGarminResponse(request, null, asOf, legacyPath = legacyPath, httpStatus = 204))
                 403 -> status(Availability.DENIED)
                 429 -> PageResult.Failed(SourceFailure.RateLimited(response.retryAt?.epochSecond))
+                501 -> status(Availability.UNSUPPORTED)
                 else -> status(Availability.ERROR)
             }
         } catch (_: JSONException) {
             status(Availability.ERROR)
         } catch (failure: GarminFailure) {
-            if (failure.problem == SourceFailure.Transport && !failure.duringAuthorization) status(Availability.ERROR)
-            else PageResult.Failed(failure.problem)
+            PageResult.Failed(failure.problem)
         }
     }
 }

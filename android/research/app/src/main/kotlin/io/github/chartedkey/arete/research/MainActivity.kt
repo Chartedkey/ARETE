@@ -31,6 +31,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.chartedkey.arete.research.connectors.demoAdapters
 import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import io.github.chartedkey.arete.research.connectors.garmin.GarminFailure
+import io.github.chartedkey.arete.research.connectors.garmin.GarminSyncMode
 import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.update.UpdateChannel
 import io.github.chartedkey.arete.research.update.OPEN_RESEARCH_UPDATES
@@ -128,7 +129,7 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
     val updater = graph.updateEngine
     private var downloadJob: Job? = null
     private val registry = AdapterRegistry(demoAdapters() + graph.garminAdapter)
-    private val garmin = GarminSync(repository, graph.garminAdapter, updater)
+    private val garmin = graph.garminSync
     val adapters = registry.descriptors.filter { it.provider != GARMIN_PROVIDER }
     val garminMetrics = checkNotNull(registry.find(GARMIN_PROVIDER)).descriptor.metrics
     var garminStatus by mutableStateOf<Map<ConnectionId, GarminStatus>>(emptyMap())
@@ -188,12 +189,15 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     fun connectGarmin(existing: Connection?, key: String, start: LocalDate) = garminOperation {
         val connected = garmin.connect(existing, key, start)
-        garmin.collect(connected, start) { garminProgress = it }
+        val mode = garmin.status(connected.id).resumeMode ?: GarminSyncMode.INCREMENTAL
+        garmin.collect(connected, start, mode) { garminProgress = it }
     }
 
-    fun syncGarmin(connection: Connection, start: LocalDate) = garminOperation {
-        garmin.collect(connection, start) { garminProgress = it }
+    fun syncGarmin(connection: Connection, start: LocalDate, mode: GarminSyncMode) = garminOperation {
+        garmin.collect(connection, start, mode) { garminProgress = it }
     }
+
+    suspend fun garminCoverage(id: ConnectionId, first: LocalDate, last: LocalDate) = garmin.coverage(id, first, last)
 
     fun disconnectGarmin(connection: Connection) = garminOperation {
         garmin.disconnect(connection)
@@ -210,6 +214,8 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
             garminMessage = null
             try {
                 garminMessage = operation()
+            } catch (_: GarminSyncBusy) {
+                garminMessage = "Уже выполняется операция Garmin."
             } catch (failure: GarminFailure) {
                 garminMessage = when (failure.problem) {
                     SourceFailure.AuthorizationRequired -> "Проверьте Personal API Key или замените его."
@@ -338,7 +344,8 @@ private fun ResearchApp(
                             model.garminProgress?.let { progress -> item { GarminSyncProgress(progress, model::cancelGarmin) } }
                             items(state.connections.filter { it.provider == GARMIN_PROVIDER }, key = { it.id.value }) { connection ->
                                 GarminCard(connection, model.garminStatus[connection.id], state.recent, garminLabels, useDark,
-                                    state.busy, { start -> model.syncGarmin(connection, start) }, {
+                                    state.busy, { start, mode -> model.syncGarmin(connection, start, mode) },
+                                    { first, last -> model.garminCoverage(connection.id, first, last) }, {
                                         garminReplacement = connection; garminDialog = true
                                     }, { model.disconnectGarmin(connection) })
                             }

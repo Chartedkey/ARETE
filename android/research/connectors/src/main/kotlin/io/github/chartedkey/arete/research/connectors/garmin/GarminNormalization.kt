@@ -57,11 +57,89 @@ private val stressDurations = mapOf(
     GarminMetric.MEDIUM_STRESS to "mediumStressDurationInMillis", GarminMetric.HIGH_STRESS to "highStressDurationInMillis",
 )
 
-internal fun normalizeGarmin(cursor: GarminCursor, response: Any?, sensitiveValues: List<String> = emptyList()): ResearchPage {
+const val GARMIN_CLEANED_MEDIA_TYPE = "application/vnd.arete.garmin.cleaned+json"
+private const val NORMALIZER_VERSION = 2
+
+internal fun normalizeGarmin(cursor: GarminCursor, response: Any?, sensitiveValues: List<String> = emptyList()): ResearchPage =
+    normalizeGarminResponse(GarminRequest(cursor.endpoint, cursor.date, cursor.date), response, cursor.end,
+        sensitiveValues, legacyPath = true).copy(nextCursor = cursor.next()?.encode())
+
+internal fun normalizeGarminResponse(
+    request: GarminRequest, response: Any?, asOf: LocalDate, sensitiveValues: List<String> = emptyList(),
+    legacyPath: Boolean = false, httpStatus: Int = 200,
+): ResearchPage {
     val body = cleanGarmin(response, sensitiveValues)
-    val endpoint = cursor.endpoint
-    val date = cursor.date
-    val key = "${endpoint.name}/$date"
+    val key = "${request.endpoint.name}/${request.first}/${request.last}"
+    val units = JSONObject()
+    GarminMetric.entries.filter { it.endpoint == request.endpoint }.forEach { units.put(it.definition.id.value, it.definition.canonicalUnit.value) }
+    val raw = JSONObject().put("kind", "garmin.cleaned").put("normalizerVersion", NORMALIZER_VERSION)
+        .put("provider", GARMIN_PROVIDER.value).put("endpoint", request.endpoint.name).put("httpStatus", httpStatus)
+        .put("resource", if (legacyPath) request.endpoint.path(request.first) else request.path())
+        .put("firstDate", request.first.toString()).put("lastDate", request.last.toString())
+        .put("normalizedMetricUnits", units).put("response", body).toString().encodeToByteArray()
+    return normalizeCleaned(request, body, asOf, Original(key, GARMIN_CLEANED_MEDIA_TYPE, raw), legacyPath)
+}
+
+/** Reapply normalization to the archived bytes without a network request or a coverage rewrite. */
+fun replayGarminOriginal(original: Original): ResearchPage {
+    require(original.bytes.size <= 2 * 1024 * 1024)
+    val envelope = JSONObject(original.bytes.decodeToString(throwOnInvalidSequence = true))
+    val legacy = original.mediaType == "application/json" && envelope.has("requestDate")
+    require(legacy || (original.mediaType == GARMIN_CLEANED_MEDIA_TYPE &&
+        envelope.getString("kind") == "garmin.cleaned" && envelope.getString("provider") == GARMIN_PROVIDER.value &&
+        envelope.getInt("normalizerVersion") == NORMALIZER_VERSION))
+    val endpoint = GarminEndpoint.valueOf(envelope.getString("endpoint"))
+    val first = LocalDate.parse(envelope.getString(if (legacy) "requestDate" else "firstDate"))
+    val last = if (legacy) first else LocalDate.parse(envelope.getString("lastDate"))
+    val request = GarminRequest(endpoint, first, last)
+    val directSleep = legacy || envelope.optString("resource").startsWith("/sleep-service/sleep/dailySleep?")
+    val cleaned = cleanGarmin(envelope.opt("response"), emptyList())
+    return normalizeCleaned(request, cleaned, last, original, directSleep).copy(availability = emptyMap(), dailyCoverage = emptyList())
+}
+
+private fun normalizeCleaned(
+    request: GarminRequest, body: Any, asOf: LocalDate, original: Original, legacyPath: Boolean,
+): ResearchPage {
+    val points = mutableListOf<DailyCoverage>()
+    val results = mutableListOf<Measurement>()
+    val endpoint = request.endpoint
+    val obj = body as? JSONObject
+    val dateKeys = arrayOf("calendarDate", "date")
+    val datedRows = when (endpoint) {
+        GarminEndpoint.SLEEP -> body as? JSONArray
+        GarminEndpoint.HRV_SUMMARY -> obj?.optJSONArray("hrvSummaries")
+        GarminEndpoint.DAILY -> body as? JSONArray ?: obj?.optJSONArray("data") ?: obj?.optJSONArray("dailySummaries")
+        GarminEndpoint.BATTERY -> body as? JSONArray
+        else -> null
+    }
+    val indexed = datedRows.objects().groupBy { it.vendorDate(dateKeys) }
+    val rangeShapeInvalid = endpoint.ranged && !legacyPath && datedRows == null &&
+        body != JSONObject.NULL && (obj?.length() ?: 1) != 0
+    val partialRange = datedRows != null && (datedRows.length() != indexed.values.sumOf { it.size } || null in indexed)
+    for (date in request.dates()) {
+        val matching = indexed[date.toString()].orEmpty()
+        val dateBody = if (datedRows == null) obj else matching.singleOrNull()
+        val measurements = if (rangeShapeInvalid || matching.size > 1) emptyList() else
+            normalizeDay(endpoint, date, dateBody, original.key)
+        val available = measurements.associateBy { it.metricId }
+        for (metric in endpoint.metricIds) {
+            val row = available[metric]
+            val status = when {
+                rangeShapeInvalid -> Availability.ERROR
+                matching.size > 1 || (row == null && partialRange) -> Availability.PARTIAL
+                row == null -> Availability.EMPTY
+                row.samples.any { it.value == null } -> Availability.PARTIAL
+                else -> Availability.AVAILABLE
+            }
+            points += DailyCoverage(date, metric, status, date >= asOf)
+        }
+        results += measurements
+    }
+    return ResearchPage(results, listOf(original), points.filter { it.date == request.last }.associate { it.metricId to it.status },
+        null, retainOriginals = true, assignLocalRevisions = true, dailyCoverage = points)
+}
+
+private fun normalizeDay(endpoint: GarminEndpoint, date: LocalDate, obj: JSONObject?, key: String): List<Measurement> {
     val result = mutableListOf<Measurement>()
     // UTC midnight is a storage anchor for a calendar-only record, not a sensor timestamp.
     val calendar = ObservedInterval(date.atStartOfDay().toInstant(ZoneOffset.UTC), localDate = date)
@@ -83,9 +161,6 @@ internal fun normalizeGarmin(cursor: GarminCursor, response: Any?, sensitiveValu
         result += measurement(metric, span, method, null, samples)
     }
 
-    val obj = body as? JSONObject
-    fun select(rows: JSONArray?, vararg keys: String): JSONObject? =
-        rows.objects().singleOrNull { it.matchesDate(date, fallback = false, keys = keys) }
     fun block(vararg keys: String): JSONObject? = obj?.takeIf { it.matchesDate(date, fallback = true, keys = keys) }
 
     when (endpoint) {
@@ -103,7 +178,7 @@ internal fun normalizeGarmin(cursor: GarminCursor, response: Any?, sensitiveValu
             }
         }
         GarminEndpoint.HRV_SUMMARY -> {
-            val summary = select(obj?.optJSONArray("hrvSummaries"), "calendarDate")
+            val summary = block("calendarDate")
             scalar(GarminMetric.NIGHT_HRV, summary.number("lastNightAvg", 0.1..10000.0), method = "garmin_nightly_hrv")
             val baseline = summary?.optJSONObject("baseline")
             for ((metric, field) in mapOf(GarminMetric.BASELINE_LOW_UPPER to "lowUpper",
@@ -128,8 +203,7 @@ internal fun normalizeGarmin(cursor: GarminCursor, response: Any?, sensitiveValu
             series(GarminMetric.HEART_RATE, samples, heart?.interval("", date), "garmin_daily_heart_rate_samples")
         }
         GarminEndpoint.DAILY -> {
-            val container = body as? JSONArray ?: obj?.optJSONArray("data") ?: obj?.optJSONArray("dailySummaries")
-            val row = if (container != null) select(container, "calendarDate", "date") else block("calendarDate", "date")
+            val row = block("calendarDate", "date")
             val window = row?.optJSONObject("wellnessChronology")?.interval("", date) ?: calendar
             val calories = row?.optJSONObject("calories")
             val stress = row?.optJSONObject("stress")
@@ -147,7 +221,7 @@ internal fun normalizeGarmin(cursor: GarminCursor, response: Any?, sensitiveValu
             scalar(GarminMetric.BATTERY_LATEST, battery.number("latestValue", 0.0..100.0), window, "garmin_body_battery")
         }
         GarminEndpoint.BATTERY -> {
-            val battery = if (body is JSONArray) select(body, "date", "calendarDate") else block("date", "calendarDate")
+            val battery = block("date", "calendarDate")
             val samples = battery?.columns("bodyBatteryValuesArray", "bodyBatteryValueDescriptorDTOList",
                 "bodyBatteryValueDescriptorIndex", "bodyBatteryValueDescriptorKey", setOf("bodybatterylevel"),
                 fallback = 0 to 2, range = 0.0..100.0).orEmpty()
@@ -164,29 +238,19 @@ internal fun normalizeGarmin(cursor: GarminCursor, response: Any?, sensitiveValu
         }
     }
 
-    val available = result.associateBy { it.metricId }
-    val original = JSONObject().put("endpoint", endpoint.name).put("requestDate", date.toString())
-        .put("response", body).toString().encodeToByteArray()
-    val statuses = GarminMetric.entries.filter { it.endpoint == endpoint }.associate { metric ->
-        val id = metric.definition.id
-        val row = available[id]
-        id to when {
-            row == null -> Availability.EMPTY
-            row.samples.any { it.value == null } -> Availability.PARTIAL
-            else -> Availability.AVAILABLE
-        }
-    }
-    return ResearchPage(result, listOf(Original(key, "application/json", original)), statuses, cursor.next()?.encode(),
-        retainOriginals = true, assignLocalRevisions = true)
+    return result
 }
 
 private fun JSONArray?.objects(): Sequence<JSONObject> =
     if (this == null) emptySequence() else (0 until length()).asSequence().mapNotNull(::optJSONObject)
 
 private fun JSONObject.matchesDate(date: LocalDate, fallback: Boolean, keys: Array<out String>): Boolean {
-    val value = keys.firstNotNullOfOrNull { key -> opt(key)?.takeUnless { it == JSONObject.NULL } } ?: return fallback
-    val text = if (value is JSONObject) value.opt("localDate") as? String else value as? String
-    return text == date.toString()
+    return vendorDate(keys)?.let { it == date.toString() } ?: fallback
+}
+
+private fun JSONObject.vendorDate(keys: Array<out String>): String? {
+    val value = keys.firstNotNullOfOrNull { key -> opt(key)?.takeUnless { it == JSONObject.NULL } }
+    return if (value is JSONObject) value.opt("localDate") as? String else value as? String
 }
 
 private fun JSONObject?.number(key: String, range: ClosedFloatingPointRange<Double>): Double? =
@@ -260,27 +324,50 @@ private val physiologyFields = ("""
     spO2SingleValuesDescriptorList spO2SingleValues spo2ValueDescriptorIndex spo2ValueDescriptorKey
     startTimestampGMT endTimestampGMT startTimestampGmt endTimestampGmt startTimestampLocal endTimestampLocal
     sleepStartTimestampGMT sleepEndTimestampGMT sleepStartTimestampLocal sleepEndTimestampLocal
+    autoSleepStartTimestampGMT autoSleepEndTimestampGMT sleepFromDevice deviceRemCapable sleepVersion
+    sleepWindowConfirmationType sleepScores overall totalDuration stress awake awakeTime interruptions restlessness
+    remPercentage lightPercentage deepPercentage qualifierKey optimalStart optimalEnd idealStartInSeconds idealEndInSeconds
+    sleepNeed nextSleepNeed sleepAlignment dailyNapDTOS napTimeSec napStartTimestampGMT napEndTimestampGMT napSource
+    napStartTimeOffset napEndTimeOffset createTimestampGMT updateTimestampGMT timestampGmt actual trainingFeedback
+    sleepHistoryAdjustment hrvAdjustment napAdjustment displayedForTheDay preferredActivityTracker isPreferredActivityTracker
+    recommendedBedtimeStartMins recommendedBedtimeEndMins sleepNeedBaselineMins optimalSleepWindowStartMins
+    optimalSleepWindowEndMins optimalSleepWindowMidpointMins lastSleepMidpointMins sleepScoreFeedback sleepScoreInsight
+    sleepScorePersonalizedInsight numberOfEventsBelowThreshold averageSpO2HRSleep spo2Threshold breathingDisruptionSeverity
+    startTimestampGMT endTimestampGMT startTimestampLocal endTimestampLocal status feedbackPhrase
+    minValue maxValue latestValue alertCount intensityMinutes moderate vigorous pushes floorsAscended floorsDescended
+    distanceInMeters consumedGoal consumedValue consumedRemaining qualifier hydration goalInMl goalInFractionalMl consumedInFractionalMl
+    pulseOx avgAltitudeInMeters featureVersion algorithmVersion bodyBatteryLevel
+    dynamicFeedbackEvent endOfDayDynamicFeedbackEvent activityEvents bodyBatteryDynamicFeedbackEvent
+    endOfDayBodyBatteryDynamicFeedbackEvent bodyBatteryActivityEvent eventType eventTimestampGmt eventStartTimeGmt
+    eventStartTimeLocal bodyBatteryImpact feedbackType shortFeedback feedbackShortType feedbackLongType timezoneOffset
+    durationInMillis durationInMilliseconds source endOfDayValue unit unitKey
+    abnormalHrThresholdValue lowAbnormalHrThresholdValue abnormalHRValuesArray
+    lastSevenDaysAvgSpO2 avgTomorrowSleepSpO2 tomorrowSleepStartTimestampGMT tomorrowSleepEndTimestampGMT
+    tomorrowSleepStartTimestampLocal tomorrowSleepEndTimestampLocal spO2HourlyAveragesDescriptorList spO2HourlyAverages
+    spo2ValueDescIndex spo2ValueDescKey monitoringEnvironmentValuesDescriptorList monitoringEnvironmentValues
+    monEnvValueDescIndex monEnvValueDescKey
 """).trim().split(Regex("\\s+")).toSet()
-private val descriptorStrings = setOf("timestamp", "heartrate", "bodybatterylevel", "bodybatterystatus", "bodybatteryversion", "spo2", "spo2level")
+private val descriptorStrings = setOf("timestamp", "heartrate", "bodybatterylevel", "bodybatterystatus", "bodybatteryversion", "spo2", "spo2level", "monitoringenvironmentlevel")
 private val dateText = Regex("\\d{4}-\\d{2}-\\d{2}(?:[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})?)?")
 private val millisText = Regex("\\d{12,13}")
 
-private fun cleanGarmin(value: Any?, sensitiveValues: List<String>, depth: Int = 0): Any {
+private fun cleanGarmin(value: Any?, sensitiveValues: List<String>, depth: Int = 0, field: String? = null): Any {
     if (depth > 20) return JSONObject.NULL
     return when (value) {
         is JSONObject -> JSONObject().apply {
             for (key in value.keys().asSequence().filter { it in physiologyFields }.sorted()) {
-                put(key, cleanGarmin(value.opt(key), sensitiveValues, depth + 1))
+                put(key, cleanGarmin(value.opt(key), sensitiveValues, depth + 1, key))
             }
         }
         is JSONArray -> JSONArray().apply {
-            for (index in 0 until value.length()) put(cleanGarmin(value.opt(index), sensitiveValues, depth + 1))
+            for (index in 0 until value.length()) put(cleanGarmin(value.opt(index), sensitiveValues, depth + 1, field))
         }
         is Number -> value.takeIf { it.toDouble().isFinite() && sensitiveValues.none(it.toString()::contains) } ?: JSONObject.NULL
         is Boolean -> value
         is String -> value.takeIf {
-            (it.lowercase(java.util.Locale.ROOT) in descriptorStrings || dateText.matches(it) || millisText.matches(it)) &&
-                sensitiveValues.none(it::contains)
+            val code = it.lowercase(java.util.Locale.ROOT)
+            (code in descriptorStrings || garminDocumentedCodes[field]?.contains(code) == true ||
+                dateText.matches(it) || millisText.matches(it)) && sensitiveValues.none(it::contains)
         } ?: JSONObject.NULL
         else -> JSONObject.NULL
     }

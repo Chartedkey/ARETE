@@ -64,6 +64,8 @@ class RoomResearchRepository internal constructor(
             rows.deleteDemoMeasurements()
             rows.deleteDemoOriginals()
             rows.deleteDemoAvailability()
+            rows.deleteDemoCoverage()
+            rows.deleteDemoTotals()
             rows.deleteDemoCheckpoints()
             rows.deleteDemoSources()
             for (ids in demoConnections.chunked(500)) {
@@ -85,16 +87,44 @@ class RoomResearchRepository internal constructor(
     override suspend fun availability(sourceId: SourceId): Map<MetricId, Availability> =
         rows.availability(sourceId.value).associate { MetricId(it.metricId) to Availability.valueOf(it.status) }
 
+    suspend fun dailyCoverage(sourceId: SourceId, first: LocalDate, last: LocalDate): List<DailyCoverage> =
+        rows.dailyCoverage(sourceId.value, first.toString(), last.toString()).map {
+            DailyCoverage(LocalDate.parse(it.date), MetricId(it.metricId), Availability.valueOf(it.status), it.provisional)
+        }
+
+    suspend fun syncTotals(sourceId: SourceId): SyncTotals = rows.syncTotals(sourceId.value)?.let {
+        SyncTotals(it.requests, it.records, it.gaps, it.corrections, it.errors)
+    } ?: SyncTotals()
+
+    suspend fun recordSyncAttempts(sourceId: SourceId, requests: Long, errors: Long) = database.withTransaction {
+        addSyncTotals(sourceId, SyncTotals(requests = requests, errors = errors))
+    }
+
+    private suspend fun addSyncTotals(sourceId: SourceId, more: SyncTotals) {
+        val old = syncTotals(sourceId)
+        rows.upsert(SyncTotalsRow(sourceId.value, old.requests + more.requests, old.records + more.records,
+            old.gaps + more.gaps, old.corrections + more.corrections, old.errors + more.errors))
+    }
+
+    suspend fun sourceOriginalDigests(sourceId: SourceId): List<String> = rows.sourceOriginals(sourceId.value)
+
+    suspend fun readSourceOriginal(sourceId: SourceId, digest: String): Original? = withContext(Dispatchers.IO) {
+        val row = rows.sourceOriginal(sourceId.value, digest) ?: return@withContext null
+        originals.read(row)?.let { Original(digest, row.mediaType, it) }
+    }
+
     override suspend fun savePage(sourceId: SourceId, expected: Checkpoint?, page: ResearchPage): WriteOutcome =
         savePageWithSettings(sourceId, expected, page, emptyMap())
 
     suspend fun savePageWithSettings(sourceId: SourceId, expected: Checkpoint?, page: ResearchPage,
-        settings: Map<String, String>): WriteOutcome {
+        settings: Map<String, String>, requests: Long? = null): WriteOutcome {
         val byKey = page.originals.associateBy { it.key }
         val nextCursor = page.nextCursor
         val referenced = page.measurements.mapNotNull { it.originalKey }.toSet()
         if (byKey.size != page.originals.size || !byKey.keys.containsAll(referenced) ||
             (!page.retainOriginals && byKey.keys != referenced) || byKey.keys.any(String::isBlank) ||
+            (page.assignLocalRevisions && page.measurements.any { it.originalKey == null }) ||
+            page.dailyCoverage.distinctBy { it.date to it.metricId }.size != page.dailyCoverage.size ||
             page.originals.any { it.mediaType.isBlank() } ||
             (nextCursor != null && (nextCursor.isBlank() || nextCursor == expected?.nextCursor))) {
             return WriteOutcome.InvalidPage
@@ -117,12 +147,20 @@ class RoomResearchRepository internal constructor(
                     if (page.retainOriginals) rows.insert(SourceOriginalRow(sourceId.value, blob.digest))
                 }
                 val received = clock.instant().toString()
+                var corrections = 0L
                 for (measurement in page.measurements) {
                     val digest = stored[measurement.originalKey]?.digest
-                    saveMeasurement(source, measurement, digest, received, page.assignLocalRevisions)
+                    if (saveMeasurement(source, measurement, digest, received, page.assignLocalRevisions)) corrections++
                 }
                 for (metric in page.availability.keys) requirePage(rows.metric(metric.value) != null)
                 rows.upsert(page.availability.map { (id, value) -> AvailabilityRow(sourceId.value, id.value, value.name) })
+                for (id in page.dailyCoverage.map { it.metricId }.distinct()) requirePage(rows.metric(id.value) != null)
+                rows.upsertCoverage(page.dailyCoverage.map {
+                    DailyCoverageRow(sourceId.value, it.date.toString(), it.metricId.value, it.status.name, it.provisional)
+                })
+                if (requests != null) addSyncTotals(sourceId, SyncTotals(requests, page.measurements.size.toLong(),
+                    page.dailyCoverage.count { it.status == Availability.PARTIAL || it.status == Availability.EMPTY }.toLong(),
+                    corrections, if (page.dailyCoverage.any { it.status in setOf(Availability.ERROR, Availability.DENIED) }) 1 else 0))
                 val next = Checkpoint((expected?.page ?: 0) + 1, page.nextCursor)
                 rows.upsert(CheckpointRow(sourceId.value, next.page, next.nextCursor))
                 settings.forEach { (key, value) -> rows.upsert(SettingRow(key, value)) }
@@ -134,7 +172,7 @@ class RoomResearchRepository internal constructor(
     }
 
     private suspend fun saveMeasurement(source: SourceRow, measurement: Measurement, digest: String?, received: String,
-        assignLocalRevision: Boolean) {
+        assignLocalRevision: Boolean): Boolean {
         val metric = rows.metric(measurement.metricId.value)
         val interval = measurement.interval
         val end = interval.endExclusive
@@ -161,20 +199,21 @@ class RoomResearchRepository internal constructor(
         if (assignLocalRevision) {
             val latest = rows.latestRevision(source.id, row.recordId)
             if (latest != null && latest == row.copy(revision = latest.revision, digest = latest.digest, receivedAt = latest.receivedAt)
-                && rows.samples(source.id, row.recordId, latest.revision) == samples.map { it.copy(revision = latest.revision) }) return
+                && rows.samples(source.id, row.recordId, latest.revision) == samples.map { it.copy(revision = latest.revision) }) return false
             val revision = (latest?.revision ?: 0L) + 1
             rows.insert(row.copy(revision = revision))
             rows.insertSamples(samples.map { it.copy(revision = revision) })
-            return
+            return latest != null
         }
         val existing = rows.revision(source.id, row.recordId, row.revision)
         if (existing != null) {
             requirePage(existing == row.copy(receivedAt = existing.receivedAt) &&
                 rows.samples(source.id, row.recordId, row.revision) == samples)
-            return
+            return false
         }
         rows.insert(row)
         rows.insertSamples(samples)
+        return false
     }
 
     override suspend fun history(latestOnly: Boolean): List<HistoryItem> = database.withTransaction {
@@ -224,6 +263,17 @@ private fun requirePage(condition: Boolean) { if (!condition) throw InvalidPage(
 /** The database refers only to complete files. An interrupted write may leave an unreferenced blob. */
 internal class OriginalFiles(private val directory: File) {
     fun delete(digest: String) { File(directory, digest).delete() }
+
+    fun read(row: OriginalRow): ByteArray? {
+        if (!row.digest.matches(Regex("[0-9a-f]{64}")) || row.size !in 0..(2 * 1024 * 1024)) return null
+        return try {
+            File(directory, row.digest).inputStream().use { stream ->
+                val bytes = ByteArray(row.size)
+                java.io.DataInputStream(stream).readFully(bytes)
+                bytes.takeIf { stream.read() == -1 && hash(it) == row.digest }
+            }
+        } catch (_: java.io.IOException) { null }
+    }
 
     fun store(original: Original): OriginalRow {
         val digest = hash(original.bytes)

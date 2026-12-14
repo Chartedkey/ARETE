@@ -92,8 +92,7 @@ class GarminTest {
         mode = 429
         assertEquals(PageResult.Failed(SourceFailure.RateLimited(retry.epochSecond)), adapter.read(connection, sleep))
         mode = 0
-        val offline = adapter.read(connection, sleep) as PageResult.Received
-        assertTrue(offline.page.availability.values.all { it == Availability.ERROR })
+        assertEquals(PageResult.Failed(SourceFailure.Transport), adapter.read(connection, sleep))
         assertEquals(4, reads)
         mode = 200
         assertTrue(adapter.read(connection, sleep) is PageResult.Received)

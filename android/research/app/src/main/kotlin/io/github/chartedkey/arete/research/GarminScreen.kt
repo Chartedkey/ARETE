@@ -16,8 +16,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import io.github.chartedkey.arete.research.connectors.garmin.GarminCursor
+import io.github.chartedkey.arete.research.connectors.garmin.GarminSyncMode
 import io.github.chartedkey.arete.research.connectors.garmin.validGarminKey
 import io.github.chartedkey.arete.research.core.Connection
+import io.github.chartedkey.arete.research.core.Availability
 import io.github.chartedkey.arete.research.core.ConnectionState
 import io.github.chartedkey.arete.research.core.HistoryItem
 import io.github.chartedkey.arete.research.core.MetricId
@@ -25,6 +27,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 
 private fun thirtyDays() = LocalDate.now().minusDays(29)
 private fun parseDay(text: String): LocalDate? = runCatching { LocalDate.parse(text.trim()) }.getOrNull()
@@ -52,7 +55,8 @@ internal fun GarminCard(
     labels: Map<MetricId, String>,
     dark: Boolean,
     busy: Boolean,
-    sync: (LocalDate) -> Unit,
+    sync: (LocalDate, GarminSyncMode) -> Unit,
+    coverage: suspend (LocalDate, LocalDate) -> GarminCoverageReport,
     replace: () -> Unit,
     disconnect: () -> Unit,
 ) {
@@ -60,6 +64,7 @@ internal fun GarminCard(
         mutableStateOf((status?.start ?: thirtyDays()).toString())
     }
     val start = parseDay(date)
+    var coverageStart by remember { mutableStateOf<LocalDate?>(null) }
     val retryAt = status?.retryAt?.takeIf { it.isAfter(java.time.Instant.now()) }
     val measured = history.asSequence().filter { it.source.connectionId == connection.id && !it.source.synthetic }
         .mapNotNull { labels[it.measurement.metricId] }.toSet()
@@ -78,10 +83,20 @@ internal fun GarminCard(
             Text("Доступные показатели", style = MaterialTheme.typography.titleSmall)
             Text(measured.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "Пока нет полученных измерений",
                 style = MaterialTheme.typography.bodyMedium)
+            status?.totals?.let { totals ->
+                Text("Запросы · ${totals.requests}   Записи · ${totals.records}   Пропуски · ${totals.gaps}",
+                    style = MaterialTheme.typography.bodySmall)
+                Text("Исправления · ${totals.corrections}   Ошибки · ${totals.errors}", style = MaterialTheme.typography.bodySmall)
+            }
+            HistoryPeriod(date, { date = it }, !busy)
+            OutlinedButton(onClick = { coverageStart = start }, enabled = start != null && !busy) { Text("Покрытие периода") }
             if (connection.state == ConnectionState.CONNECTED) {
-                HistoryPeriod(date, { date = it }, !busy)
-                Button(onClick = { start?.let(sync) }, enabled = start != null && !busy) {
-                    Text(if (status?.inProgress == true && start == status.start) "Продолжить синхронизацию" else "Синхронизировать")
+                Button(onClick = { start?.let { sync(it, GarminSyncMode.INCREMENTAL) } }, enabled = start != null && !busy) {
+                    Text(if (status?.resumeMode == GarminSyncMode.INCREMENTAL && start == status.start)
+                        "Продолжить синхронизацию" else "Синхронизировать")
+                }
+                OutlinedButton(onClick = { start?.let { sync(it, GarminSyncMode.GAPS) } }, enabled = start != null && !busy) {
+                    Text(if (status?.resumeMode == GarminSyncMode.GAPS && start == status.start) "Продолжить догрузку" else "Догрузить пропуски")
                 }
             }
             TextButton(onClick = replace, enabled = !busy) {
@@ -92,6 +107,51 @@ internal fun GarminCard(
             }
         }
     }
+    coverageStart?.let { GarminCoverageDialog(it, labels, coverage) { coverageStart = null } }
+}
+
+private val coverageLabels = mapOf(
+    Availability.AVAILABLE to "Получены", Availability.PARTIAL to "Частично", Availability.EMPTY to "Отсутствуют",
+    Availability.UNSUPPORTED to "Не поддерживаются", Availability.DENIED to "Доступ запрещён",
+    Availability.ERROR to "Ошибки", Availability.NOT_SYNCED to "Ожидают синхронизации", Availability.NOT_REQUESTED to "Не запрашивались",
+)
+
+@Composable
+private fun GarminCoverageDialog(start: LocalDate, labels: Map<MetricId, String>,
+    load: suspend (LocalDate, LocalDate) -> GarminCoverageReport, dismiss: () -> Unit) {
+    val today = LocalDate.now()
+    var endText by remember { mutableStateOf(today.toString()) }
+    var end by remember { mutableStateOf(today) }
+    var result by remember { mutableStateOf<GarminCoverageReport?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    val candidate = parseDay(endText)?.takeIf { it >= start }
+    LaunchedEffect(end) {
+        result = null
+        failed = false
+        try { result = load(start, end) } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { failed = true }
+    }
+    AlertDialog(onDismissRequest = dismiss, title = { Text("Покрытие Garmin") }, text = {
+        Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(endText, { if (it.length <= 10) endText = it }, singleLine = true,
+                label = { Text("Конец периода") }, supportingText = { Text("Начало · $start") }, isError = candidate == null)
+            TextButton(onClick = { candidate?.let { end = it } }, enabled = candidate != null && candidate != end) {
+                Text("Показать период")
+            }
+            if (failed) Text("Не удалось прочитать покрытие", color = MaterialTheme.colorScheme.error)
+            if (!failed && result == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            result?.let { coverage ->
+                Text("${coverage.first} — ${coverage.last} · статусы в днях")
+                Text("Текущий день предварительный.", style = MaterialTheme.typography.bodySmall)
+                coverage.metrics.forEach { (id, states) ->
+                    Text(labels[id] ?: id.value, style = MaterialTheme.typography.titleSmall)
+                    Text(coverageLabels.entries.mapNotNull { (status, label) ->
+                        states[status]?.takeIf { it > 0 }?.let { "$label · $it" }
+                    }.joinToString("  /  "), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = dismiss) { Text("Закрыть") } })
 }
 
 @Composable

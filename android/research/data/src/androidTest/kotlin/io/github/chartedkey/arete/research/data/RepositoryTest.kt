@@ -164,7 +164,7 @@ class RepositoryTest {
                 db.execSQL("INSERT INTO checkpoints VALUES ('old-source', 7, 'continue')")
                 db.execSQL("INSERT INTO observations (id, occurredAt, note, editedAt) VALUES ('old-note', '2026-10-25T01:30:00Z', 'saved', NULL)")
             }
-            migration.runMigrationsAndValidate(migratedName, 3, true, ResearchDatabase.MIGRATION_2_3).close()
+            migration.runMigrationsAndValidate(migratedName, 4, true, ResearchDatabase.MIGRATION_2_3, ResearchDatabase.MIGRATION_3_4).close()
             val db = ResearchDatabase.open(context, migratedName)
             try {
                 val migrated = RoomResearchRepository(db, OriginalFiles(directory))
@@ -210,6 +210,43 @@ class RepositoryTest {
         assertEquals(2, database.rows().referencedDigests().size)
         assertTrue(real.validateAfterUpdate())
         assertEquals(WriteOutcome.Disconnected, real.savePage(realSource, last, correction))
+    }
+
+    @Test fun datedCoverageCheckpointAndRevisionOriginalsSurviveReopen() = runBlocking {
+        register(source)
+        var storage = RoomResearchRepository(database, OriginalFiles(directory))
+        val first = interval.localDate!!
+        val next = first.plusDays(1)
+        val full = DailyCoverage(first, hrv, Availability.AVAILABLE)
+        val partial = DailyCoverage(next, hrv, Availability.PARTIAL, provisional = true)
+        val initial = ResearchPage(listOf(measure("one", value = 39.0)), listOf(raw), emptyMap(), "garmin2/1",
+            retainOriginals = true, assignLocalRevisions = true, dailyCoverage = listOf(full, partial))
+        val saved = storage.savePageWithSettings(source, null, initial, mapOf("plan-fixture" to "range fixture"), requests = 1)
+            as WriteOutcome.Accepted
+        storage.recordSyncAttempts(source, 2, 1)
+        database.close()
+        open()
+        storage = RoomResearchRepository(database, OriginalFiles(directory))
+        assertEquals(saved.checkpoint, storage.checkpoint(source))
+        assertEquals("range fixture", storage.setting("plan-fixture"))
+        assertEquals(listOf(full, partial), storage.dailyCoverage(source, first, next))
+        assertEquals(emptyList<DailyCoverage>(), storage.dailyCoverage(source, next.plusDays(1), next.plusDays(1)))
+        assertEquals(SyncTotals(3, 1, 1, 0, 1), storage.syncTotals(source))
+        val correctedRaw = raw.copy(bytes = "synthetic corrected".encodeToByteArray())
+        val corrected = initial.copy(measurements = listOf(measure("one", value = 41.0)), originals = listOf(correctedRaw),
+            dailyCoverage = listOf(full, partial.copy(status = Availability.EMPTY, provisional = false)), nextCursor = null)
+        assertEquals(WriteOutcome.StaleCheckpoint, storage.savePage(source, null, corrected))
+        val finished = storage.savePageWithSettings(source, saved.checkpoint, corrected, emptyMap(), requests = 1) as WriteOutcome.Accepted
+        val revisions = storage.history(false).sortedBy { it.measurement.revision }
+        assertEquals(listOf(39.0, 41.0), revisions.map { it.measurement.value })
+        val digests = revisions.map { checkNotNull(it.originalDigest) }
+        assertEquals(digests.toSet(), storage.sourceOriginalDigests(source).toSet())
+        assertArrayEquals(raw.bytes, storage.readSourceOriginal(source, digests[0])?.bytes)
+        assertArrayEquals(correctedRaw.bytes, storage.readSourceOriginal(source, digests[1])?.bytes)
+        assertNull(storage.readSourceOriginal(SourceId("other"), digests.last()))
+        storage.savePageWithSettings(source, finished.checkpoint, corrected, emptyMap(), requests = 1)
+        assertEquals(2, storage.history(false).size)
+        assertEquals(SyncTotals(5, 3, 3, 1, 1), storage.syncTotals(source))
     }
 
     private fun Measurement.withoutLocalKey() = copy(originalKey = null)
