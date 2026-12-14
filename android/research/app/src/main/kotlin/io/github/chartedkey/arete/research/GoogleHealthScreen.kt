@@ -171,7 +171,15 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
 @Composable
 private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: Boolean, model: ResearchScreenModel,
                                  authorizeSettings: () -> Unit, revoke: () -> Unit) {
-    var date by rememberSaveable(connection.id.value) { mutableStateOf(LocalDate.now().minusDays(6).toString()) }
+    var pendingReady by remember(connection.id) { mutableStateOf(false) }
+    val pending by produceState<PendingHealthSync?>(null, connection.id, busy) {
+        if (!busy) {
+            value = model.pendingGooglePlan(connection)
+            pendingReady = true
+        }
+    }
+    var selectedDate by rememberSaveable(connection.id.value) { mutableStateOf<String?>(null) }
+    val date = selectedDate ?: (pending?.first ?: LocalDate.now().minusDays(6)).toString()
     val first = runCatching { LocalDate.parse(date) }.getOrNull()?.takeIf { it <= LocalDate.now() && it.year >= 2009 }
     var coverage by remember { mutableStateOf(false) }
     val status by produceState<Triple<String?, List<DailyCoverage>, java.time.Instant?>?>(null, connection.id, first, busy, coverage) {
@@ -194,16 +202,19 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
         }
     }
     Row {
-        TextButton(onClick = { date = LocalDate.now().minusDays(6).toString() }, enabled = !busy) { Text("7 дней") }
-        TextButton(onClick = { date = LocalDate.now().minusDays(29).toString() }, enabled = !busy) { Text("30 дней") }
+        TextButton(onClick = { selectedDate = LocalDate.now().minusDays(6).toString() }, enabled = !busy) { Text("7 дней") }
+        TextButton(onClick = { selectedDate = LocalDate.now().minusDays(29).toString() }, enabled = !busy) { Text("30 дней") }
     }
-    OutlinedTextField(date, { if (it.length <= 10) date = it }, label = { Text("Начало · ГГГГ-ММ-ДД") },
+    OutlinedTextField(date, { if (it.length <= 10) selectedDate = it }, label = { Text("Начало · ГГГГ-ММ-ДД") },
         singleLine = true, enabled = !busy)
     TextButton(onClick = { coverage = !coverage }, enabled = first != null && !busy) { Text("Покрытие периода") }
     if (online && first != null) {
-        Button(onClick = { model.collectGoogle(connection, first, HealthSyncMode.INCREMENTAL) }, enabled = !busy) { Text("Синхронизировать") }
-        TextButton(onClick = { model.collectGoogle(connection, first, HealthSyncMode.FULL) }, enabled = !busy) { Text("Загрузить выбранный период") }
-        TextButton(onClick = { model.collectGoogle(connection, first, HealthSyncMode.MISSING) }, enabled = !busy) { Text("Догрузить пропуски") }
+        val continued = pending?.takeIf { it.first == first }
+        Button(onClick = { model.collectGoogle(connection, first, continued?.mode ?: HealthSyncMode.INCREMENTAL) }, enabled = !busy && pendingReady) {
+            Text(if (continued == null) "Синхронизировать" else "Продолжить синхронизацию")
+        }
+        TextButton(onClick = { model.collectGoogle(connection, first, HealthSyncMode.FULL) }, enabled = !busy && pendingReady) { Text("Загрузить выбранный период") }
+        TextButton(onClick = { model.collectGoogle(connection, first, HealthSyncMode.MISSING) }, enabled = !busy && pendingReady) { Text("Догрузить пропуски") }
         if (model.googleSession.diagnostic || HealthScope.SETTINGS in model.googleSession.scopes) {
             TextButton(onClick = model::diagnoseGoogle, enabled = !busy) { Text("Проверить устройства") }
         } else TextButton(onClick = authorizeSettings, enabled = !busy) { Text("Разрешить диагностику устройств") }

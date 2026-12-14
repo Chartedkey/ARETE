@@ -19,6 +19,14 @@ import org.json.JSONObject
 
 internal enum class HealthSyncMode { FULL, INCREMENTAL, MISSING }
 
+internal data class PendingHealthSync(val first: LocalDate, val mode: HealthSyncMode)
+
+internal enum class HealthSyncOutcome(val message: String) {
+    CONTINUATION_REQUIRED("Полученные страницы сохранены. Повторите синхронизацию, чтобы продолжить."),
+    COMPLETED_WITH_GAPS("Синхронизация завершена с пропусками. См. покрытие."),
+    COMPLETED("Синхронизация завершена."),
+}
+
 internal class GoogleHealthSync(
     private val repo: RoomResearchRepository,
     private val training: TrainingRepository,
@@ -58,6 +66,13 @@ internal class GoogleHealthSync(
         updater.coordinatedWrite { repo.disconnect(connection.id) }
     }
 
+    suspend fun pendingPlan(id: ConnectionId): PendingHealthSync? {
+        val (checkpoint, encodedPlan) = repo.checkpointWithSetting(source(id), setting(id, "plan"))
+        if (checkpoint?.complete != false || encodedPlan == null) return null
+        val plan = JSONObject(encodedPlan)
+        return PendingHealthSync(LocalDate.parse(plan.getString("first")), HealthSyncMode.valueOf(plan.getString("mode")))
+    }
+
     suspend fun collect(connection: Connection, first: LocalDate, last: LocalDate, mode: HealthSyncMode,
                         progress: (String) -> Unit): String = mutex.withLock {
         require(connection.provider == GOOGLE_HEALTH && connection.account != null && connection.account == session.owner)
@@ -70,8 +85,7 @@ internal class GoogleHealthSync(
         if (retryAt != null && retryAt > Instant.now()) throw HealthFailure(429, retryAt)
         val (storedCheckpoint, storedPlan) = repo.checkpointWithSetting(source, key("plan"))
         val loaded = storedPlan?.let(::JSONObject)?.let(HealthPlan::decode)
-        val plan = if (loaded != null && !checkNotNull(storedCheckpoint).complete &&
-            loaded.first == first && loaded.last == last && loaded.mode == mode) loaded else {
+        val plan = if (loaded != null && loaded.canResume(storedCheckpoint, first, last, mode)) loaded else {
             val coverage = if (mode == HealthSyncMode.MISSING) repo.dailyCoverage(source, first, last) else emptyList()
             val lower = if (mode == HealthSyncMode.INCREMENTAL && repo.setting(key("lastSuccess")) != null) {
                 val lastCheck = repo.setting(key("through"))?.let(LocalDate::parse)
@@ -81,7 +95,10 @@ internal class GoogleHealthSync(
             HealthPlan(first, last, mode, UUID.randomUUID().toString(), windows)
         }
         var checkpoint = storedCheckpoint
-        var position = if (plan === loaded) HealthPosition.decode(checkNotNull(repo.setting(key("position")))) else HealthPosition()
+        var position = if (plan === loaded) {
+            val encoded = JSONObject(checkNotNull(repo.setting(key("position"))))
+            plan.restorePosition(encoded) { from, through -> repo.dailyCoverage(source, from, through) }
+        } else HealthPosition()
         suspend fun commit(page: ResearchPage, next: HealthPosition, exercises: List<TrainingSummary> = emptyList(),
                            requests: Long? = 1, success: Boolean = false) {
             val cursor = if (next.index >= plan.windows.size) null else "${plan.id}/${next.index}/${next.page}/${next.restarted}"
@@ -91,7 +108,7 @@ internal class GoogleHealthSync(
                 if (success) put(key("lastSuccess"), Instant.now().toString())
                 if (cursor == null && plan.windows.isNotEmpty() && mode != HealthSyncMode.MISSING) {
                     val previous = repo.setting(key("through"))?.let(LocalDate::parse)
-                    put(key("through"), maxOf(previous ?: last, last).toString())
+                    put(key("through"), maxOf(previous ?: plan.last, plan.last).toString())
                 }
             }
             val accepted = updater.coordinatedWrite {
@@ -103,11 +120,9 @@ internal class GoogleHealthSync(
             position = next
         }
         if (plan !== loaded) commit(emptyHealthPage(), position, requests = null)
-        var problems = 0
-        repeat(MAX_PAGES) {
+        for (pageNumber in 0 until MAX_PAGES) {
+            if (position.index >= plan.windows.size) break
             currentCoroutineContext().ensureActive()
-            if (position.index >= plan.windows.size) return@withLock if (problems == 0) "Синхронизация завершена."
-                else "Синхронизация завершена с пропусками. См. покрытие."
             val window = plan.windows[position.index]
             progress("${window.resource.path} · ${window.first} · ${position.index + 1} / ${plan.windows.size}")
             val result = try {
@@ -130,13 +145,12 @@ internal class GoogleHealthSync(
                     else -> Availability.ERROR
                 }
                 if (failure.status == 400 && position.token != null && !position.restarted) {
-                    commit(emptyHealthPage(), HealthPosition(index = position.index, restarted = true))
+                    commit(emptyHealthPage(), position.restartWindow())
                 } else {
                     val coverage = window.coverage(today, position.seen, status)
-                    commit(emptyHealthPage().copy(dailyCoverage = coverage), HealthPosition(index = position.index + 1))
-                    problems++
+                    commit(emptyHealthPage().copy(dailyCoverage = coverage), position.finishWindow(window, coverage))
                 }
-                return@repeat
+                continue
             }
             val seen = (position.seen + result.seenDates.map { "${window.resource.path}/$it" } +
                 result.page.measurements.map { "${it.metricId.value}/${it.interval.localDate}" }).toSet()
@@ -145,13 +159,11 @@ internal class GoogleHealthSync(
             val incomplete = result.malformed != 0 || position.partial || cyclic
             val finished = nextToken == null || cyclic
             val coverage = window.coverage(today, seen, if (finished && !incomplete) Availability.AVAILABLE else Availability.PARTIAL)
-            val next = if (finished) HealthPosition(index = position.index + 1)
+            val next = if (finished) position.finishWindow(window, coverage)
                 else position.copy(token = nextToken, page = position.page + 1, seen = seen, partial = incomplete)
             commit(result.page.copy(dailyCoverage = coverage), next, result.exercises, success = finished && !incomplete)
-            if (incomplete) problems++
         }
-        if (position.index >= plan.windows.size && problems == 0) "Синхронизация завершена."
-        else "Полученные страницы сохранены. Повторите синхронизацию, чтобы продолжить."
+        position.outcome(plan.windows.size).message
     }
 
     suspend fun replay(connection: Connection, progress: (String) -> Unit): String = mutex.withLock {
@@ -227,8 +239,24 @@ private fun HealthWindow.coverage(today: LocalDate, seen: Set<String>, status: A
         }
     }.toList()
 
-private data class HealthPlan(val first: LocalDate, val last: LocalDate, val mode: HealthSyncMode, val id: String,
+internal data class HealthPlan(val first: LocalDate, val last: LocalDate, val mode: HealthSyncMode, val id: String,
                               val windows: List<HealthWindow>) {
+    fun canResume(checkpoint: Checkpoint?, from: LocalDate, through: LocalDate, requestedMode: HealthSyncMode): Boolean =
+        checkpoint?.complete == false && first == from && last <= through && mode == requestedMode
+
+    suspend fun restorePosition(json: JSONObject, readCoverage: suspend (LocalDate, LocalDate) -> List<DailyCoverage>): HealthPosition {
+        val saved = HealthPosition.decode(json)
+        if (json.has("hasGaps") || saved.index == 0) return saved
+
+        // Older checkpoints already committed per-day coverage. Recover completed windows only.
+        val completed = windows.take(saved.index)
+        val rows = readCoverage(completed.minOf { it.first }, completed.maxOf { it.endExclusive }.minusDays(1))
+            .groupBy { it.metricId }
+        return saved.copy(hasGaps = completed.any { window ->
+            window.hasGaps(rows[window.marker].orEmpty())
+        })
+    }
+
     fun encode() = JSONObject().put("first", first.toString()).put("last", last.toString())
         .put("mode", mode.name).put("id", id).put("windows", JSONArray(windows.map {
             JSONArray().put(it.resource.name).put(it.first.toString()).put(it.endExclusive.toString())
@@ -247,17 +275,36 @@ private data class HealthPlan(val first: LocalDate, val last: LocalDate, val mod
     }
 }
 
-private data class HealthPosition(val index: Int = 0, val page: Int = 0, val token: String? = null,
-                                  val seen: Set<String> = emptySet(), val partial: Boolean = false, val restarted: Boolean = false) {
+private val HealthWindow.marker get() = MetricId("google-health.${resource.path}")
+
+private fun HealthWindow.hasGaps(coverage: List<DailyCoverage>): Boolean {
+    val dates = coverage.filter { it.metricId == marker && it.status == Availability.AVAILABLE }
+        .mapTo(hashSetOf()) { it.date }
+    return healthDays(first, endExclusive).any { it !in dates }
+}
+
+internal data class HealthPosition(val index: Int = 0, val page: Int = 0, val token: String? = null,
+                                  val seen: Set<String> = emptySet(), val partial: Boolean = false, val restarted: Boolean = false,
+                                  val hasGaps: Boolean = false) {
+    fun restartWindow() = HealthPosition(index = index, restarted = true, hasGaps = hasGaps)
+
+    fun finishWindow(window: HealthWindow, coverage: List<DailyCoverage>) =
+        HealthPosition(index = index + 1, hasGaps = hasGaps || window.hasGaps(coverage))
+
+    fun outcome(windowCount: Int): HealthSyncOutcome = when {
+        index < windowCount -> HealthSyncOutcome.CONTINUATION_REQUIRED
+        hasGaps -> HealthSyncOutcome.COMPLETED_WITH_GAPS
+        else -> HealthSyncOutcome.COMPLETED
+    }
+
     fun encode() = JSONObject().put("i", index).put("p", page).put("token", token).put("seen", JSONArray(seen.toList()))
-        .put("partial", partial).put("restarted", restarted).toString()
+        .put("partial", partial).put("restarted", restarted).put("hasGaps", hasGaps).toString()
 
     companion object {
-        fun decode(value: String): HealthPosition {
-            val json = JSONObject(value)
+        fun decode(json: JSONObject): HealthPosition {
             val seen = json.getJSONArray("seen")
             return HealthPosition(json.getInt("i"), json.getInt("p"), json.optString("token").takeIf(String::isNotBlank),
-                (0 until seen.length()).map(seen::getString).toSet(), json.getBoolean("partial"), json.getBoolean("restarted"))
+                (0 until seen.length()).map(seen::getString).toSet(), json.getBoolean("partial"), json.getBoolean("restarted"), json.optBoolean("hasGaps"))
         }
     }
 }

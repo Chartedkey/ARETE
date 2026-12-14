@@ -1,10 +1,14 @@
 package io.github.chartedkey.arete.research
 
 import io.github.chartedkey.arete.research.connectors.googlehealth.HealthResource
+import io.github.chartedkey.arete.research.connectors.googlehealth.HealthWindow
 import io.github.chartedkey.arete.research.core.Availability
+import io.github.chartedkey.arete.research.core.Checkpoint
 import io.github.chartedkey.arete.research.core.DailyCoverage
 import io.github.chartedkey.arete.research.core.MetricId
 import java.time.LocalDate
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -33,4 +37,72 @@ class GoogleHealthPlanTest {
             .filter { it.resource == HealthResource.HEART }
         assertEquals(listOf(day.plusDays(2), day.plusDays(1)), windows.map { it.first })
     }
+
+    @Test fun previousErrorsAndCoverageGapsSurviveAProcessRestartAndCleanFinalWindow() {
+        for (status in listOf(Availability.ERROR, Availability.DENIED, Availability.UNSUPPORTED,
+            Availability.PARTIAL, Availability.EMPTY)) {
+            val first = HealthPosition().finishWindow(window, listOf(marker(status)))
+            val restored = HealthPosition.decode(JSONObject(first.encode()))
+            assertEquals(HealthSyncOutcome.CONTINUATION_REQUIRED, restored.outcome(2))
+            val final = restored.finishWindow(window, listOf(marker(Availability.AVAILABLE)))
+            assertEquals(HealthSyncOutcome.COMPLETED_WITH_GAPS, final.outcome(2))
+            assertEquals(final, HealthPosition.decode(JSONObject(final.encode())))
+        }
+    }
+
+    @Test fun completingAtThePageBudgetIsDifferentFromNeedingAnotherPass() {
+        var position = HealthPosition()
+        repeat(GoogleHealthSync.MAX_PAGES - 1) {
+            position = position.finishWindow(window, listOf(marker(Availability.AVAILABLE)))
+        }
+        assertEquals(HealthSyncOutcome.CONTINUATION_REQUIRED, position.outcome(GoogleHealthSync.MAX_PAGES))
+        assertEquals(HealthSyncOutcome.COMPLETED, position.finishWindow(window, listOf(marker(Availability.AVAILABLE)))
+            .outcome(GoogleHealthSync.MAX_PAGES))
+        assertEquals(HealthSyncOutcome.COMPLETED_WITH_GAPS, position.finishWindow(window, listOf(marker(Availability.EMPTY)))
+            .outcome(GoogleHealthSync.MAX_PAGES))
+    }
+
+    @Test fun aRetriedWindowClearsItsUnfinishedStateButPreservesEarlierGaps() {
+        val prior = HealthPosition(index = 1, page = 5, token = "opaque", seen = setOf("present"), partial = true,
+            hasGaps = true)
+        val restarted = HealthPosition.decode(JSONObject(prior.encode())).restartWindow()
+        assertEquals(HealthPosition(index = 1, restarted = true, hasGaps = true), restarted)
+        assertEquals(HealthSyncOutcome.COMPLETED_WITH_GAPS,
+            restarted.finishWindow(window, listOf(marker(Availability.AVAILABLE))).outcome(2))
+        val recovered = prior.copy(hasGaps = false).restartWindow()
+        assertEquals(HealthSyncOutcome.COMPLETED,
+            recovered.finishWindow(window, listOf(marker(Availability.AVAILABLE))).outcome(2))
+    }
+
+    @Test fun newerCalendarDayResumesSavedPlanAndPreservesTheOriginalWindow() {
+        val plan = HealthPlan(window.first, window.first, HealthSyncMode.FULL, "plan", listOf(window))
+        val saved = HealthPlan.decode(JSONObject(plan.encode()))
+        val checkpoint = Checkpoint(2, "plan/0/1/false")
+        val nextDay = plan.last.plusDays(1)
+        assertTrue(saved.canResume(checkpoint, plan.first, nextDay, HealthSyncMode.FULL))
+        assertEquals(nextDay, saved.windows.single().endExclusive)
+        assertFalse(saved.canResume(Checkpoint(2, null), plan.first, nextDay, HealthSyncMode.FULL))
+        assertFalse(saved.canResume(checkpoint, plan.first.plusDays(1), nextDay, HealthSyncMode.FULL))
+        assertFalse(saved.canResume(checkpoint, plan.first, nextDay, HealthSyncMode.MISSING))
+    }
+
+    @Test fun oldCheckpointRestoresGapsOnlyFromCompletedWindows() = runBlocking {
+        val tomorrow = window.first.plusDays(1)
+        val plan = HealthPlan(window.first, tomorrow, HealthSyncMode.INCREMENTAL, "legacy",
+            listOf(window, HealthWindow(window.resource, tomorrow, tomorrow.plusDays(1))))
+        val encoded = JSONObject(HealthPosition(index = 1, page = 2, token = "opaque").encode()).apply { remove("hasGaps") }
+        val clean = plan.restorePosition(encoded) { from, through ->
+            assertEquals(window.first, from)
+            assertEquals(window.first, through)
+            listOf(marker(Availability.AVAILABLE), marker(Availability.PARTIAL).copy(date = tomorrow))
+        }
+        assertFalse(clean.hasGaps)
+        assertEquals("opaque", clean.token)
+        val incomplete = plan.restorePosition(encoded) { _, _ -> listOf(marker(Availability.ERROR)) }
+        assertTrue(incomplete.hasGaps)
+    }
+
+    private val window = LocalDate.parse("2025-03-01").let { HealthWindow(HealthResource.HEART, it, it.plusDays(1)) }
+    private fun marker(status: Availability) = DailyCoverage(window.first, MetricId("google-health.heart-rate"), status)
+
 }
