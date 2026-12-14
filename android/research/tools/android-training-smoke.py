@@ -20,11 +20,14 @@ def launch():
     adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
 
 
+def visible_nodes():
+    adb("shell", "uiautomator", "dump", UI)
+    return list(ET.fromstring(adb("exec-out", "cat", UI)).iter("node"))
+
+
 def find(label, prefix=False):
     for _ in range(10):
-        adb("shell", "uiautomator", "dump", UI)
-        tree = ET.fromstring(adb("exec-out", "cat", UI))
-        for node in tree.iter("node"):
+        for node in visible_nodes():
             text = node.attrib.get("text", "")
             if text == label or prefix and text.startswith(label):
                 return node
@@ -32,10 +35,13 @@ def find(label, prefix=False):
     raise RuntimeError(f"Emulator UI did not show {label!r}")
 
 
-def tap(label, prefix=False):
-    node = find(label, prefix)
+def tap_node(node):
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
     adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+
+
+def tap(label, prefix=False):
+    tap_node(find(label, prefix))
 
 
 def seed_previous_version():
@@ -71,10 +77,20 @@ def capture_training(output):
 
 def capture_google_health(output):
     launch()
-    adb("shell", "input", "swipe", "360", "980", "360", "540", "450")
-    tap("Диагностический Bearer")
-    find("Временная диагностика")
-    (output / "google-health-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    find("Суточная сводка")
+    label = "Диагностический Bearer"
+    for attempt in range(5):
+        nodes = visible_nodes()
+        candidates = [node for node in nodes if node.attrib.get("text", "").strip() == label]
+        if candidates:
+            tap_node(candidates[0])
+            find("Временная диагностика")
+            (output / "google-health-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+            return
+        if attempt != 4:
+            adb("shell", "input", "swipe", "360", "980", "360", "730", "450")
+    visible = [node.attrib["text"] for node in nodes if node.attrib.get("text")]
+    raise RuntimeError(f"Emulator did not reach Google Health controls. Visible labels: {visible!r}")
 
 
 if __name__ == "__main__":

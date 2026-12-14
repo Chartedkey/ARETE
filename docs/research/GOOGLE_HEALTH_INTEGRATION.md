@@ -19,7 +19,7 @@ Google Identity Services AuthorizationClient запрашивает только
 | heart-rate, daily-resting-heart-rate | Исходные точки пульса, пульс покоя отдельно. |
 | heart-rate-variability, daily-heart-rate-variability | RMSSD и суточный RMSSD раздельно, глубокий сон, NREM HR и entropy при наличии. HF/LF сохраняются в исходном численном представлении. Контракт v4 не указывает единицу мощности HF/LF. HRV не преобразуется в RR. |
 | oxygen-saturation, daily-oxygen-saturation | Точки и отдельная суточная сводка, статистические границы и SD. |
-| daily-respiratory-rate, respiratory-rate-sleep-summary, daily-sleep-temperature-derivations | Суточная и ночная частота дыхания; статистики и температура кожи, baseline и отклонение сохраняются отдельно. |
+| daily-respiratory-rate, respiratory-rate-sleep-summary, daily-sleep-temperature-derivations | Суточная и ночная частота дыхания. Статистики и температура кожи, baseline и отклонение сохраняются отдельно. |
 | sleep | Эпизоды, признаки основного сна и дневного сна, статусы и время создания/исправления. Классическая и стадийная классификации сохранены. Стадии, короткие пробуждения и периоды вне постели остаются отдельными интервалами. Общий интервал берётся из ответа, длительность сна и бодрствование — из сводки. |
 | steps, distance, active-energy-burned | Точки с исходными интервалами и явными нулями. Перекрытия сохраняются без суммирования. |
 | total-calories | Только `POST dailyRollUp`, `kcalSum` за гражданские сутки, семья `google-wearables`. Отдельно от активных калорий и физических устройств. |
