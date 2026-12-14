@@ -8,6 +8,8 @@ import io.github.chartedkey.arete.research.update.ResearchUpdateEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -98,6 +100,29 @@ internal class GarminTrainingSync(
         }
         if (result == TrainingStatus.AVAILABLE) "Оригиналы обработаны локально."
         else "Часть оригиналов не удалось обработать. Предыдущие данные сохранены."
+    }
+
+    suspend fun replayStale(progress: (String) -> Unit): String = garminSync.exclusive {
+        val pending = training.staleOriginals(decoder.version)
+        if (pending.isEmpty()) return@exclusive "Актуальные FIT уже обработаны этой версией."
+        var success = 0
+        var unavailable = 0
+        var failed = 0
+        for ((index, target) in pending.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            progress("Локальная обработка FIT · ${index + 1} / ${pending.size}")
+            val (key, original) = target
+            val file = training.verifiedOriginal(original)
+            if (file == null) {
+                unavailable++
+                continue
+            }
+            val document = decode(file)
+            // Each committed revision is a checkpoint. Stopping leaves the unfinished files eligible.
+            updater.coordinatedWrite { training.reprocess(key, decoder.version, mapOf(original to document)) }
+            if (document != null) success++ else failed++
+        }
+        "Обработано FIT · $success. Недоступные файлы · $unavailable. Ошибки декодирования · $failed."
     }
 
     suspend fun replayProvider(key: TrainingKey): String = garminSync.exclusive {

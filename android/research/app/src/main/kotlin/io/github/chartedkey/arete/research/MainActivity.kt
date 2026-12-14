@@ -263,6 +263,10 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     fun replayTraining(key: TrainingKey) = trainingOperation { graph.trainingSync.replay(key) }
 
+    fun replayStaleTraining() = trainingOperation {
+        graph.trainingSync.replayStale { trainingProgress = it }
+    }
+
     fun replayTrainingJson(key: TrainingKey) = trainingOperation { graph.trainingSync.replayProvider(key) }
 
     fun cancelTraining() { trainingJob?.cancel() }

@@ -13,12 +13,21 @@ enum class TrainingOrigin { PROVIDER_SUMMARY, PROVIDER_DETAIL, ORIGINAL }
 enum class TrainingMethod { RECORDED, DEVICE_ESTIMATE, USER_REPORTED }
 enum class TrainingStatus { PENDING, AVAILABLE, PARTIAL, MISSING, DENIED, ERROR, INVALID }
 
+enum class TrainingTimeBasis { START_TIME, ELAPSED_TIME, MESSAGE_TIMESTAMP, SET_DURATION, SESSIONS, LAPS, RECORDS }
+
 data class TrainingTime(
     val instant: Instant?,
     val local: LocalDateTime?,
     val offset: ZoneOffset?,
+    val basis: TrainingTimeBasis? = null,
 ) {
     val date: LocalDate? get() = local?.toLocalDate() ?: instant?.atOffset(ZoneOffset.UTC)?.toLocalDate()
+}
+
+/** FIT Activity clock pairs define a fixed offset, not a geographical zone or offset transitions. */
+fun List<TrainingTime>.fitOffsetAt(time: Instant): ZoneOffset? {
+    val anchored = filter { it.instant?.epochSecond == time.epochSecond }.mapNotNull { it.offset }
+    return anchored.ifEmpty { mapNotNull { it.offset } }.distinct().singleOrNull()
 }
 
 data class TrainingValue(val metric: String, val value: Double, val unit: String, val method: TrainingMethod) {
@@ -35,6 +44,9 @@ data class TrainingSegment(
     val values: List<TrainingValue>,
     val categories: List<Int?> = emptyList(),
     val subtypes: List<Int?> = emptyList(),
+    val messageTimestamp: Instant? = null,
+    val startBasis: TrainingTimeBasis? = null,
+    val endBasis: TrainingTimeBasis? = null,
 )
 
 data class TrainingDocument(
@@ -46,6 +58,7 @@ data class TrainingDocument(
     val points: List<TrainingPoint> = emptyList(),
     val segments: List<TrainingSegment> = emptyList(),
     val fileCreatorModelCode: String? = null,
+    val activityClocks: List<TrainingTime> = emptyList(),
 )
 
 data class TrainingProviderRecord(val data: TrainingDocument, val original: Original, val normalizer: String)

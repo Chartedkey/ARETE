@@ -6,6 +6,7 @@ import io.github.chartedkey.arete.research.connectors.fit.FitTrainingDecoder
 import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.data.DecodedTrainingOriginal
 import kotlinx.coroutines.runBlocking
+import java.time.Instant
 import java.time.ZoneOffset
 import org.junit.Assert.*
 import org.junit.Test
@@ -21,8 +22,10 @@ class FitRuntimeTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val file = File.createTempFile("synthetic-training", ".fit", context.cacheDir)
         try {
-            // Generated for this test: FILE_ID activity, one RECORD with synthetic timestamp and HR, valid CRC.
-            file.writeBytes(Base64.getDecoder().decode("DCA0CB0AAAAuRklUQQAAAAABAAEAAQRAAAAUAAL9BIYDAQIAAKuQQY6S5g=="))
+            // Synthetic FILE_ID, one pulse RECORD, Session/Lap timestamps at their start and an Activity clock.
+            val fixture = "DCA0CHgAAAAuRklUQAAAAAABAAEAAARBAAAUAAL9BIYDAQIBenuBRY5CAAASAAT9BIYCBIYH" +
+                "BIYIBIYCenuBRXp7gUV4EzgA4Gc1AEMAABMABP0EhgIEhgcEhggEhgN6e4FFenuBRXgTOADgZzUARAAAIgAC/QSGBQSGBNaJgUUGtIFFMl8="
+            file.writeBytes(Base64.getDecoder().decode(fixture))
             val document = checkNotNull(FitTrainingDecoder().decode(file))
             val pulse = document.points.single().values.single()
             assertEquals("heart_rate", pulse.metric)
@@ -57,13 +60,29 @@ class FitRuntimeTest {
                 }
                 val key = TrainingKey(source, "1")
                 val stored = training.unpack(zip, stage).single()
-                training.storeOriginals(key, listOf(DecodedTrainingOriginal(stored, document)),
-                    FitTrainingDecoder().version, null)
+                val legacy = document.copy(
+                    end = TrainingTime(start, null, null), segments = emptyList(), activityClocks = emptyList())
+                training.storeOriginals(key, listOf(DecodedTrainingOriginal(stored, legacy)),
+                    "fit-file-parser/6.2.12+arete-fields/2", null)
                 val installed = checkNotNull(training.verifiedOriginal(stored.original))
                 assertEquals(storage.canonicalFile, installed.canonicalFile.parentFile)
                 assertArrayEquals(file.readBytes(), installed.readBytes())
                 assertEquals(OriginalStatus.AVAILABLE, training.localOriginalStatus(key))
                 assertTrue(stage.deleteRecursively())
+                assertArrayEquals(file.readBytes(), installed.readBytes())
+
+                val decoder = FitTrainingDecoder().version
+                assertTrue((key to stored.original) in training.staleOriginals(decoder))
+                graph.trainingSync.replayStale {}
+                assertTrue(training.staleOriginals(decoder).none { it.first == key })
+                val revisions = training.versions(key, history = true).filter { it.origin == TrainingOrigin.ORIGINAL }
+                val current = checkNotNull(revisions.single { it.metadata.current }.data)
+                assertEquals(Instant.parse("2026-12-13T17:28:53Z"), current.end?.instant)
+                assertEquals(offset, current.start?.offset)
+                assertEquals(start, current.segments.single { it.kind == "lap" }.messageTimestamp)
+                assertEquals(TrainingTimeBasis.ELAPSED_TIME, current.segments.single { it.kind == "session" }.endBasis)
+                assertEquals(document, current)
+                assertEquals(legacy, revisions.first { !it.metadata.current }.data)
                 assertArrayEquals(file.readBytes(), installed.readBytes())
             } finally {
                 stage.deleteRecursively()

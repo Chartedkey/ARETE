@@ -265,7 +265,18 @@ class RepositoryTest {
             assertEquals(TrainingStatus.PARTIAL, training.entries().single().processed)
             assertArrayEquals(a, training.verifiedOriginal(originals.first().original)?.readBytes())
             assertTrue(training.validateOriginals())
-            training.reprocess(key, "test/2", training.originals(key).associateWith { doc })
+            val first = originals[0].original
+            val second = originals[1].original
+            assertEquals(setOf(key to first, key to second), training.staleOriginals("test/2").toSet())
+            training.reprocess(key, "test/2", mapOf(first to doc))
+            assertEquals(TrainingStatus.PARTIAL, training.entries().single().processed)
+            try {
+                training.reprocess(key, "test/2", listOf(second)) { throw kotlinx.coroutines.CancellationException() }
+                fail("Interrupted decoding must not commit a new revision")
+            } catch (_: kotlinx.coroutines.CancellationException) { }
+            assertEquals(listOf(key to second), training.staleOriginals("test/2"))
+            training.reprocess(key, "test/2", mapOf(second to doc))
+            assertTrue(training.staleOriginals("test/2").isEmpty())
             assertEquals(TrainingStatus.AVAILABLE, training.entries().single().processed)
             assertEquals(4, training.versions(key, history = true).count { it.origin == TrainingOrigin.ORIGINAL })
 
