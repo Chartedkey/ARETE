@@ -105,7 +105,7 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
                             Panel {
                                 Text(activityLabel(entry.type), style = MaterialTheme.typography.titleMedium)
                                 Text(entry.source.label)
-                                Text("Оригинал · ${trainingStatus(entry.original)}")
+                                Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
                                 TextButton(onClick = { selectedRecord = entry.key.externalId; recordSource = entry.key.source.value }) {
                                     Text("Открыть тренировку")
                                 }
@@ -119,58 +119,156 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
 }
 
 private fun LazyListScope.trainingDetails(entry: TrainingEntry, model: ResearchScreenModel, connection: Connection?) {
-    item {
+    item { TrainingDetails(entry, model, connection) }
+}
+
+@Composable
+private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, connection: Connection?) {
+    val busy = model.state.busy
+    val versions by produceState<Result<List<TrainingVersion>>?>(null, entry.key, busy) {
+        value = trainingRead { model.trainingVersions(entry.key) }
+    }
+    val local by produceState<Result<OriginalStatus?>?>(null, entry.key, busy) {
+        value = trainingRead { model.trainingLocalOriginal(entry.key) }
+    }
+    val fileStatus = local?.getOrNull()
+    val needsRepair = fileStatus == OriginalStatus.MISSING || fileStatus == OriginalStatus.CORRUPT
+    var showHistory by rememberSaveable(entry.key) { mutableStateOf(false) }
+    var selectedFit by remember(entry.key) { mutableStateOf<TrainingRevisionRef?>(null) }
+    val current = versions?.getOrNull().orEmpty()
+    val zone = ZoneId.systemDefault()
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Panel {
             Text(entry.source.label)
             Text("Сводка · ${trainingStatus(entry.summary)}")
             Text("Подробности · ${trainingStatus(entry.detail)}")
-            Text("Оригинал · ${trainingStatus(entry.original)}")
+            Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
+            Text("Актуальные файлы FIT · " + when (fileStatus) {
+                OriginalStatus.AVAILABLE -> "целостность подтверждена"
+                OriginalStatus.MISSING -> "один или несколько файлов отсутствуют"
+                OriginalStatus.CORRUPT -> "один или несколько файлов повреждены"
+                null -> when {
+                    local == null -> "проверка"
+                    local?.isFailure == true -> "не удалось проверить"
+                    else -> "нет локальных файлов"
+                }
+            })
             Text("Обработка оригинала · ${trainingStatus(entry.processed)}")
             if (connection != null) {
-                TextButton(onClick = { model.retryTraining(connection, entry.key, false) }, enabled = !model.state.busy) {
-                    Text("Повторить запрос")
+                TextButton(onClick = { model.retryTraining(connection, entry.key, false) }, enabled = !busy) {
+                    Text(if (needsRepair) "Восстановить FIT через синхронизацию" else "Повторить запрос")
                 }
-                TextButton(onClick = { model.retryTraining(connection, entry.key, true) }, enabled = !model.state.busy) {
+                if (!needsRepair) TextButton(onClick = { model.retryTraining(connection, entry.key, true) }, enabled = !busy) {
                     Text("Загрузить FIT заново")
                 }
+            } else if (needsRepair) {
+                Text("Для восстановления FIT подключите Garmin.")
             }
-            if (entry.processed != TrainingStatus.PENDING) {
-                TextButton(onClick = { model.replayTraining(entry.key) }, enabled = !model.state.busy) {
+            if (fileStatus == OriginalStatus.AVAILABLE) {
+                TextButton(onClick = { model.replayTraining(entry.key) }, enabled = !busy) {
                     Text("Обработать локальные оригиналы")
                 }
             }
+            if (current.any { it.metadata.current && it.metadata.cleanedOriginalDigest != null }) {
+                TextButton(onClick = { model.replayTrainingJson(entry.key) }, enabled = !busy) {
+                    Text("Повторно нормализовать ответы Garmin")
+                }
+            }
+            TextButton(onClick = { showHistory = !showHistory }) {
+                Text(if (showHistory) "К актуальным данным" else "История ревизий")
+            }
         }
-    }
-    item {
-        val versions by produceState<Result<List<TrainingVersion>>?>(null, entry.key, model.state.busy) {
-            value = trainingRead { model.trainingVersions(entry.key) }
-        }
-        val zone = ZoneId.systemDefault()
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (showHistory) {
+            TrainingHistory(entry.key, model, zone)
+        } else {
             if (versions == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (versions?.isFailure == true) Text("Не удалось прочитать подробности.")
-            for (version in versions?.getOrNull().orEmpty()) {
-                key(version.origin, version.original?.digest) { TrainingDocumentCard(version, zone) }
+            for (version in current) {
+                val ref = version.metadata.ref
+                key(ref) {
+                    val expanded = selectedFit == ref
+                    if (expanded) {
+                        val loaded by produceState<Result<TrainingVersion?>?>(null, ref, busy) {
+                            value = trainingRead { model.trainingRevision(entry.key, ref) }
+                        }
+                        TrainingDocumentCard(loaded?.getOrNull() ?: version, zone, fallback = !version.metadata.current,
+                            loading = loaded == null, toggle = { selectedFit = null })
+                    } else {
+                        TrainingDocumentCard(version, zone, fallback = !version.metadata.current,
+                            toggle = if (version.original != null && version.metadata.hasData) ({ selectedFit = ref }) else null)
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId) {
+private fun TrainingHistory(trainingKey: TrainingKey, model: ResearchScreenModel, zone: ZoneId) {
+    val busy = model.state.busy
+    val versions by produceState<Result<List<TrainingRevision>>?>(null, trainingKey, busy) {
+        value = trainingRead { model.trainingRevisionHistory(trainingKey) }
+    }
+    var page by remember { mutableIntStateOf(0) }
+    var selected by remember { mutableStateOf<TrainingRevisionRef?>(null) }
+    val metadata = versions?.getOrNull().orEmpty()
     Panel {
-        Text(when (version.origin) {
-            TrainingOrigin.PROVIDER_SUMMARY -> "Сводка Garmin Connect"
-            TrainingOrigin.PROVIDER_DETAIL -> "Подробности Garmin Connect"
-            TrainingOrigin.ORIGINAL -> "Оригинал FIT"
-        }, style = MaterialTheme.typography.titleMedium)
+        Text("История ревизий", style = MaterialTheme.typography.titleMedium)
+        if (versions == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (versions?.isFailure == true) Text("Не удалось прочитать историю ревизий.")
+        if (metadata.isNotEmpty()) {
+            val visiblePage = minOf(page, (metadata.size - 1) / 12)
+            TrainingPage(visiblePage, metadata.size) { page = it }
+            for (item in metadata.drop(visiblePage * 12).take(12)) {
+                val status = if (item.current) " · актуальная" else ""
+                TextButton(onClick = { selected = item.ref }) {
+                    Text("${trainingOriginLabel(item.ref.origin)} · ревизия ${item.ref.revision}$status")
+                }
+                Text("${utcTime(item.recordedAt)} UTC", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+    selected?.let { ref ->
+        val selectedVersion by produceState<Result<TrainingVersion?>?>(null, trainingKey, ref, busy) {
+            value = trainingRead { model.trainingRevision(trainingKey, ref) }
+        }
+        val version = selectedVersion?.getOrNull()
+        if (version != null) key(ref) { TrainingDocumentCard(version, zone) }
+        else if (selectedVersion != null) Text("Не удалось прочитать ревизию.")
+    }
+}
+
+private fun trainingOriginLabel(origin: TrainingOrigin) = when (origin) {
+    TrainingOrigin.PROVIDER_SUMMARY -> "Сводка Garmin Connect"
+    TrainingOrigin.PROVIDER_DETAIL -> "Подробности Garmin Connect"
+    TrainingOrigin.ORIGINAL -> "Оригинал FIT"
+}
+
+@Composable
+private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallback: Boolean = false,
+                                 loading: Boolean = false, toggle: (() -> Unit)? = null) {
+    Panel {
+        Text(trainingOriginLabel(version.origin), style = MaterialTheme.typography.titleMedium)
+        Text(when {
+            fallback -> "Последний успешный результат предыдущей ревизии"
+            version.metadata.current && version.original != null -> "Актуальный оригинал"
+            version.metadata.current -> "Актуальная ревизия"
+            else -> "Предыдущая ревизия"
+        } + " · ${version.revision}", style = MaterialTheme.typography.labelMedium)
+        version.metadata.cleanedOriginalDigest?.let {
+            Text("Очищенный ответ Garmin · SHA‑256 ${it.take(12)}…", style = MaterialTheme.typography.bodySmall)
+        }
         version.original?.let {
             val size = if (it.size < 1024L) "${it.size} байт" else "${it.size / 1024} КиБ"
             Text("$size · SHA‑256 ${it.digest.take(12)}…", style = MaterialTheme.typography.bodySmall)
         }
         val document = version.data
+        if (toggle != null) {
+            TextButton(onClick = toggle) { Text(if (document == null) "Открыть измерения FIT" else "Свернуть измерения") }
+        }
         if (document == null) {
-            Text("Нет доступного результата декодирования")
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else if (!version.metadata.hasData) Text("Нет доступного результата декодирования")
         } else {
             document.fileCreatorModelCode?.let { Text("Код модели создателя файла · $it") }
             document.start?.let { TrainingTimeText("Начало", it) }

@@ -48,6 +48,31 @@ class FitTrainingDecoderTest {
         assertEquals(1, segments.count { it.kind == "rest" })
     }
 
+    @Test fun compressedTimestampRolloverAndCadenceFollowProfileWithoutGuessingUnknownFields() {
+        val fit = SyntheticFit()
+        fit.define(0, 0, Field(0, 1, 2))
+        fit.write(0, 4L to 1)
+        val fields = arrayOf(Field(4, 1, 2), Field(53, 1, 2), Field(39, 2, 132), Field(83, 2, 132), Field(250, 1, 2))
+        fit.define(1, 20, Field(253, 4, 134), *fields)
+        fit.write(1, (START + 31) to 4, 88L to 1, 64L to 1, 725L to 2, 815L to 2, 199L to 1)
+        fit.define(2, 20, *fields)
+        fit.compressed(2, START + 33, 89L to 1, 255L to 1, 65535L to 2, 900L to 2, 200L to 1)
+        fit.compressed(1, START + 37, 90L to 1, 255L to 1, 65535L to 2, 910L to 2, 201L to 1)
+        val file = folder.newFile("protocol-02.fit").apply { writeBytes(fit.build(0x02)) }
+        val points = checkNotNull(FitTrainingDecoder().decode(file)).points
+        assertEquals(listOf(START + 31, START + 33, START + 37), points.map { it.time.epochSecond - 631065600 })
+        val first = points.first().values.associateBy { it.metric }
+        assertEquals(setOf("cadence", "cadence_fraction", "vertical_oscillation", "vertical_ratio"), first.keys)
+        assertEquals("rpm", first.getValue("cadence").unit)
+        assertEquals(88.0, first.getValue("cadence").value, 0.0)
+        assertEquals(0.5, first.getValue("cadence_fraction").value, 0.0)
+        assertEquals(72.5, first.getValue("vertical_oscillation").value, 0.0)
+        assertEquals(8.15, first.getValue("vertical_ratio").value, 0.0)
+        assertEquals(setOf("cadence", "vertical_ratio"), points.last().values.map { it.metric }.toSet())
+        file.writeBytes(fit.build(0x30))
+        assertNull(FitTrainingDecoder().decode(file))
+    }
+
     @Test fun checksumAndTruncationRejectFileAndLeaveOriginalUntouched() {
         val file = fixture()
         val before = file.readBytes()
@@ -108,9 +133,14 @@ class FitTrainingDecoderTest {
             for ((value, size) in fields) data.little(value, size)
         }
 
-        fun build(): ByteArray = ByteArrayOutputStream().apply {
+        fun compressed(local: Int, timestamp: Long, vararg fields: Pair<Long, Int>) {
+            data.write(0x80 or (local shl 5) or (timestamp.toInt() and 31))
+            for ((value, size) in fields) data.little(value, size)
+        }
+
+        fun build(protocol: Int = 0x20): ByteArray = ByteArrayOutputStream().apply {
             write(12)
-            write(0x20)
+            write(protocol)
             little(2100, 2)
             little(data.size().toLong(), 4)
             write(".FIT".encodeToByteArray())

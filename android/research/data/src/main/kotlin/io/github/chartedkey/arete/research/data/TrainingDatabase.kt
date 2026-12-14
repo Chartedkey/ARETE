@@ -16,11 +16,18 @@ internal data class TrainingRow(
     val etag: String?, val checkedDetail: Long?, val activeOriginals: String?, val enrichedGeneration: String?,
 )
 
+@Entity(tableName = "training_json")
+internal data class TrainingJsonRow(@PrimaryKey val digest: String, val mediaType: String, val size: Int)
+
 @Entity(tableName = "training_revision", primaryKeys = ["source", "externalId", "stream", "part", "revision"],
-    foreignKeys = [ForeignKey(TrainingRow::class, ["source", "externalId"], ["source", "externalId"])])
+    foreignKeys = [
+        ForeignKey(TrainingRow::class, ["source", "externalId"], ["source", "externalId"]),
+        ForeignKey(TrainingJsonRow::class, ["digest"], ["cleanedDigest"]),
+    ], indices = [Index("cleanedDigest")])
 internal data class TrainingRevisionRow(
     val source: String, val externalId: String, val stream: String, val part: String, val revision: Long,
     val fingerprint: String, val originalSize: Long?, val mediaType: String?, val decoder: String?, val recordedAt: String,
+    val cleanedDigest: String?,
 )
 
 @Entity(tableName = "training_chunk", primaryKeys = ["source", "externalId", "stream", "part", "revision", "ordinal"],
@@ -59,6 +66,14 @@ internal interface TrainingDao {
     @Query("""SELECT json FROM training_chunk WHERE source = :source AND externalId = :id AND stream = :stream
         AND part = :part AND revision = :revision ORDER BY ordinal""")
     suspend fun chunks(source: String, id: String, stream: String, part: String, revision: Long): List<String>
+    @Query("""SELECT * FROM training_revision WHERE source = :source AND externalId = :id
+        AND stream = :stream AND part = :part AND revision = :revision""")
+    suspend fun revision(source: String, id: String, stream: String, part: String, revision: Long): TrainingRevisionRow?
+    @Query("SELECT * FROM training_json WHERE digest = :digest")
+    suspend fun json(digest: String): TrainingJsonRow?
+    @Query("SELECT digest FROM training_json")
+    suspend fun jsonDigests(): List<String>
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insert(original: TrainingJsonRow)
     @Query("SELECT DISTINCT part FROM training_revision WHERE originalSize IS NOT NULL")
     suspend fun referencedFiles(): List<String>
     @Insert suspend fun insert(revision: TrainingRevisionRow)
@@ -89,4 +104,10 @@ internal fun createTrainingTables(db: SupportSQLiteDatabase) {
         source TEXT NOT NULL PRIMARY KEY, first TEXT NOT NULL, last TEXT NOT NULL, generation TEXT NOT NULL,
         offset INTEGER NOT NULL, pageHash TEXT, complete INTEGER NOT NULL, retryAt TEXT, settled INTEGER NOT NULL,
         FOREIGN KEY(source) REFERENCES sources(id) ON UPDATE NO ACTION ON DELETE NO ACTION)""")
+}
+
+internal fun addTrainingJson(db: SupportSQLiteDatabase) {
+    db.execSQL("CREATE TABLE IF NOT EXISTS training_json (digest TEXT NOT NULL PRIMARY KEY, mediaType TEXT NOT NULL, size INTEGER NOT NULL)")
+    db.execSQL("ALTER TABLE training_revision ADD COLUMN cleanedDigest TEXT REFERENCES training_json(digest) ON UPDATE NO ACTION ON DELETE NO ACTION")
+    db.execSQL("CREATE INDEX IF NOT EXISTS index_training_revision_cleanedDigest ON training_revision(cleanedDigest)")
 }

@@ -1,13 +1,17 @@
 package io.github.chartedkey.arete.research.connectors.fit
 
 import io.github.chartedkey.arete.research.core.*
+import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONException
+import org.mozilla.javascript.BaseFunction
 import org.mozilla.javascript.Context
 import org.mozilla.javascript.ContextFactory
 import org.mozilla.javascript.Function
 import org.mozilla.javascript.RhinoException
+import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
+import org.mozilla.javascript.Undefined
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
@@ -18,7 +22,7 @@ import java.util.concurrent.TimeUnit
 
 /** Offline, interpreted JavaScript with no host objects, classes, network, or filesystem exposed to the reader. */
 class FitTrainingDecoder {
-    val version = "fit-file-parser/6.2.12+arete-fields/1"
+    val version = "fit-file-parser/6.2.12+arete-fields/2"
     private val source by lazy {
         "var exports = {};\n" + resource("fit-file-parser-6.2.12.js") + "\n" + resource("fields.js")
     }
@@ -34,14 +38,28 @@ class FitTrainingDecoder {
                 if (it.read() != -1) return null
             }
             val stopAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(25)
+            val points = ArrayList<TrainingPoint>()
+            val names = HashMap<String, String>()
             val output = Budget(stopAt).call { context ->
                 val scope = context.initSafeStandardObjects()
                 context.evaluateString(scope, source, "research-fit", 1, null)
                 val project = ScriptableObject.getProperty(scope, "projectFit") as Function
-                project.call(context, scope, scope, arrayOf(Base64.getEncoder().encodeToString(bytes), bytes.size))
+                // Receive bounded batches rather than materializing an entire activity in Rhino and JSON twice.
+                val emit = object : BaseFunction(scope, ScriptableObject.getFunctionPrototype(scope)) {
+                    override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any>): Any {
+                        val batch = JSONArray(Context.toString(args.single()))
+                        for (i in 0 until batch.length()) {
+                            val row = batch.getJSONObject(i)
+                            val time = checkNotNull(row.instant("time"))
+                            points.add(TrainingPoint(time, row.values(names)))
+                        }
+                        return Undefined.instance
+                    }
+                }
+                project.call(context, scope, scope, arrayOf(Base64.getEncoder().encodeToString(bytes), bytes.size, emit))
                     .let(Context::toString)
             }
-            normalize(JSONObject(output))
+            normalize(JSONObject(output), points)
         } catch (_: RhinoException) {
             null
         } catch (_: DecodeBudgetExceeded) {
@@ -74,7 +92,7 @@ class FitTrainingDecoder {
     private companion object { const val MAX_INPUT = 8 * 1024 * 1024 }
 }
 
-private fun normalize(json: JSONObject): TrainingDocument {
+private fun normalize(json: JSONObject, points: List<TrainingPoint>): TrainingDocument {
     val sessions = json.objects("sessions")
     val start = sessions.mapNotNull { it.instant("start") }.minOrNull()
     val end = sessions.mapNotNull { it.instant("end") }.maxOrNull()
@@ -105,7 +123,7 @@ private fun normalize(json: JSONObject): TrainingDocument {
         start = start?.let { TrainingTime(it, null, null) },
         end = end?.let { TrainingTime(it, offset?.let { zone -> it.atOffset(zone).toLocalDateTime() }, offset) },
         values = sessions.singleOrNull()?.values().orEmpty(),
-        points = json.objects("records").mapNotNull { row -> row.instant("time")?.let { TrainingPoint(it, row.values()) } },
+        points = points,
         segments = sessionSegments + laps + sets + events,
         fileCreatorModelCode = creator,
     )
@@ -122,7 +140,7 @@ private fun JSONObject.ints(key: String): List<Int?> = optJSONArray(key).let { v
     if (values == null) emptyList() else (0 until values.length()).map { (values.opt(it) as? Number)?.toInt() }
 }
 
-private fun JSONObject.values(): List<TrainingValue> {
+private fun JSONObject.values(names: MutableMap<String, String> = HashMap()): List<TrainingValue> {
     val metrics = optJSONObject("metrics") ?: return emptyList()
     return metrics.keys().asSequence().mapNotNull { id ->
         val pair = metrics.getJSONArray(id)
@@ -132,6 +150,7 @@ private fun JSONObject.values(): List<TrainingValue> {
             "training_effect_aerobic", "training_effect_anaerobic", "training_load", "energy" -> TrainingMethod.DEVICE_ESTIMATE
             else -> TrainingMethod.RECORDED
         }
-        TrainingValue(id, value, pair.getString(1), method)
+        val unit = pair.getString(1)
+        TrainingValue(names.getOrPut(id) { id }, value, names.getOrPut(unit) { unit }, method)
     }.toList()
 }

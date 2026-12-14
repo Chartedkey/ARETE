@@ -116,7 +116,7 @@ jobs:
           adb install -r data/build/outputs/apk/androidTest/debug/data-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.data.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-data-tests.log"
-          grep -F 'OK (12 tests)' "$RUNNER_TEMP/arete-data-tests.log"
+          grep -F 'OK (14 tests)' "$RUNNER_TEMP/arete-data-tests.log"
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"

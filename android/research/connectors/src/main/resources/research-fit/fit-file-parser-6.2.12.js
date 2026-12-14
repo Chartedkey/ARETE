@@ -208,7 +208,9 @@ function readFitMessages(input, options = {}) {
     }
     let dataEnd = headerSize + view.getUint32(4, true);
     let protocolMajorVersion = bytes[1] >>> 4;
-    if ((protocolMajorVersion !== 1 && protocolMajorVersion !== 2)
+    // ARETE: two official Garmin Python SDK fixtures identify protocol 2 with byte 0x02.
+    // Accept that encoding specifically and retain the header, file CRC and structural checks.
+    if ((protocolMajorVersion !== 1 && protocolMajorVersion !== 2 && bytes[1] !== 0x02)
         || bytes[8] !== 0x2E
         || bytes[9] !== 0x46
         || bytes[10] !== 0x49
@@ -326,12 +328,11 @@ function readFitMessages(input, options = {}) {
         let timestamp;
         let compressedTimestamp;
         if (compressed) {
-            let timestampField = definition.fields[0];
-            if (!timestampField
-                || timestampField.fieldNumber !== 253
-                || timestampField.baseType !== 0x86
-                || timestampField.size !== 4
-                || lastTimestamp === undefined) {
+            // The official Java SDK reads compressed definitions without a timestamp field.
+            // Retain compatibility with definitions declaring it first but omitting it from the payload.
+            let timestampField = definition.fields.find(field => field.fieldNumber === 253);
+            if (lastTimestamp === undefined || (timestampField && (timestampField !== definition.fields[0]
+                || timestampField.baseType !== 0x86 || timestampField.size !== 4))) {
                 throw new FitMessageReaderError('invalid_structure');
             }
             timestamp = Math.floor(lastTimestamp / 32) * 32 + (recordHeader & 31);

@@ -48,18 +48,32 @@ data class TrainingDocument(
     val fileCreatorModelCode: String? = null,
 )
 
-data class TrainingSummary(val id: String, val data: TrainingDocument)
+data class TrainingProviderRecord(val data: TrainingDocument, val original: Original, val normalizer: String)
+
+data class TrainingSummary(val id: String, val data: TrainingDocument, val sourceRecord: TrainingProviderRecord? = null)
 
 data class TrainingOriginal(val digest: String, val size: Long, val mediaType: String)
 
-data class TrainingVersion(
-    val origin: TrainingOrigin,
-    val revision: Long,
+data class TrainingRevisionRef(val origin: TrainingOrigin, val part: String, val revision: Long)
+
+data class TrainingRevision(
+    val ref: TrainingRevisionRef,
     val original: TrainingOriginal?,
     val decoder: String?,
     val recordedAt: Instant,
-    val data: TrainingDocument?,
+    val hasData: Boolean,
+    val cleanedOriginalDigest: String?,
+    val current: Boolean,
 )
+
+data class TrainingVersion(
+    val metadata: TrainingRevision,
+    val data: TrainingDocument?,
+) {
+    val origin get() = metadata.ref.origin
+    val revision get() = metadata.ref.revision
+    val original get() = metadata.original
+}
 
 data class TrainingEntry(
     val key: TrainingKey,

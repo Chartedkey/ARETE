@@ -96,7 +96,7 @@ class GarminAdapter internal constructor(
         }
     }
 
-    suspend fun trainingDetail(connection: Connection, id: String): GarminTrainingResult<TrainingDocument> =
+    suspend fun trainingDetail(connection: Connection, id: String): GarminTrainingResult<TrainingProviderRecord> =
         trainingRequest(connection) {
             requireActivityId(id)
             get("/activity-service/activity/$id").trainingResult { it.parseActivityDetail(id) }

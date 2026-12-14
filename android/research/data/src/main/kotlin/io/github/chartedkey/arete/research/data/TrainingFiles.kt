@@ -1,5 +1,6 @@
 package io.github.chartedkey.arete.research.data
 
+import io.github.chartedkey.arete.research.core.OriginalStatus
 import io.github.chartedkey.arete.research.core.TrainingOriginal
 import java.io.DataInputStream
 import java.io.File
@@ -73,9 +74,18 @@ internal class TrainingFiles(private val directory: File) {
         Files.move(staged.toPath(), target.toPath(), ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
     }
 
-    fun verified(original: TrainingOriginal): File? = file(original.digest).takeIf {
-        it.isFile && it.length() == original.size && digest(it) == original.digest
+    fun inspect(original: TrainingOriginal): OriginalStatus {
+        if (!digestPattern.matches(original.digest)) return OriginalStatus.CORRUPT
+        val target = file(original.digest)
+        return when {
+            !target.isFile -> OriginalStatus.MISSING
+            target.length() != original.size || digest(target) != original.digest -> OriginalStatus.CORRUPT
+            else -> OriginalStatus.AVAILABLE
+        }
     }
+
+    fun verified(original: TrainingOriginal): File? =
+        if (inspect(original) == OriginalStatus.AVAILABLE) file(original.digest) else null
 
     fun valid(digest: String): Boolean = digestPattern.matches(digest) && digest(file(digest)) == digest
 

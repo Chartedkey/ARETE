@@ -43,7 +43,7 @@ class GarminTrainingTest {
         assertEquals(1234.5, data.values.single().value, 0.0)
         assertEquals("m", data.values.single().unit)
         assertTrue((adapter.trainingPage(connection, day, day.plusDays(1), 100) as GarminTrainingResult.Data).value.isEmpty())
-        val detail = (adapter.trainingDetail(connection, "123") as GarminTrainingResult.Data).value
+        val detail = (adapter.trainingDetail(connection, "123") as GarminTrainingResult.Data).value.data
         assertEquals(TrainingMethod.USER_REPORTED, detail.values.single { it.metric == "rpe" }.method)
         assertEquals(TrainingMethod.DEVICE_ESTIMATE, detail.values.single { it.metric == "training_load" }.method)
         assertTrue(detail.values.none { it.metric == "distance" })
@@ -52,6 +52,41 @@ class GarminTrainingTest {
             "/activitylist-service/activities/search/activities?start=100&limit=100&startDate=2026-12-13&endDate=2026-12-14",
             "/activity-service/activity/123",
         ), paths)
+    }
+
+    @Test fun cleanedJsonRetainsDocumentedSportFieldsAndReplaysWithoutIdentifiers() {
+        val secret = "private_personal_secret"
+        val response = GarminResponse(200, """
+            [{"activityId":123,"activityName":"private training","ownerId":456,"ownerDisplayName":"private display name",
+              "activityType":{"typeKey":"running","parentTypeId":90},
+              "startTimeGMT":"2026-12-13 22:30:01","startLatitude":55.3,"avgPower":201,
+              "averageRunningCadenceInStepsPerMinute":165.5,"arbitraryMetric":912,
+              "summarizedExerciseSets":[{"category":"PRIVATE_TEXT","sets":2,"reps":5,"volume":100000,"token":"$secret"}],
+              "password":"$secret"}]
+        """.trimIndent(), sensitiveValues = listOf(secret))
+        val row = response.parseActivityPage().single()
+        val record = checkNotNull(row.sourceRecord)
+        val cleaned = record.original.bytes.decodeToString()
+        val payload = org.json.JSONObject(cleaned).getJSONObject("response")
+        assertEquals(165.5, payload.getDouble("averageRunningCadenceInStepsPerMinute"), 0.0)
+        assertEquals(2, payload.getJSONArray("summarizedExerciseSets").getJSONObject(0).getInt("sets"))
+        assertEquals(201.0, record.data.values.single { it.metric == "power_avg" }.value, 0.0)
+        for (excluded in listOf("private training", "private display name", "ownerId", "activityId", "parentTypeId", "Latitude",
+            "arbitraryMetric", "PRIVATE_TEXT", "token", secret)) {
+            assertFalse("Unexpected content in cleaned original: $excluded", cleaned.contains(excluded))
+        }
+        assertEquals(record.data, replayGarminTrainingOriginal(record.original, TrainingOrigin.PROVIDER_SUMMARY).data)
+
+        val detail = GarminResponse(200, """
+            {"activityId":123,"description":"personal comment","summaryDTO":{"trainingEffect":3.5,"minHR":87},
+             "splitSummaries":[{"splitType":"INTERVAL_ACTIVE","distance":500,"startLongitude":12,"actorId":321}]}
+        """.trimIndent()).parseActivityDetail("123")
+        val detailClean = org.json.JSONObject(detail.original.bytes.decodeToString()).getJSONObject("response")
+        assertEquals(87, detailClean.getJSONObject("summaryDTO").getInt("minHR"))
+        val split = detailClean.getJSONArray("splitSummaries").getJSONObject(0)
+        assertEquals(setOf("distance", "splitType"), split.keys().asSequence().toSet())
+        assertEquals(3.5, detail.data.values.single { it.metric == "training_effect_aerobic" }.value, 0.0)
+        assertEquals(detail.data, replayGarminTrainingOriginal(detail.original, TrainingOrigin.PROVIDER_DETAIL).data)
     }
 
     @Test fun fileRefreshesOnceOn401AndReportsRetryAfterIndependently() = runBlocking {

@@ -246,7 +246,10 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
     private var trainingJob: Job? = null
 
     suspend fun trainingEntries() = graph.training.entries()
-    suspend fun trainingVersions(key: TrainingKey) = graph.training.versions(key)
+    suspend fun trainingVersions(key: TrainingKey) = graph.training.versions(key, includeFitData = false)
+    suspend fun trainingLocalOriginal(key: TrainingKey) = graph.training.localOriginalStatus(key)
+    suspend fun trainingRevisionHistory(key: TrainingKey) = graph.training.revisionHistory(key)
+    suspend fun trainingRevision(key: TrainingKey, ref: TrainingRevisionRef) = graph.training.readRevision(key, ref)
 
     fun collectTraining(connection: Connection, first: LocalDate, last: LocalDate) = trainingOperation {
         graph.trainingSync.collect(connection, first, last) { trainingProgress = it }
@@ -257,6 +260,8 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
     }
 
     fun replayTraining(key: TrainingKey) = trainingOperation { graph.trainingSync.replay(key) }
+
+    fun replayTrainingJson(key: TrainingKey) = trainingOperation { graph.trainingSync.replayProvider(key) }
 
     fun cancelTraining() { trainingJob?.cancel() }
 

@@ -1,6 +1,6 @@
 // The binary definitions, compressed timestamps, field boundaries and CRC are handled by readFitMessages.
 // These tables map documented standard profile fields. Developer fields stay in the original file.
-function projectFit(base64, byteCount) {
+function projectFit(base64, byteCount, emitRecords) {
     let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = new Uint8Array(byteCount);
     for (let i = 0, j = 0; j < byteCount; i += 4) {
@@ -13,7 +13,13 @@ function projectFit(base64, byteCount) {
         if (j < byteCount) bytes[j++] = (c << 6) | d;
     }
 
-    let output = { records: [], sessions: [], laps: [], events: [], sets: [] };
+    let output = { sessions: [], laps: [], events: [], sets: [] };
+    let records = [];
+    let recordCount = 0;
+    function flushRecords() {
+        if (records.length !== 0) emitRecords(JSON.stringify(records));
+        records = [];
+    }
     let seconds = 1000;
     let degrees = 180 / 2147483648;
 
@@ -55,20 +61,37 @@ function projectFit(base64, byteCount) {
     ];
 
     function value(field, type, little, index) {
-        if (!field || field.baseType !== type) return undefined;
+        if (!field) return undefined;
+        // The SDK uses enum, uint8 and byte interchangeably for some one-byte fields, including file_id.type.
+        let byteLike = [0, 2, 13];
+        if (field.baseType !== type && !(byteLike.includes(type) && byteLike.includes(field.baseType))) return undefined;
         let chunk = field.bytes;
         let width = type === 132 ? 2 : type === 133 || type === 134 ? 4 : 1;
-        if (chunk.length < (index + 1) * width) return undefined;
-        // A fresh view avoids Rhino losing the backing offset in a nested subarray.
-        let scalar = new Uint8Array(width);
-        let rawView = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        for (let i = 0; i < width; i++) scalar[i] = rawView.getUint8(index * width + i);
-        if (type !== 133 && type !== 1) {
-            return exports.readFitUnsignedField({baseType: type, size: width, bytes: scalar}, type, width, little);
+        if (chunk.byteLength < (index + 1) * width) return undefined;
+        let view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        let at = index * width;
+        switch (type) {
+            case 1: {
+                let value = view.getInt8(at);
+                return value === 127 ? undefined : value;
+            }
+            case 132: {
+                let value = view.getUint16(at, little);
+                return value === 0xFFFF ? undefined : value;
+            }
+            case 133: {
+                let value = view.getInt32(at, little);
+                return value === 0x7FFFFFFF ? undefined : value;
+            }
+            case 134: {
+                let value = view.getUint32(at, little);
+                return value === 0xFFFFFFFF ? undefined : value;
+            }
+            default: {
+                let value = view.getUint8(at);
+                return value === 0xFF ? undefined : value;
+            }
         }
-        let view = new DataView(scalar.buffer);
-        let signed = type === 1 ? view.getInt8(0) : view.getInt32(0, little);
-        return signed === (type === 1 ? 127 : 2147483647) ? undefined : signed;
     }
 
     function timestamp(raw) {
@@ -116,7 +139,11 @@ function projectFit(base64, byteCount) {
                 output.laps.push({ start: timestamp(get(2, 134)), end, metrics: measures(lap) });
                 break;
             case 20:
-                if (end !== null) output.records.push({ time: end, metrics: measures(recorded) });
+                if (end !== null) {
+                    if (++recordCount > 80000) throw new Error("Training field limit");
+                    records.push({ time: end, metrics: measures(recorded) });
+                    if (records.length === 256) flushRecords();
+                }
                 break;
             case 21:
                 if (end !== null && get(0, 0) === 0) output.events.push({ end, code: get(1, 0) });
@@ -134,12 +161,13 @@ function projectFit(base64, byteCount) {
                     code: get(5, 2), metrics: measures(set), categories: collection(7), subtypes: collection(8) });
                 break;
         }
-        if (output.records.length > 80000 || output.sessions.length + output.laps.length +
+        if (output.sessions.length + output.laps.length +
             output.sets.length + output.events.length > 12000) throw new Error("Training field limit");
     }
     exports.readFitMessages(bytes, {
         messageNumbers: [0, 18, 19, 20, 21, 34, 225], maxInputBytes: 8 * 1024 * 1024, onMessage: consume
     });
     if (!output.activityFile && output.sessions.length === 0) throw new Error("Not an activity");
+    flushRecords();
     return JSON.stringify(output);
 }

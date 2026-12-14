@@ -292,6 +292,133 @@ class RepositoryTest {
         Unit
     }
 
+    @Test fun fitStorageIntegrityRejects304AndPreservesEarlierDecodedRevisions() = runBlocking {
+        register(source, synthetic = false)
+        val payload = File(directory, "workouts")
+        val training = repo.training(payload)
+        val day = checkNotNull(interval.localDate)
+        val key = TrainingKey(source, "55")
+        val summary = TrainingDocument("running", TrainingTime(epoch, null, null))
+        val checkpoint = training.begin(source, day, day)
+        training.savePage(checkpoint, listOf(TrainingSummary(key.externalId, summary)), 100)
+
+        suspend fun store(contents: ByteArray, result: TrainingDocument?): TrainingOriginal {
+            val stage = training.staging()
+            return try {
+                val download = File(stage, "download")
+                java.util.zip.ZipOutputStream(download.outputStream()).use {
+                    it.putNextEntry(java.util.zip.ZipEntry("synthetic.fit"))
+                    it.write(contents)
+                    it.closeEntry()
+                }
+                val original = training.unpack(download, stage).single()
+                training.storeOriginals(key, listOf(DecodedTrainingOriginal(original, result)), "fixture/1", "\"test\"")
+                original.original
+            } finally { stage.deleteRecursively() }
+        }
+
+        val good = ByteArray(16) { 0x11 }
+        val old = store(good, summary)
+        assertEquals(OriginalStatus.AVAILABLE, training.work(key)?.localOriginals)
+        assertTrue(training.confirmNotModified(key, "\"test\""))
+        assertFalse(training.confirmNotModified(key, null))
+        val oldFile = File(payload, old.digest)
+        assertTrue(oldFile.delete())
+        assertEquals(OriginalStatus.MISSING, training.work(key)?.localOriginals)
+        assertFalse(training.confirmNotModified(key, "\"test\""))
+        assertEquals(summary, training.versions(key).single { it.origin == TrainingOrigin.ORIGINAL }.data)
+
+        val recovered = store(good, summary)
+        assertEquals(old, recovered)
+        assertEquals(1, training.revisionHistory(key).count { it.ref.origin == TrainingOrigin.ORIGINAL })
+        // A same-length corruption must still fail SHA-256 verification.
+        oldFile.writeBytes(ByteArray(good.size) { 0x33 })
+        assertEquals(OriginalStatus.CORRUPT, training.work(key)?.localOriginals)
+        assertFalse(training.confirmNotModified(key, "\"test\""))
+        store(good, summary)
+
+        val replacement = store(ByteArray(good.size) { 0x22 }, null)
+        assertNotEquals(old.digest, replacement.digest)
+        assertEquals(TrainingStatus.INVALID, training.entries().single().processed)
+        val current = training.versions(key).filter { it.origin == TrainingOrigin.ORIGINAL }
+        assertEquals(replacement, current.single { it.metadata.current }.original)
+        val prior = current.single { !it.metadata.current }
+        assertEquals(summary, prior.data)
+        assertEquals(old, prior.original)
+        val history = training.revisionHistory(key)
+        assertEquals(2, history.count { it.ref.origin == TrainingOrigin.ORIGINAL })
+        assertEquals(summary, training.readRevision(key, prior.metadata.ref)?.data)
+        assertArrayEquals(good, training.verifiedOriginal(old)?.readBytes())
+        val interrupted = training.staging()
+        try {
+            val archive = File(interrupted, "download")
+            java.util.zip.ZipOutputStream(archive.outputStream()).use {
+                for (i in 0..1) {
+                    it.putNextEntry(java.util.zip.ZipEntry("$i.fit"))
+                    it.write(ByteArray(16) { (0x50 + i).toByte() })
+                    it.closeEntry()
+                }
+            }
+            val staged = training.unpack(archive, interrupted)
+            assertTrue(staged.last().file.delete())
+            try {
+                training.storeOriginals(key, staged.map { DecodedTrainingOriginal(it, summary) }, "fixture/1", null)
+                fail("Incomplete FIT bundle was committed")
+            } catch (_: TrainingFileException) { }
+            assertEquals(listOf(replacement), training.originals(key))
+            assertEquals(2, training.revisionHistory(key).count { it.ref.origin == TrainingOrigin.ORIGINAL })
+        } finally {
+            interrupted.deleteRecursively()
+        }
+        assertTrue(training.validateOriginals())
+    }
+
+    @Test fun trainingJsonDeduplicatesAndFailedTransactionsCannotPublishRevisions() = runBlocking {
+        register(source, synthetic = false)
+        val payload = File(directory, "training-json-test")
+        val training = repo.training(payload)
+        val day = checkNotNull(interval.localDate)
+        val summary = TrainingDocument("running", TrainingTime(epoch, null, null))
+        val original = Original("fixture", "application/vnd.arete.garmin.training+json",
+            """{"formatVersion":1,"normalizerVersion":1,"response":{"distance":100}}""".encodeToByteArray())
+        val record = TrainingProviderRecord(summary, original, "fixture/1")
+        val key = TrainingKey(source, "55")
+        val checkpoint = training.begin(source, day, day)
+        val bad = record.copy(data = summary.copy(type = "walking"))
+        try {
+            training.savePage(checkpoint, listOf(TrainingSummary("55", summary, record),
+                TrainingSummary("56", summary, bad)), 100)
+            fail("Invalid batch was committed")
+        } catch (_: IllegalArgumentException) { }
+        assertTrue(training.entries().isEmpty())
+        assertEquals(checkpoint, training.begin(source, day, day))
+
+        val finished = training.savePage(checkpoint, listOf(TrainingSummary("55", summary, record),
+            TrainingSummary("56", summary, record)), 100)
+        training.finish(finished)
+        val old = training.revisionHistory(key).single()
+        assertArrayEquals(original.bytes, training.providerOriginal(key, old.ref)?.bytes)
+        assertEquals(1, File(payload, "connect-json").listFiles()?.size)
+        val rewritten = record.copy(normalizer = "fixture/2")
+        assertTrue(training.reprocessProvider(key, old.ref, rewritten))
+        assertFalse(training.reprocessProvider(key, old.ref, record))
+        val history = training.revisionHistory(key)
+        assertEquals(2, history.size)
+        assertEquals(1, history.map { it.cleanedOriginalDigest }.distinct().size)
+        assertEquals(1, File(payload, "connect-json").listFiles()?.size)
+        assertTrue(training.validateOriginals())
+
+        val legacy = """{"schema":1,"type":"running","values":[{"metric":"distance","value":100,"unit":"m","method":"RECORDED"}],"points":[],"segments":[]}"""
+        val legacyDocument = TrainingDocumentCodec.decode(legacy.chunked(13))
+        assertEquals(100.0, legacyDocument.values.single().value, 0.0)
+        val large = legacyDocument.copy(points = (0 until 300).map {
+            TrainingPoint(epoch.plusSeconds(it.toLong()), legacyDocument.values)
+        })
+        val chunks = TrainingDocumentCodec.encode(large)
+        assertEquals(4, chunks.size)
+        assertEquals(large, TrainingDocumentCodec.decode(chunks))
+    }
+
     @Test fun migrationFromReleasedV4RetainsPhysiologyIncludingOriginalsCoverageAndCheckpoint() = runBlocking {
         val oldName = "research-v4-${UUID.randomUUID()}.db"
         val files = OriginalFiles(directory)
@@ -310,7 +437,8 @@ class RepositoryTest {
                 db.execSQL("INSERT INTO checkpoints VALUES ('old-source', 7, 'continue')")
                 db.execSQL("INSERT INTO daily_coverage VALUES ('old-source', '2026-10-25', 'hrv', 'AVAILABLE', 0)")
             }
-            migration.runMigrationsAndValidate(oldName, 5, true, ResearchDatabase.MIGRATION_4_5).close()
+            migration.runMigrationsAndValidate(oldName, 6, true,
+                ResearchDatabase.MIGRATION_4_5, ResearchDatabase.MIGRATION_5_6).close()
             val db = ResearchDatabase.open(context, oldName)
             try {
                 val updated = RoomResearchRepository(db, files)

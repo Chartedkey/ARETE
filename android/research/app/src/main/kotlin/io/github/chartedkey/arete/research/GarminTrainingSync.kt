@@ -83,19 +83,40 @@ internal class GarminTrainingSync(
     suspend fun replay(key: TrainingKey): String = garminSync.exclusive {
         val originals = training.originals(key)
         if (originals.isEmpty()) return@exclusive "Пока нет сохранённых оригиналов."
-        val decoded = originals.associateWith { original ->
-            training.verifiedOriginal(original)?.let { file -> decode(file) }
+        val result = updater.coordinatedWrite {
+            training.reprocess(key, decoder.version, originals) { original ->
+                training.verifiedOriginal(original)?.let { file -> decode(file) }
+            }
         }
-        updater.coordinatedWrite { training.reprocess(key, decoder.version, decoded) }
-        if (decoded.values.all { it != null }) "Оригиналы обработаны локально."
+        if (result == TrainingStatus.AVAILABLE) "Оригиналы обработаны локально."
         else "Часть оригиналов не удалось обработать. Предыдущие данные сохранены."
+    }
+
+    suspend fun replayProvider(key: TrainingKey): String = garminSync.exclusive {
+        val originals = training.revisionHistory(key).filter {
+            it.current && it.ref.origin != TrainingOrigin.ORIGINAL && it.cleanedOriginalDigest != null
+        }
+        if (originals.isEmpty()) return@exclusive "Нет сохранённых очищенных ответов Garmin."
+        var processed = 0
+        for (revision in originals) {
+            val original = training.providerOriginal(key, revision.ref) ?: continue
+            val record = try {
+                replayGarminTrainingOriginal(original, revision.ref.origin)
+            } catch (_: org.json.JSONException) {
+                continue
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            if (updater.coordinatedWrite { training.reprocessProvider(key, revision.ref, record) }) processed++
+        }
+        "Локально обработано ответов Garmin · $processed из ${originals.size}."
     }
 
     private suspend fun enrich(connection: Connection, key: TrainingKey, force: Boolean) {
         try {
             when (val detail = garmin.trainingDetail(connection, key.externalId)) {
                 is GarminTrainingResult.Data -> updater.coordinatedWrite {
-                    training.details(key, TrainingStatus.AVAILABLE, detail.value)
+                    training.details(key, TrainingStatus.AVAILABLE, detail.value.data, detail.value)
                 }
                 is GarminTrainingResult.Unavailable -> updater.coordinatedWrite {
                     training.details(key, detail.status, null)
@@ -111,21 +132,24 @@ internal class GarminTrainingSync(
             throw failure
         }
         val state = checkNotNull(training.work(key))
-        val changed = state.detailRevision != state.lastCheckedDetail && state.etag != null
-        if (!force && state.hasOriginals && !changed) return
+        val request = fitDownloadRequest(state, force) ?: return
         val stage = training.staging()
         try {
             val download = File(stage, "download")
-            when (val result = garmin.trainingFile(connection, key.externalId, download,
-                TRAINING_DOWNLOAD_LIMIT, state.etag.takeUnless { force || !state.hasOriginals })) {
+            var result = garmin.trainingFile(connection, key.externalId, download, TRAINING_DOWNLOAD_LIMIT, request.etag)
+            if (result == GarminTrainingResult.NotModified && request.etag != null) {
+                val stillPresent = updater.coordinatedWrite { training.confirmNotModified(key, request.etag) }
+                if (stillPresent) return
+                result = garmin.trainingFile(connection, key.externalId, download, TRAINING_DOWNLOAD_LIMIT, null)
+            }
+            when (result) {
                 is GarminTrainingResult.Data -> {
-                    val decoded = training.unpack(download, stage).map {
-                        DecodedTrainingOriginal(it, decode(it.file))
+                    val staged = training.unpack(download, stage)
+                    updater.coordinatedWrite {
+                        training.storeOriginals(key, staged, decoder.version, result.value.etag) { decode(it.file) }
                     }
-                    updater.coordinatedWrite { training.storeOriginals(key, decoded, decoder.version, result.value.etag) }
                 }
-                GarminTrainingResult.NotModified -> updateOriginalStatus(key,
-                    if (state.hasOriginals) TrainingStatus.AVAILABLE else TrainingStatus.INVALID, state.hasOriginals)
+                GarminTrainingResult.NotModified -> updateOriginalStatus(key, TrainingStatus.INVALID)
                 is GarminTrainingResult.Unavailable -> updateOriginalStatus(key, result.status)
                 is GarminTrainingResult.Interrupted -> throw GarminFailure(result.failure)
             }
@@ -146,8 +170,8 @@ internal class GarminTrainingSync(
     private suspend fun decode(file: File): TrainingDocument? =
         runInterruptible(Dispatchers.IO) { decoder.decode(file) }
 
-    private suspend fun updateOriginalStatus(key: TrainingKey, status: TrainingStatus, notModified: Boolean = false) =
-        updater.coordinatedWrite { training.originalStatus(key, status, notModified) }
+    private suspend fun updateOriginalStatus(key: TrainingKey, status: TrainingStatus) =
+        updater.coordinatedWrite { training.originalStatus(key, status) }
 
     private suspend fun recordInterruption(connection: Connection, failure: GarminFailure, checkpoint: TrainingCheckpoint?) {
         when (val problem = failure.problem) {
@@ -169,6 +193,14 @@ internal class GarminTrainingSync(
         const val PAGE_BUDGET = 50
         const val ENRICHMENT_BUDGET = 100
     }
+}
+
+internal data class FitDownloadRequest(val etag: String?)
+
+internal fun fitDownloadRequest(work: TrainingWork, force: Boolean): FitDownloadRequest? = when {
+    force || work.localOriginals != OriginalStatus.AVAILABLE -> FitDownloadRequest(null)
+    work.etag != null && work.detailRevision != work.lastCheckedDetail -> FitDownloadRequest(work.etag)
+    else -> null
 }
 
 internal fun trainingStatus(status: TrainingStatus) = when (status) {
