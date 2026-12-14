@@ -74,6 +74,16 @@ internal interface TrainingDao {
     @Query("SELECT digest FROM training_json")
     suspend fun jsonDigests(): List<String>
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insert(original: TrainingJsonRow)
+    @Query("""SELECT r.* FROM training_activity a JOIN training_revision r
+        ON a.source = r.source AND a.externalId = r.externalId
+        WHERE r.stream = 'ORIGINAL' AND r.originalSize IS NOT NULL
+        AND instr(',' || a.activeOriginals || ',', ',' || r.part || ',') > 0
+        AND (r.decoder IS NULL OR r.decoder != :decoder)
+        AND NOT EXISTS (SELECT 1 FROM training_revision newer
+            WHERE newer.source = r.source AND newer.externalId = r.externalId
+            AND newer.stream = r.stream AND newer.part = r.part AND newer.revision > r.revision)
+        ORDER BY a.date DESC, r.source, r.externalId, r.part""")
+    suspend fun staleOriginals(decoder: String): List<TrainingRevisionRow>
     @Query("SELECT DISTINCT part FROM training_revision WHERE originalSize IS NOT NULL")
     suspend fun referencedFiles(): List<String>
     @Insert suspend fun insert(revision: TrainingRevisionRow)

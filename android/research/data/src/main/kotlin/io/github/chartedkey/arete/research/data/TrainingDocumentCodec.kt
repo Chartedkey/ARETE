@@ -12,7 +12,10 @@ internal object TrainingDocumentCodec {
         add(PREFIX + JSONObject().put("schema", 2).put("type", document.type)
             .put("start", document.start?.let(::encodeTime)).put("end", document.end?.let(::encodeTime))
             .put("device", document.device?.value).put("fileCreator", document.fileCreatorModelCode)
-            .put("values", encodeValues(document.values)).toString())
+            .put("values", encodeValues(document.values))
+            .put("activityClocks", document.activityClocks.takeIf { it.isNotEmpty() }?.let { clocks ->
+                JSONArray(clocks.map(::encodeTime))
+            }).toString())
         document.points.asSequence().chunked(128).forEach { batch ->
             add(JSONObject().put("points", JSONArray(batch.map {
                 JSONObject().put("time", it.time.toString()).put("values", encodeValues(it.values))
@@ -23,6 +26,8 @@ internal object TrainingDocumentCodec {
                 JSONObject().put("kind", it.kind).put("start", it.start?.toString()).put("end", it.end?.toString())
                     .put("code", it.code).put("values", encodeValues(it.values))
                     .put("categories", JSONArray(it.categories)).put("subtypes", JSONArray(it.subtypes))
+                    .put("messageTimestamp", it.messageTimestamp?.toString())
+                    .put("startBasis", it.startBasis?.name).put("endBasis", it.endBasis?.name)
             })).toString())
         }
     }
@@ -50,20 +55,23 @@ internal object TrainingDocumentCodec {
                     val segment = it.getJSONObject(i)
                     segments.add(TrainingSegment(segment.getString("kind"), segment.instant("start"), segment.instant("end"),
                         segment.string("code"), values(segment), segment.getJSONArray("categories").ints(),
-                        segment.getJSONArray("subtypes").ints()))
+                        segment.getJSONArray("subtypes").ints(), segment.instant("messageTimestamp"),
+                        segment.basis("startBasis"), segment.basis("endBasis")))
                 }
             }
         }
         if (compact) while (chunks.hasNext()) append(JSONObject(chunks.next())) else append(header)
+        val clocks = header.optJSONArray("activityClocks")
         return TrainingDocument(header.string("type"), header.optJSONObject("start")?.let(::decodeTime),
             header.optJSONObject("end")?.let(::decodeTime), header.string("device")?.let(::DeviceRef),
-            values(header), points, segments, header.string("fileCreator"))
+            values(header), points, segments, header.string("fileCreator"),
+            if (clocks == null) emptyList() else (0 until clocks.length()).map { decodeTime(clocks.getJSONObject(it)) })
     }
 
     private fun encodeTime(time: TrainingTime) = JSONObject().put("utc", time.instant?.toString())
-        .put("local", time.local?.toString()).put("offset", time.offset?.id)
+        .put("local", time.local?.toString()).put("offset", time.offset?.id).put("basis", time.basis?.name)
     private fun decodeTime(json: JSONObject) = TrainingTime(json.instant("utc"),
-        json.string("local")?.let(LocalDateTime::parse), json.string("offset")?.let(ZoneOffset::of))
+        json.string("local")?.let(LocalDateTime::parse), json.string("offset")?.let(ZoneOffset::of), json.basis("basis"))
     private fun encodeValues(values: List<TrainingValue>) = JSONArray(values.map {
         JSONArray().put(it.metric).put(it.value).put(it.unit).put(it.method.name)
     })
@@ -84,6 +92,7 @@ internal object TrainingDocumentCodec {
     private const val PREFIX = "ARETE-TRAINING-2\n"
 
     private fun JSONObject.string(name: String) = opt(name) as? String
+    private fun JSONObject.basis(name: String) = string(name)?.let(TrainingTimeBasis::valueOf)
     private fun JSONObject.instant(name: String) = string(name)?.let(Instant::parse)
     private fun JSONArray.ints() = (0 until length()).map { opt(it) as? Int }
 }

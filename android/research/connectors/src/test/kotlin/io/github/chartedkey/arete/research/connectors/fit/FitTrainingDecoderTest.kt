@@ -1,5 +1,6 @@
 package io.github.chartedkey.arete.research.connectors.fit
 
+import io.github.chartedkey.arete.research.core.TrainingTimeBasis
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -7,6 +8,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneOffset
 
 class FitTrainingDecoderTest {
@@ -30,7 +32,7 @@ class FitTrainingDecoderTest {
         assertEquals(1, document.segments.count { it.kind == "lap" })
         assertEquals(1, document.segments.count { it.kind == "timer_event" })
         assertEquals(Instant.ofEpochSecond(631065600 + START), document.start?.instant)
-        assertNull(document.start?.offset)
+        assertEquals(ZoneOffset.ofHours(-5), document.start?.offset)
         assertEquals(ZoneOffset.ofHours(-5), document.end?.offset)
         assertEquals("1:1234", document.fileCreatorModelCode)
     }
@@ -59,7 +61,10 @@ class FitTrainingDecoderTest {
         fit.compressed(2, START + 33, 89L to 1, 255L to 1, 65535L to 2, 900L to 2, 200L to 1)
         fit.compressed(1, START + 37, 90L to 1, 255L to 1, 65535L to 2, 910L to 2, 201L to 1)
         val file = folder.newFile("protocol-02.fit").apply { writeBytes(fit.build(0x02)) }
-        val points = checkNotNull(FitTrainingDecoder().decode(file)).points
+        val document = checkNotNull(FitTrainingDecoder().decode(file))
+        val points = document.points
+        assertEquals(TrainingTimeBasis.RECORDS, document.end?.basis)
+        assertEquals(instant(START + 37), document.end?.instant)
         assertEquals(listOf(START + 31, START + 33, START + 37), points.map { it.time.epochSecond - 631065600 })
         val first = points.first().values.associateBy { it.metric }
         assertEquals(setOf("cadence", "cadence_fraction", "vertical_oscillation", "vertical_ratio"), first.keys)
@@ -83,6 +88,125 @@ class FitTrainingDecoderTest {
         file.writeBytes(before.copyOf(before.size - 1))
         assertNull(FitTrainingDecoder().decode(file))
     }
+
+    @Test fun sessionTimestampAtStartDoesNotCollapseElapsedIntervalAndLap() {
+        val start = Instant.parse("2026-12-13T16:27:38Z")
+        val end = Instant.parse("2026-12-13T17:28:53Z")
+        val fit = temporalFit()
+        fit.summary(1, 18, fitSeconds(start), fitSeconds(start), 3_675_000, 3_500_000)
+        fit.summary(2, 19, fitSeconds(start), fitSeconds(start), 3_675_000, 3_500_000)
+        val document = decode(fit)
+        assertEquals(start, document.start?.instant)
+        assertEquals(end, document.end?.instant)
+        assertEquals(3500.0, document.values.single { it.metric == "duration" }.value, 0.0)
+        assertEquals(3675.0, document.values.single { it.metric == "elapsed_time" }.value, 0.0)
+        for (segment in document.segments) {
+            assertEquals(start, segment.start)
+            assertEquals(end, segment.end)
+            assertEquals(start, segment.messageTimestamp)
+            assertEquals(TrainingTimeBasis.ELAPSED_TIME, segment.endBasis)
+        }
+        assertNull(document.start?.local)
+        assertNull(document.end?.offset)
+    }
+
+    @Test fun contiguousSessionAndLapUseElapsedEvenWhenMessageIsWrittenLater() {
+        val fit = temporalFit()
+        fit.summary(1, 18, START + 61, START, 60_125, 60_125)
+        fit.summary(2, 19, START + 61, START, 60_125, 60_125)
+        val document = decode(fit)
+        val end = instant(START).plusMillis(60_125)
+        assertEquals(end, document.end?.instant)
+        assertTrue(document.segments.all { it.end == end && it.messageTimestamp == instant(START + 61) })
+    }
+
+    @Test fun timeZoneProjectionUsesClockPairsAndKeepsLocalMidnight() {
+        val start = Instant.parse("2026-12-13T20:50:00Z")
+        for (offset in listOf(ZoneOffset.ofHours(3), ZoneOffset.ofHoursMinutes(-3, -30))) {
+            val fit = temporalFit()
+            val seconds = fitSeconds(start)
+            fit.summary(1, 18, seconds + 1201, seconds, 1_200_250, 1_200_250)
+            fit.clock(seconds + 1201, seconds + 1201 + offset.totalSeconds)
+            val document = decode(fit)
+            val end = start.plusMillis(1_200_250)
+            assertEquals(LocalDateTime.ofInstant(start, offset), document.start?.local)
+            assertEquals(LocalDateTime.ofInstant(end, offset), document.end?.local)
+            assertEquals(offset, document.start?.offset)
+            assertEquals(offset, document.end?.offset)
+            assertEquals(end, document.end?.instant)
+            assertEquals(start.plusSeconds(1201), document.activityClocks.single().instant)
+        }
+    }
+
+    @Test fun multiSessionUsesEarliestStartAndLatestElapsedEndDespiteMessageOrder() {
+        val fit = temporalFit()
+        fit.summary(1, 18, START + 200, START + 120, 25_500, 20_000)
+        fit.summary(1, 18, START + 100, START, 70_000, 65_000)
+        fit.summary(2, 19, START + 198, START + 120, 21_000, 20_000)
+        fit.clock(START + 170, START + 170 + 3600)
+        fit.clock(START + 180, START + 180 - 3600)
+        val document = decode(fit)
+        assertEquals(instant(START), document.start?.instant)
+        assertEquals(instant(START + 145).plusMillis(500), document.end?.instant)
+        assertEquals(instant(START + 141), document.segments.single { it.kind == "lap" }.end)
+        assertNull(document.start?.offset)
+        assertNull(document.end?.offset)
+        assertEquals(2, document.activityClocks.size)
+    }
+
+    @Test fun fallbacksAndUnknownTimeAreExplicitAndSetsUseTheirOwnFields() {
+        val fit = temporalFit()
+        fit.summary(1, 18, START + 80, START, INVALID, 5000)
+        fit.summary(2, 19, START - 5, START, INVALID, 4000)
+        fit.summary(2, 19, START + 90, 123, 45_000, 30_000)
+        fit.clock(START + 80, INVALID)
+        fit.define(4, 225, Field(254, 4, 134), Field(6, 4, 134), Field(0, 4, 134), Field(5, 1, 2))
+        fit.write(4, (START + 90) to 4, (START + 10) to 4, 2_500L to 4, 1L to 1)
+        fit.write(4, (START + 91) to 4, (START + 20) to 4, INVALID to 4, 1L to 1)
+        val document = decode(fit)
+        assertEquals(TrainingTimeBasis.MESSAGE_TIMESTAMP, document.end?.basis)
+        assertEquals(instant(START + 80), document.end?.instant)
+        assertNull(document.end?.offset)
+        assertTrue(document.segments.filter { it.kind == "lap" }.all { it.end == null })
+        assertNull(document.segments.filter { it.kind == "lap" }.last().start)
+        val sets = document.segments.filter { it.kind == "active_set" }
+        assertEquals(instant(START + 12).plusMillis(500), sets[0].end)
+        assertEquals(TrainingTimeBasis.SET_DURATION, sets[0].endBasis)
+        assertEquals(instant(START + 90), sets[0].messageTimestamp)
+        assertNull(sets[1].end)
+        assertEquals(instant(START + 91), sets[1].messageTimestamp)
+    }
+
+    @Test fun missingSummaryDoesNotUseActivityTimestampAsEnd() {
+        val fit = temporalFit()
+        fit.clock(START + 3600, START + 3600 + 10800)
+        val document = decode(fit)
+        assertNull(document.start)
+        assertNull(document.end)
+        assertEquals(instant(START + 3600), document.activityClocks.single().instant)
+    }
+
+    private fun instant(timestamp: Long) = Instant.ofEpochSecond(631065600 + timestamp)
+    private fun fitSeconds(time: Instant) = time.epochSecond - 631065600
+
+    private fun temporalFit() = SyntheticFit().apply {
+        define(0, 0, Field(0, 1, 0))
+        write(0, 4L to 1)
+    }
+
+    private fun SyntheticFit.summary(local: Int, message: Int, timestamp: Long, start: Long, elapsed: Long, timer: Long) {
+        define(local, message, Field(253, 4, 134), Field(2, 4, 134), Field(7, 4, 134), Field(8, 4, 134))
+        write(local, timestamp to 4, start to 4, elapsed to 4, timer to 4)
+    }
+
+    private fun SyntheticFit.clock(timestamp: Long, local: Long) {
+        define(3, 34, Field(253, 4, 134), Field(5, 4, 134))
+        write(3, timestamp to 4, local to 4)
+    }
+
+    private fun decode(fit: SyntheticFit) = checkNotNull(FitTrainingDecoder().decode(
+        File.createTempFile("training-temporal-", ".fit", folder.root).apply { writeBytes(fit.build()) }
+    ))
 
     private fun fixture(): File {
         val fit = SyntheticFit()
@@ -158,5 +282,8 @@ class FitTrainingDecoderTest {
         }
     }
 
-    private companion object { const val START = 1100000000L }
+    private companion object {
+        const val START = 1100000000L
+        const val INVALID = 0xFFFFFFFFL
+    }
 }

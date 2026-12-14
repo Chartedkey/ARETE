@@ -15,14 +15,16 @@ import org.mozilla.javascript.Undefined
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import java.time.Duration
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /** Offline, interpreted JavaScript with no host objects, classes, network, or filesystem exposed to the reader. */
 class FitTrainingDecoder {
-    val version = "fit-file-parser/6.2.12+arete-fields/2"
+    val version = "fit-file-parser/6.2.12+arete-fields/3"
     private val source by lazy {
         "var exports = {};\n" + resource("fit-file-parser-6.2.12.js") + "\n" + resource("fields.js")
     }
@@ -94,23 +96,32 @@ class FitTrainingDecoder {
 
 private fun normalize(json: JSONObject, points: List<TrainingPoint>): TrainingDocument {
     val sessions = json.objects("sessions")
-    val start = sessions.mapNotNull { it.instant("start") }.minOrNull()
-    val end = sessions.mapNotNull { it.instant("end") }.maxOrNull()
-    val wall = json.optJSONObject("wallTime")
-    val offset = wall?.takeIf { end != null && it.instant("end") == end }?.optInt("offset")
-        ?.let(ZoneOffset::ofTotalSeconds)
+    val clocks = json.objects("activityClocks").map { clock ->
+        val utc = clock.instant("messageTime")
+        val wall = clock.instant("local")
+        val offset = if (utc != null && wall != null) {
+            Duration.between(utc, wall).seconds.takeIf { it in -64800..64800 && it % 60 == 0L }
+                ?.let { ZoneOffset.ofTotalSeconds(it.toInt()) }
+        } else null
+        TrainingTime(utc, wall?.let { LocalDateTime.ofInstant(it, ZoneOffset.UTC) }, offset)
+    }
     val rawSport = sessions.mapNotNull { it.opt("sport") as? Number }.map { it.toInt() }.distinct().singleOrNull()
     val creator = json.optJSONArray("fileCreator")?.let { "${it.getInt(0)}:${it.getInt(1)}" }
-    val sessionSegments = sessions.map { it.segment("session") }
-    val laps = json.objects("laps").map { it.segment("lap") }
+    val sessionSegments = sessions.map { it.interval("session") }
+    val laps = json.objects("laps").map { it.interval("lap") }
     val sets = json.objects("sets").map {
-        it.segment(when (it.opt("code")) {
+        it.interval(when ((it.opt("code") as? Number)?.toInt()) {
             0 -> "rest"
             1 -> "active_set"
             else -> "set"
-        })
+        }, isSet = true)
     }
-    val events = json.objects("events").map { it.segment("timer_event") }
+    val events = json.objects("events").map {
+        val time = it.instant("messageTime")
+        it.segment("timer_event", null, time, time, TrainingTimeBasis.MESSAGE_TIMESTAMP)
+    }
+    val start = bounds(sessionSegments, laps, points, first = true)
+    val end = bounds(sessionSegments, laps, points, first = false)
     return TrainingDocument(
         type = rawSport?.let { when (it) {
             1 -> "running"
@@ -120,17 +131,65 @@ private fun normalize(json: JSONObject, points: List<TrainingPoint>): TrainingDo
             15 -> "rowing"
             else -> "fit_sport_$it"
         } },
-        start = start?.let { TrainingTime(it, null, null) },
-        end = end?.let { TrainingTime(it, offset?.let { zone -> it.atOffset(zone).toLocalDateTime() }, offset) },
+        start = start?.localized(clocks),
+        end = end?.takeUnless { start != null && it.instant < start.instant }?.localized(clocks),
         values = sessions.singleOrNull()?.values().orEmpty(),
         points = points,
         segments = sessionSegments + laps + sets + events,
         fileCreatorModelCode = creator,
+        activityClocks = clocks,
     )
 }
 
-private fun JSONObject.segment(kind: String) = TrainingSegment(kind, instant("start"), instant("end"),
-    (opt("code") as? Number)?.toString(), values(), ints("categories"), ints("subtypes"))
+private fun JSONObject.interval(kind: String, isSet: Boolean = false): TrainingSegment {
+    val start = instant("start")
+    val message = instant("messageTime")
+    val elapsed = (opt("elapsedMs") as? Number)?.toLong()
+    val calculated = if (start != null && elapsed != null) start.plusMillis(elapsed) else null
+    // A summary timestamp can be written at any point in the activity. Retain it independently.
+    val fallback = message?.takeIf { !isSet && start != null && it > start }
+    val basis = when {
+        calculated != null -> if (isSet) TrainingTimeBasis.SET_DURATION else TrainingTimeBasis.ELAPSED_TIME
+        fallback != null -> TrainingTimeBasis.MESSAGE_TIMESTAMP
+        else -> null
+    }
+    return segment(kind, start, calculated ?: fallback, message, basis)
+}
+
+private fun JSONObject.segment(kind: String, start: Instant?, end: Instant?, message: Instant?,
+                               endBasis: TrainingTimeBasis?) = TrainingSegment(
+    kind, start, end, (opt("code") as? Number)?.toInt()?.toString(), values(), ints("categories"), ints("subtypes"),
+    message, start?.let { TrainingTimeBasis.START_TIME }, endBasis,
+)
+
+private data class FitBoundary(val instant: Instant, val basis: TrainingTimeBasis) {
+    fun localized(clocks: List<TrainingTime>): TrainingTime {
+        val offset = clocks.fitOffsetAt(instant)
+        return TrainingTime(instant, offset?.let { LocalDateTime.ofInstant(instant, it) }, offset, basis)
+    }
+}
+
+private fun bounds(sessions: List<TrainingSegment>, laps: List<TrainingSegment>, points: List<TrainingPoint>,
+                   first: Boolean): FitBoundary? {
+    fun boundary(segment: TrainingSegment) = if (first) segment.start else segment.end
+    fun edge(values: Iterable<Instant>) = if (first) values.minOrNull() else values.maxOrNull()
+    val fromSessions = sessions.mapNotNull(::boundary)
+    if (fromSessions.isNotEmpty() && fromSessions.size == sessions.size) {
+        val selected = checkNotNull(edge(fromSessions))
+        val fallback = !first && sessions.filter { it.end == selected }.all { it.endBasis == TrainingTimeBasis.MESSAGE_TIMESTAMP }
+        return FitBoundary(selected, if (fallback) TrainingTimeBasis.MESSAGE_TIMESTAMP else TrainingTimeBasis.SESSIONS)
+    }
+    val fromLaps = laps.mapNotNull(::boundary)
+    val lapEdge = edge(fromLaps)
+    val recordEdge = if (first) points.minOfOrNull { it.time } else points.maxOfOrNull { it.time }
+    val best = edge(fromSessions + listOfNotNull(lapEdge, recordEdge)) ?: return null
+    val basis = when (best) {
+        lapEdge -> TrainingTimeBasis.LAPS
+        recordEdge -> TrainingTimeBasis.RECORDS
+        else -> TrainingTimeBasis.SESSIONS
+    }
+    return FitBoundary(best, basis)
+}
 
 private fun JSONObject.instant(key: String) = (opt(key) as? Number)?.toLong()?.let(Instant::ofEpochMilli)
 private fun JSONObject.objects(key: String): List<JSONObject> = optJSONArray(key).let { values ->

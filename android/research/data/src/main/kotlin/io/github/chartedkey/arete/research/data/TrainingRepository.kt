@@ -264,6 +264,9 @@ class TrainingRepository internal constructor(private val database: ResearchData
             row.activeDigests().mapNotNull { dao.latest(key.source.value, key.externalId, TrainingOrigin.ORIGINAL.name, it)?.original() }
         }
 
+    suspend fun staleOriginals(decoder: String): List<Pair<TrainingKey, TrainingOriginal>> =
+        dao.staleOriginals(decoder).map { TrainingKey(SourceId(it.source), it.externalId) to checkNotNull(it.original()) }
+
     suspend fun verifiedOriginal(original: TrainingOriginal): File? = runInterruptible(Dispatchers.IO) { files.verified(original) }
 
     suspend fun reprocess(key: TrainingKey, decoder: String, documents: Map<TrainingOriginal, TrainingDocument?>) {
@@ -274,14 +277,17 @@ class TrainingRepository internal constructor(private val database: ResearchData
                           decode: suspend (TrainingOriginal) -> TrainingDocument?): TrainingStatus =
         database.withTransaction {
             val row = requireActivity(key)
-            check(targets.isNotEmpty() && originals(key).toSet().containsAll(targets))
-            var successes = 0
+            val active = activeOriginals(key, row)
+            check(targets.isNotEmpty() && active.toSet().containsAll(targets))
             for (original in targets) {
                 val document = decode(original)
                 saveVersion(key, TrainingOrigin.ORIGINAL, document, original, decoder)
-                if (document != null) successes++
             }
-            processedStatus(successes, targets.size).also { dao.upsert(row.copy(processed = it.name)) }
+            val successful = active.count {
+                dao.latest(key.source.value, key.externalId, TrainingOrigin.ORIGINAL.name, it.digest)
+                    ?.let { revision -> revision.fingerprint != NO_DOCUMENT } == true
+            }
+            processedStatus(successful, active.size).also { dao.upsert(row.copy(processed = it.name)) }
         }
 
     private fun processedStatus(successes: Int, size: Int) = when (successes) {

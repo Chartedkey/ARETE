@@ -17,7 +17,9 @@ import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import io.github.chartedkey.arete.research.core.*
 import kotlinx.coroutines.CancellationException
 import java.text.NumberFormat
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.Locale
 import kotlin.math.roundToLong
@@ -84,6 +86,11 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
                                 Text("Синхронизировать историю")
                             }
                             if (last > LocalDate.now()) Text("Конец периода позже сегодняшнего дня", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    if (saved.isNotEmpty()) item {
+                        TextButton(onClick = model::replayStaleTraining, enabled = !state.busy) {
+                            Text("Обработать устаревшие FIT")
                         }
                     }
                     val sources = saved.distinctBy { it.source.id }.map { it.source.id.value to it.source.label }
@@ -279,19 +286,38 @@ private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallbac
             else if (!version.metadata.hasData) Text("Нет доступного результата декодирования")
         } else {
             document.fileCreatorModelCode?.let { Text("Код модели создателя файла · $it") }
-            document.start?.let { TrainingTimeText("Начало", it) }
-            document.end?.let { TrainingTimeText("Окончание", it) }
+            val fit = version.origin == TrainingOrigin.ORIGINAL
+            TrainingTimeText("Начало", document.start, fit)
+            TrainingTimeText("Окончание", document.end, fit)
+            if (fit) for (clock in document.activityClocks) TrainingTimeText("Отметка Activity", clock, true)
             for (value in document.values) TrainingValueText(value)
             if (document.points.isNotEmpty()) TrainingSeries(document.points, zone, version.revision)
-            if (document.segments.isNotEmpty()) TrainingSegments(document.segments, zone, version.revision)
+            if (document.segments.isNotEmpty()) TrainingSegments(document.segments, document.activityClocks, version.revision)
         }
     }
 }
 
 @Composable
-private fun TrainingTimeText(label: String, time: TrainingTime) {
-    time.local?.let { Text("$label · ${it.toString().replace('T', ' ')} ${time.offset?.id.orEmpty()}") }
-    time.instant?.let { Text("$label · ${utcTime(it)} UTC", style = MaterialTheme.typography.bodySmall) }
+private fun TrainingTimeText(label: String, time: TrainingTime?, fit: Boolean) {
+    if (time == null) {
+        if (fit) Text("$label · неизвестно", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    time.local?.let {
+        val origin = if (fit) " · местное время источника" else ""
+        Text("$label · ${it.toString().replace('T', ' ')} ${time.offset?.id.orEmpty()}$origin")
+    }
+    val basis = when (time.basis) {
+        TrainingTimeBasis.START_TIME -> " · start_time"
+        TrainingTimeBasis.ELAPSED_TIME -> " · по началу и полному времени"
+        TrainingTimeBasis.MESSAGE_TIMESTAMP -> " · по отметке сообщения"
+        TrainingTimeBasis.SET_DURATION -> " · по длительности подхода"
+        TrainingTimeBasis.SESSIONS -> " · по сессиям"
+        TrainingTimeBasis.LAPS -> " · по кругам"
+        TrainingTimeBasis.RECORDS -> " · по записям"
+        null -> ""
+    }
+    time.instant?.let { Text("$label · ${utcTime(it)} UTC$basis", style = MaterialTheme.typography.bodySmall) }
 }
 
 @Composable
@@ -307,14 +333,14 @@ private fun TrainingSeries(points: List<TrainingPoint>, zone: ZoneId, revision: 
     // Keep sample timestamps and explicit gaps, even when a particular metric was absent in a record.
     TrainingPage(page, points.size, { page = it })
     for (point in points.drop(page * 12).take(12)) {
-        Text("${localTime(point.time, zone)} · ${utcTime(point.time)} UTC", style = MaterialTheme.typography.bodySmall)
+        Text("${localTime(point.time, zone)} · время телефона · ${utcTime(point.time)} UTC", style = MaterialTheme.typography.bodySmall)
         val measurement = point.values.firstOrNull { it.metric == selected }
         if (measurement == null) Text("Нет измерения") else TrainingValueText(measurement)
     }
 }
 
 @Composable
-private fun TrainingSegments(segments: List<TrainingSegment>, zone: ZoneId, revision: Long) {
+private fun TrainingSegments(segments: List<TrainingSegment>, clocks: List<TrainingTime>, revision: Long) {
     var selection by remember(revision) { mutableStateOf<String?>(null) }
     var page by remember(revision) { mutableIntStateOf(0) }
     val groups = remember(segments) { segments.groupBy {
@@ -344,8 +370,17 @@ private fun TrainingSegments(segments: List<TrainingSegment>, zone: ZoneId, revi
             }
         }
         Text("$kind ${page * 12 + index + 1}", style = MaterialTheme.typography.titleSmall)
-        segment.start?.let { Text("Начало · ${localTime(it, zone)}", style = MaterialTheme.typography.bodySmall) }
-        segment.end?.let { Text("Конец · ${localTime(it, zone)}", style = MaterialTheme.typography.bodySmall) }
+        fun time(instant: Instant?, basis: TrainingTimeBasis?) = instant?.let {
+            val offset = clocks.fitOffsetAt(it)
+            TrainingTime(it, offset?.let { zone -> LocalDateTime.ofInstant(it, zone) }, offset, basis)
+        }
+        if (segment.kind != "timer_event") {
+            TrainingTimeText("Начало", time(segment.start, segment.startBasis), true)
+            TrainingTimeText("Конец", time(segment.end, segment.endBasis), true)
+        }
+        if (segment.messageTimestamp != null || segment.kind == "timer_event") {
+            TrainingTimeText("Отметка сообщения", time(segment.messageTimestamp ?: segment.end, null), true)
+        }
         if (segment.categories.any { it != null }) Text("Категории FIT · ${segment.categories.joinToString { it?.toString() ?: "—" }}")
         if (segment.subtypes.any { it != null }) Text("Подтипы FIT · ${segment.subtypes.joinToString { it?.toString() ?: "—" }}")
         for (value in segment.values) TrainingValueText(value)

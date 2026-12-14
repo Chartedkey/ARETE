@@ -13,7 +13,7 @@ function projectFit(base64, byteCount, emitRecords) {
         if (j < byteCount) bytes[j++] = (c << 6) | d;
     }
 
-    let output = { sessions: [], laps: [], events: [], sets: [] };
+    let output = { sessions: [], laps: [], events: [], sets: [], activityClocks: [] };
     let records = [];
     let recordCount = 0;
     function flushRecords() {
@@ -96,7 +96,7 @@ function projectFit(base64, byteCount, emitRecords) {
 
     function timestamp(raw) {
         // FIT reserves values below 0x10000000 for relative/system time.
-        return raw >= 0x10000000 ? exports.fitTimestampToUnixMilliseconds(raw) : null;
+        return raw >= 0x10000000 && raw < 0xFFFFFFFF ? exports.fitTimestampToUnixMilliseconds(raw) : null;
     }
 
     function consume(msg) {
@@ -122,7 +122,7 @@ function projectFit(base64, byteCount, emitRecords) {
             }
             return result;
         };
-        let end = timestamp(msg.timestamp);
+        let messageTime = timestamp(msg.timestamp);
         switch (msg.globalMessageNumber) {
             case 0:
                 if (get(0, 0) === 4) {
@@ -133,36 +133,33 @@ function projectFit(base64, byteCount, emitRecords) {
                 }
                 break;
             case 18:
-                output.sessions.push({ start: timestamp(get(2, 134)), end, sport: get(5, 0), metrics: measures(session) });
+                output.sessions.push({ start: timestamp(get(2, 134)), messageTime, elapsedMs: get(7, 134), sport: get(5, 0), metrics: measures(session) });
                 break;
             case 19:
-                output.laps.push({ start: timestamp(get(2, 134)), end, metrics: measures(lap) });
+                output.laps.push({ start: timestamp(get(2, 134)), messageTime, elapsedMs: get(7, 134), metrics: measures(lap) });
                 break;
             case 20:
-                if (end !== null) {
+                if (messageTime !== null) {
                     if (++recordCount > 80000) throw new Error("Training field limit");
-                    records.push({ time: end, metrics: measures(recorded) });
+                    records.push({ time: messageTime, metrics: measures(recorded) });
                     if (records.length === 256) flushRecords();
                 }
                 break;
             case 21:
-                if (end !== null && get(0, 0) === 0) output.events.push({ end, code: get(1, 0) });
+                if (messageTime !== null && get(0, 0) === 0) output.events.push({ messageTime, code: get(1, 0) });
                 break;
             case 34: {
                 let local = timestamp(get(5, 134));
-                if (local !== null && end !== null) {
-                    let delta = (local - end) / 1000;
-                    if (Math.abs(delta) <= 64800 && delta % 60 === 0) output.wallTime = { end, offset: delta };
-                }
+                if (messageTime !== null || local !== null) output.activityClocks.push({ messageTime, local });
                 break;
             }
             case 225:
-                output.sets.push({ start: timestamp(get(6, 134)), end: timestamp(get(254, 134)) || end,
+                output.sets.push({ start: timestamp(get(6, 134)), messageTime: timestamp(get(254, 134)), elapsedMs: get(0, 134),
                     code: get(5, 2), metrics: measures(set), categories: collection(7), subtypes: collection(8) });
                 break;
         }
         if (output.sessions.length + output.laps.length +
-            output.sets.length + output.events.length > 12000) throw new Error("Training field limit");
+            output.sets.length + output.events.length + output.activityClocks.length > 12000) throw new Error("Training field limit");
     }
     exports.readFitMessages(bytes, {
         messageNumbers: [0, 18, 19, 20, 21, 34, 225], maxInputBytes: 8 * 1024 * 1024, onMessage: consume
