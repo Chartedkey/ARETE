@@ -91,9 +91,11 @@ internal interface ResearchDao {
     @Query("UPDATE connections SET state = 'DISCONNECTED' WHERE id = :id") suspend fun disconnect(id: String)
     @Query("UPDATE connections SET state = :state WHERE id = :id") suspend fun setConnectionState(id: String, state: String)
     @Query("SELECT * FROM sources WHERE id = :id") suspend fun source(id: String): SourceRow?
+    @Query("SELECT * FROM sources ORDER BY synthetic, label, id") suspend fun sources(): List<SourceRow>
     @Query("SELECT EXISTS(SELECT 1 FROM devices WHERE connectionId = :connectionId AND ref = :ref)")
     suspend fun hasDevice(connectionId: String, ref: String): Boolean
     @Query("SELECT * FROM metrics WHERE id = :id") suspend fun metric(id: String): MetricRow?
+    @Query("SELECT * FROM metrics ORDER BY label, id") suspend fun metrics(): List<MetricRow>
     @Query("SELECT digest FROM measurement_revisions WHERE digest IS NOT NULL UNION SELECT digest FROM source_originals")
     suspend fun referencedDigests(): List<String>
 
@@ -120,6 +122,8 @@ internal interface ResearchDao {
     @Query("SELECT * FROM metric_availability WHERE sourceId = :sourceId") suspend fun availability(sourceId: String): List<AvailabilityRow>
     @Query("SELECT * FROM daily_coverage WHERE sourceId = :sourceId AND date BETWEEN :first AND :last ORDER BY date, metricId")
     suspend fun dailyCoverage(sourceId: String, first: String, last: String): List<DailyCoverageRow>
+    @Query("SELECT * FROM daily_coverage WHERE date = :date ORDER BY sourceId, metricId")
+    suspend fun coverageOn(date: String): List<DailyCoverageRow>
     @Query("SELECT * FROM sync_totals WHERE sourceId = :sourceId") suspend fun syncTotals(sourceId: String): SyncTotalsRow?
     @Query("SELECT * FROM observations ORDER BY occurredAt DESC, id") suspend fun observations(): List<ObservationRow>
     @Query("SELECT value FROM settings WHERE `key` = :key") suspend fun setting(key: String): String?
@@ -139,6 +143,28 @@ internal interface ResearchDao {
         ORDER BY fact.startMillis DESC, fact.sourceId, fact.recordId, fact.revision DESC
     """)
     suspend fun history(latestOnly: Boolean): List<MeasurementRow>
+
+    @Query("""
+        SELECT fact.* FROM measurement_revisions AS fact
+        JOIN sources AS source ON source.id = fact.sourceId
+        JOIN metrics AS metric ON metric.id = fact.metricId
+        WHERE (:sourceId IS NULL OR fact.sourceId = :sourceId)
+          AND (:metricId IS NULL OR fact.metricId = :metricId)
+          AND (:summary = 0 OR (source.synthetic = 0 AND metric.kind = 'SCALAR'))
+          AND (fact.localDate = :date OR (
+              fact.localDate IS NULL AND fact.startMillis >= :startMillis AND fact.startMillis < :endMillis
+          ))
+          AND NOT EXISTS (
+              SELECT 1 FROM measurement_revisions AS newer
+              WHERE newer.sourceId = fact.sourceId AND newer.recordId = fact.recordId AND newer.revision > fact.revision
+          )
+        ORDER BY source.synthetic, source.label, metric.label, fact.startMillis DESC, fact.sourceId, fact.recordId
+    """)
+    suspend fun measurementsOn(date: String, startMillis: Long, endMillis: Long, sourceId: String?,
+                               metricId: String?, summary: Boolean): List<MeasurementRow>
+
+    @Query("SELECT * FROM measurement_revisions WHERE sourceId = :sourceId AND recordId = :recordId ORDER BY revision DESC")
+    suspend fun revisions(sourceId: String, recordId: String): List<MeasurementRow>
 }
 
 @Database(

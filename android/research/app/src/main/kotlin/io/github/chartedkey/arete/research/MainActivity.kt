@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -33,11 +34,13 @@ import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import io.github.chartedkey.arete.research.connectors.garmin.GarminFailure
 import io.github.chartedkey.arete.research.connectors.garmin.GarminSyncMode
 import io.github.chartedkey.arete.research.core.*
+import io.github.chartedkey.arete.research.data.MeasurementCatalog
 import io.github.chartedkey.arete.research.update.UpdateChannel
 import io.github.chartedkey.arete.research.update.OPEN_RESEARCH_UPDATES
 import kotlinx.coroutines.Job
 import java.util.UUID
 import java.time.LocalDate
+import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
@@ -117,7 +120,7 @@ internal enum class Appearance(val title: String) {
 internal data class ScreenState(
     val connections: List<Connection> = emptyList(),
     val recent: List<HistoryItem> = emptyList(),
-    val history: List<HistoryItem> = emptyList(),
+    val catalog: MeasurementCatalog = MeasurementCatalog(emptyList(), emptyList()),
     val appearance: Appearance = Appearance.SYSTEM,
     val busy: Boolean = true,
     val failed: Boolean = false,
@@ -199,6 +202,11 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     suspend fun garminCoverage(id: ConnectionId, first: LocalDate, last: LocalDate) = garmin.coverage(id, first, last)
 
+    suspend fun measurementDay(date: LocalDate, zone: ZoneId, source: SourceId?, metric: MetricId?, summary: Boolean) =
+        repository.measurementDay(date, zone, source, metric, summary)
+
+    suspend fun measurementRevisions(source: SourceId, record: String) = repository.measurementRevisions(source, record)
+
     fun disconnectGarmin(connection: Connection) = garminOperation {
         garmin.disconnect(connection)
         "Garmin отключён. История измерений сохранена."
@@ -239,7 +247,7 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         val connections = repository.connections()
         val appearance = repository.setting("appearance")
         garminStatus = connections.filter { it.provider == GARMIN_PROVIDER }.associate { it.id to garmin.status(it.id) }
-        state = ScreenState(connections, repository.history(true), repository.history(false),
+        state = ScreenState(connections, repository.history(true), repository.measurementCatalog(),
             Appearance.entries.firstOrNull { it.name == appearance } ?: Appearance.SYSTEM, busy = false)
     }
 
@@ -286,12 +294,14 @@ private fun ResearchApp(
 ) {
     val state = model.state
     var tab by rememberSaveable { mutableStateOf(Tab.OVERVIEW) }
+    var showSummary by rememberSaveable { mutableStateOf(false) }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
     var garminDialog by remember { mutableStateOf(false) }
     var garminReplacement by remember { mutableStateOf<Connection?>(null) }
     var confirmDemoDeletion by rememberSaveable { mutableStateOf(false) }
     val garminLabels = remember(model) { model.garminMetrics.associate { it.id to it.label } }
     val update by model.updater.state.collectAsState()
+    val measurementState = rememberSaveableStateHolder()
     MaterialTheme(colorScheme = if (useDark) dark else light) {
         if (showUpdates) {
             androidx.activity.compose.BackHandler { setShowUpdates(false) }
@@ -299,6 +309,7 @@ private fun ResearchApp(
                 notificationsAllowed, openNotificationAccess)
             return@MaterialTheme
         }
+        androidx.activity.compose.BackHandler(tab == Tab.OVERVIEW && showSummary) { showSummary = false }
         Scaffold(
             bottomBar = {
                 Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
@@ -321,7 +332,9 @@ private fun ResearchApp(
                 }
             },
         ) { padding ->
-            key(tab) {
+            val summary = tab == Tab.OVERVIEW && showSummary
+            measurementState.SaveableStateProvider(if (summary) "summary" else tab.name) {
+                val day = if (summary || tab == Tab.ARCHIVE) rememberMeasurementDay(model, summary) else null
                 LazyColumn(
                     modifier = Modifier.fillMaxSize().padding(padding),
                     contentPadding = PaddingValues(18.dp),
@@ -338,37 +351,45 @@ private fun ResearchApp(
                     when (tab) {
                         Tab.OVERVIEW -> {
                             item {
-                                GarminEntryCard(useDark, !state.busy) { garminReplacement = null; garminDialog = true }
+                                OutlinedButton(onClick = { showSummary = !showSummary }) {
+                                    Text(if (summary) "К источникам" else "Суточная сводка")
+                                }
                             }
-                            model.garminMessage?.let { message -> item { Text(message) } }
-                            model.garminProgress?.let { progress -> item { GarminSyncProgress(progress, model::cancelGarmin) } }
-                            items(state.connections.filter { it.provider == GARMIN_PROVIDER }, key = { it.id.value }) { connection ->
-                                GarminCard(connection, model.garminStatus[connection.id], state.recent, garminLabels, useDark,
-                                    state.busy, { start, mode -> model.syncGarmin(connection, start, mode) },
-                                    { first, last -> model.garminCoverage(connection.id, first, last) }, {
-                                        garminReplacement = connection; garminDialog = true
-                                    }, { model.disconnectGarmin(connection) })
-                            }
-                            item {
-                                Text("Демонстрационные источники", style = MaterialTheme.typography.titleSmall)
-                                TextButton(onClick = { showAdapters = true }, enabled = !state.busy) { Text("Добавить демо-источник") }
-                            }
-                            items(state.connections.filter { it.provider != GARMIN_PROVIDER }, key = { it.id.value }) { connection ->
-                                Panel {
-                                    Text(connection.label, style = MaterialTheme.typography.titleMedium)
-                                    if (connection.state == ConnectionState.CONNECTED) {
-                                        TextButton(onClick = { model.disconnect(connection.id) }, enabled = !state.busy) {
-                                            Text("Отключить")
+                            if (summary) {
+                                measurementDay(checkNotNull(day), model, summary = true)
+                            } else {
+                                item {
+                                    GarminEntryCard(useDark, !state.busy) { garminReplacement = null; garminDialog = true }
+                                }
+                                model.garminMessage?.let { message -> item { Text(message) } }
+                                model.garminProgress?.let { progress -> item { GarminSyncProgress(progress, model::cancelGarmin) } }
+                                items(state.connections.filter { it.provider == GARMIN_PROVIDER }, key = { it.id.value }) { connection ->
+                                    GarminCard(connection, model.garminStatus[connection.id], state.recent, garminLabels, useDark,
+                                        state.busy, { start, mode -> model.syncGarmin(connection, start, mode) },
+                                        { first, last -> model.garminCoverage(connection.id, first, last) }, {
+                                            garminReplacement = connection; garminDialog = true
+                                        }, { model.disconnectGarmin(connection) })
+                                }
+                                item {
+                                    Text("Демонстрационные источники", style = MaterialTheme.typography.titleSmall)
+                                    TextButton(onClick = { showAdapters = true }, enabled = !state.busy) { Text("Добавить демо-источник") }
+                                }
+                                items(state.connections.filter { it.provider != GARMIN_PROVIDER }, key = { it.id.value }) { connection ->
+                                    Panel {
+                                        Text(connection.label, style = MaterialTheme.typography.titleMedium)
+                                        if (connection.state == ConnectionState.CONNECTED) {
+                                            TextButton(onClick = { model.disconnect(connection.id) }, enabled = !state.busy) {
+                                                Text("Отключить")
+                                            }
+                                        } else {
+                                            Text("Отключён")
                                         }
-                                    } else {
-                                        Text("Отключён")
                                     }
                                 }
                             }
-                            measurements(state.recent, garminLabels)
                         }
                         Tab.COMPARE -> measurements(state.recent, garminLabels)
-                        Tab.ARCHIVE -> measurements(state.history, garminLabels)
+                        Tab.ARCHIVE -> measurementDay(checkNotNull(day), model, summary = false)
                         Tab.SETTINGS -> item {
                             Panel {
                                 Text("Тема", style = MaterialTheme.typography.titleMedium)
@@ -445,19 +466,7 @@ private fun LazyListScope.measurementGroup(history: List<HistoryItem>, labels: M
                 val value = item.measurement
                 Panel {
                     Text(item.source.label, style = MaterialTheme.typography.titleMedium)
-                    if (value.samples.isEmpty()) {
-                        Text(value.value?.let { "$it ${value.unit.value}" } ?: "Значение отсутствует")
-                    } else {
-                        var visible by remember { mutableIntStateOf(0) }
-                        Text("${value.samples.count { it.value != null }} измерений · ${value.unit.value}")
-                        for (sample in value.samples.take(visible)) {
-                            Text("${sample.time} · ${sample.value ?: "пропуск"}")
-                        }
-                        if (visible < value.samples.size) TextButton(onClick = { visible += 24 }) {
-                            Text(if (visible == 0) "Показать точки ряда" else "Показать ещё точки")
-                        }
-                        if (visible > 0) TextButton(onClick = { visible = 0 }) { Text("Свернуть ряд") }
-                    }
+                    MeasurementValues(value, ZoneId.systemDefault())
                     Text("${value.interval.localDate ?: value.interval.start} · рев. ${value.revision}" +
                         if (item.sourceIsConnected) "" else " · отключён",
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -468,7 +477,7 @@ private fun LazyListScope.measurementGroup(history: List<HistoryItem>, labels: M
 }
 
 @Composable
-private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+internal fun Panel(content: @Composable ColumnScope.() -> Unit) {
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp), content = content)
     }
