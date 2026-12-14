@@ -245,6 +245,8 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         private set
     private var trainingJob: Job? = null
 
+    val fitAttempts get() = graph.trainingSync.fitAttempts
+
     suspend fun trainingEntries() = graph.training.entries()
     suspend fun trainingVersions(key: TrainingKey) = graph.training.versions(key, includeFitData = false)
     suspend fun trainingLocalOriginal(key: TrainingKey) = graph.training.localOriginalStatus(key)

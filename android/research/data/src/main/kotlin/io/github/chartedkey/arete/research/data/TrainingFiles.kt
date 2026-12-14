@@ -18,6 +18,8 @@ internal const val FIT_FILE_LIMIT = 24L * 1024 * 1024
 private const val FIT_TOTAL_LIMIT = 64L * 1024 * 1024
 private const val ENTRY_LIMIT = 64
 
+class TrainingStorageException : IOException("Unable to write training original")
+
 class TrainingFileException : IOException("Invalid training archive or size limit exceeded")
 
 /** A synchronous, bounded copy used on the IO dispatcher. Filenames never become storage paths. */
@@ -25,7 +27,7 @@ internal class TrainingFiles(private val directory: File) {
     private val digestPattern = Regex("[0-9a-f]{64}")
 
     fun staging(): File {
-        check(directory.isDirectory || directory.mkdirs())
+        if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw TrainingStorageException()
         return Files.createTempDirectory(directory.toPath(), "stage-").toFile()
     }
 
@@ -35,7 +37,7 @@ internal class TrainingFiles(private val directory: File) {
         DataInputStream(download.inputStream()).use { it.readFully(header) }
         if (header.copyOfRange(8, 12).contentEquals(".FIT".encodeToByteArray())) {
             ensureArchive(download.length() <= FIT_FILE_LIMIT)
-            return listOf(TrainingOriginal(checkNotNull(digest(download)), download.length(), "application/fit") to download)
+            return listOf(TrainingOriginal(digest(download) ?: throw TrainingStorageException(), download.length(), "application/fit") to download)
         }
         ensureArchive(header[0] == 80.toByte() && header[1] == 75.toByte())
         return ZipFile(download).use { zip ->
@@ -49,7 +51,7 @@ internal class TrainingFiles(private val directory: File) {
                     '\u0000' !in name && name.trimEnd('/').split('/').none { it in setOf("", ".", "..") } && names.add(name))
                 if (entry.isDirectory || !name.endsWith(".fit", ignoreCase = true)) continue
                 ensureArchive(entry.size in 14..FIT_FILE_LIMIT && entry.crc >= 0 && extracted + entry.size <= FIT_TOTAL_LIMIT)
-                val target = File.createTempFile("fit-", ".tmp", stage)
+                val target = writeOriginal { File.createTempFile("fit-", ".tmp", stage) }
                 val checksum = CRC32()
                 val hash = MessageDigest.getInstance("SHA-256")
                 val count = zip.getInputStream(entry).use { input ->
@@ -96,7 +98,8 @@ internal class TrainingFiles(private val directory: File) {
 }
 
 internal fun copy(input: InputStream, target: File, max: Long, onChunk: (ByteArray, Int) -> Unit): Long {
-    return FileOutputStream(target).use { output ->
+    val output = writeOriginal { FileOutputStream(target) }
+    try {
         var total = 0L
         val buffer = ByteArray(32 * 1024)
         while (true) {
@@ -106,11 +109,19 @@ internal fun copy(input: InputStream, target: File, max: Long, onChunk: (ByteArr
             total += length
             ensureArchive(total <= max)
             onChunk(buffer, length)
-            output.write(buffer, 0, length)
+            writeOriginal { output.write(buffer, 0, length) }
         }
-        output.fd.sync()
-        total
+        writeOriginal { output.fd.sync() }
+        return total
+    } finally {
+        writeOriginal { output.close() }
     }
+}
+
+private inline fun <T> writeOriginal(write: () -> T): T = try {
+    write()
+} catch (_: IOException) {
+    throw TrainingStorageException()
 }
 
 internal fun digest(file: File): String? = try {

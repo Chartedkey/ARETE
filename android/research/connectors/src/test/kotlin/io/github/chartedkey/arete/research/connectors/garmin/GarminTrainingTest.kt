@@ -102,7 +102,7 @@ class GarminTrainingTest {
             }
 
             override suspend fun download(path: String, authorization: String, target: File, maxBytes: Long,
-                                          etag: String?): GarminResponse {
+                                          etag: String?, diagnostic: (FitDownloadDiagnostic) -> Unit): GarminResponse {
                 assertEquals("/download-service/files/activity/123", path)
                 assertEquals("\"cached-condition\"", etag)
                 bearer += authorization

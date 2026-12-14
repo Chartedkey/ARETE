@@ -44,7 +44,7 @@ def seed_previous_version():
     tap("Демо 1")
     find("Демо 1 · ", prefix=True)
     tap("Сравнение")
-    # The published 0.2.1 displays numeric measures with the same unit formatter.
+    # Check that the seeded physiological measurement is readable before updating.
     find("37 мс")
     adb("shell", "am", "force-stop", PACKAGE)
 

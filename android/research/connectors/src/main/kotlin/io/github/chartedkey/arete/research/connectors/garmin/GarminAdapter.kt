@@ -102,10 +102,11 @@ class GarminAdapter internal constructor(
             get("/activity-service/activity/$id").trainingResult { it.parseActivityDetail(id) }
         }
 
-    suspend fun trainingFile(connection: Connection, id: String, target: java.io.File, maxBytes: Long, etag: String?):
+    suspend fun trainingFile(connection: Connection, id: String, target: java.io.File, maxBytes: Long, etag: String?,
+                             diagnostic: (FitDownloadDiagnostic) -> Unit = {}):
             GarminTrainingResult<GarminDownloaded> = trainingRequest(connection) {
         requireActivityId(id)
-        download("/download-service/files/activity/$id", target, maxBytes, etag)
+        download("/download-service/files/activity/$id", target, maxBytes, etag, diagnostic)
             .trainingResult { GarminDownloaded(it.etag) }
     }
 
