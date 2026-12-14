@@ -6,7 +6,7 @@ import io.github.chartedkey.arete.research.connectors.fit.FitTrainingDecoder
 import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.data.DecodedTrainingOriginal
 import kotlinx.coroutines.runBlocking
-import java.time.LocalDate
+import java.time.ZoneOffset
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,7 +30,10 @@ class FitRuntimeTest {
             val connection = ConnectionId("training-ui-fixture")
             val source = SourceId("training-ui-fixture")
             val label = "Синтетический пример"
-            val day = LocalDate.now()
+            val start = document.points.single().time
+            val offset = ZoneOffset.ofHours(3)
+            val local = start.atOffset(offset).toLocalDateTime()
+            val day = local.toLocalDate()
             if (graph.repository.connections().none { it.id == connection }) {
                 graph.repository.register(Connection(connection, ProviderId("fixture"), null, label, ConnectionState.CONNECTED),
                     Source(source, connection, label, false), emptyList(), emptyList())
@@ -39,8 +42,7 @@ class FitRuntimeTest {
             val stage = training.staging()
             try {
                 val checkpoint = training.begin(source, day, day)
-                val start = document.points.single().time
-                val summary = TrainingDocument("running", TrainingTime(start, day.atTime(8, 0), null),
+                val summary = TrainingDocument("running", TrainingTime(start, local, offset),
                     values = listOf(TrainingValue("heart_rate_avg", 142.0, "bpm", TrainingMethod.RECORDED)))
                 training.finish(training.savePage(checkpoint, listOf(TrainingSummary("1", summary)), 100))
                 val stored = training.unpack(file.copyTo(File(stage, "fixture.fit")), stage).single()

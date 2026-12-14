@@ -46,7 +46,7 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
     BackHandler(onBack = back)
     Scaffold { padding ->
         key(selectedRecord, recordSource) {
-            LazyColumn(Modifier.fillMaxSize().padding(padding).statusBarsPadding().navigationBarsPadding(),
+            LazyColumn(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding),
                 contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
                     TextButton(onClick = back) { Text(if (selectedRecord == null) "К обзору" else "К тренировкам") }
@@ -164,7 +164,10 @@ private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId) {
             TrainingOrigin.PROVIDER_DETAIL -> "Подробности Garmin Connect"
             TrainingOrigin.ORIGINAL -> "Оригинал FIT"
         }, style = MaterialTheme.typography.titleMedium)
-        version.original?.let { Text("${it.size / 1024} КиБ · SHA‑256 ${it.digest.take(12)}…", style = MaterialTheme.typography.bodySmall) }
+        version.original?.let {
+            val size = if (it.size < 1024L) "${it.size} байт" else "${it.size / 1024} КиБ"
+            Text("$size · SHA‑256 ${it.digest.take(12)}…", style = MaterialTheme.typography.bodySmall)
+        }
         val document = version.data
         if (document == null) {
             Text("Нет доступного результата декодирования")
