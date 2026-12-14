@@ -1,0 +1,353 @@
+package io.github.chartedkey.arete.research
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
+import io.github.chartedkey.arete.research.core.*
+import kotlinx.coroutines.CancellationException
+import java.time.LocalDate
+import java.time.ZoneId
+
+@Composable
+internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
+    var selectedSource by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedType by rememberSaveable { mutableStateOf<String?>(null) }
+    var sourceToSync by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedRecord by rememberSaveable { mutableStateOf<String?>(null) }
+    var recordSource by rememberSaveable { mutableStateOf<String?>(null) }
+    var firstText by rememberSaveable { mutableStateOf(LocalDate.now().minusDays(29).toString()) }
+    var lastText by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
+    val first = LocalDate.parse(firstText)
+    val last = LocalDate.parse(lastText)
+    val state = model.state
+    val entries by produceState<Result<List<TrainingEntry>>?>(null, state.busy) {
+        value = trainingRead { model.trainingEntries() }
+    }
+    val saved = entries?.getOrNull().orEmpty()
+    val selected = saved.firstOrNull { it.key.externalId == selectedRecord && it.key.source.value == recordSource }
+    val linked = state.connections.filter { it.provider == GARMIN_PROVIDER && it.state == ConnectionState.CONNECTED }
+    val syncConnection = linked.firstOrNull { it.id.value == sourceToSync } ?: linked.singleOrNull()
+    val back = {
+        if (selectedRecord != null) {
+            selectedRecord = null
+            recordSource = null
+        } else {
+            close()
+        }
+    }
+    BackHandler(onBack = back)
+    Scaffold { padding ->
+        key(selectedRecord, recordSource) {
+            LazyColumn(Modifier.fillMaxSize().padding(padding).statusBarsPadding().navigationBarsPadding(),
+                contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item {
+                    TextButton(onClick = back) { Text(if (selectedRecord == null) "К обзору" else "К тренировкам") }
+                    Text(selected?.let { activityLabel(it.type) } ?: "Тренировки", style = MaterialTheme.typography.headlineMedium)
+                    if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    model.trainingProgress?.let {
+                        Text(it)
+                        TextButton(onClick = model::cancelTraining) { Text("Остановить") }
+                    }
+                    model.trainingMessage?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+                if (selectedRecord != null) {
+                    if (selected != null) trainingDetails(selected, model, linked.firstOrNull { it.id == selected.source.connectionId })
+                    else if (!state.busy && entries != null) item { Text("Тренировка недоступна.") }
+                } else {
+                    item {
+                        Panel {
+                            Text("Загрузка истории", style = MaterialTheme.typography.titleMedium)
+                            if (linked.size > 1) {
+                                TrainingSelect("Подключение", "Выбрать Garmin", sourceToSync,
+                                    linked.map { it.id.value to it.label }, { sourceToSync = it })
+                            }
+                            if (linked.isEmpty()) Text("Для загрузки истории подключите Garmin в обзоре.")
+                            TrainingDate("Начало", first) { firstText = it.toString() }
+                            TrainingDate("Конец", last) { lastText = it.toString() }
+                            if (first > last) Text("Дата начала позже даты окончания", color = MaterialTheme.colorScheme.error)
+                            Button(onClick = { syncConnection?.let { model.collectTraining(it, first, last) } },
+                                enabled = syncConnection != null && !state.busy && first <= last && last <= LocalDate.now()) {
+                                Text("Синхронизировать историю")
+                            }
+                            if (last > LocalDate.now()) Text("Конец периода позже сегодняшнего дня", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    val sources = saved.distinctBy { it.source.id }.map { it.source.id.value to it.source.label }
+                    val types = saved.mapNotNull { it.type }.distinct().map { it to activityLabel(it) }.sortedBy { it.second }
+                    item {
+                        Panel {
+                            TrainingSelect("Источник", "Все источники", selectedSource, sources) { selectedSource = it }
+                            TrainingSelect("Тип", "Все типы", selectedType, types) { selectedType = it }
+                        }
+                    }
+                    val filtered = saved.filter { (selectedSource == null || it.source.id.value == selectedSource) &&
+                        (selectedType == null || it.type == selectedType) }
+                    if (filtered.isEmpty()) item {
+                        Text(when {
+                            entries == null -> "Читаю сохранённые тренировки…"
+                            entries?.isFailure == true -> "Не удалось прочитать тренировки."
+                            else -> "Нет тренировок с выбранными фильтрами."
+                        })
+                    }
+                    for ((date, group) in filtered.groupBy { it.date }) {
+                        item(key = "training-date/$date") {
+                            Text(date?.toString() ?: "Дата неизвестна", style = MaterialTheme.typography.titleMedium)
+                        }
+                        items(group, key = { "${it.key.source.value}/${it.key.externalId}" }) { entry ->
+                            Panel {
+                                Text(activityLabel(entry.type), style = MaterialTheme.typography.titleMedium)
+                                Text(entry.source.label)
+                                Text("Оригинал · ${trainingStatus(entry.original)}")
+                                TextButton(onClick = { selectedRecord = entry.key.externalId; recordSource = entry.key.source.value }) {
+                                    Text("Открыть тренировку")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.trainingDetails(entry: TrainingEntry, model: ResearchScreenModel, connection: Connection?) {
+    item {
+        Panel {
+            Text(entry.source.label)
+            Text("Сводка · ${trainingStatus(entry.summary)}")
+            Text("Подробности · ${trainingStatus(entry.detail)}")
+            Text("Оригинал · ${trainingStatus(entry.original)}")
+            Text("Обработка оригинала · ${trainingStatus(entry.processed)}")
+            if (connection != null) {
+                TextButton(onClick = { model.retryTraining(connection, entry.key, false) }, enabled = !model.state.busy) {
+                    Text("Повторить запрос")
+                }
+                TextButton(onClick = { model.retryTraining(connection, entry.key, true) }, enabled = !model.state.busy) {
+                    Text("Загрузить FIT заново")
+                }
+            }
+            if (entry.processed != TrainingStatus.PENDING) {
+                TextButton(onClick = { model.replayTraining(entry.key) }, enabled = !model.state.busy) {
+                    Text("Обработать локальные оригиналы")
+                }
+            }
+        }
+    }
+    item {
+        val versions by produceState<Result<List<TrainingVersion>>?>(null, entry.key, model.state.busy) {
+            value = trainingRead { model.trainingVersions(entry.key) }
+        }
+        val zone = ZoneId.systemDefault()
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (versions == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (versions?.isFailure == true) Text("Не удалось прочитать подробности.")
+            for (version in versions?.getOrNull().orEmpty()) {
+                key(version.origin, version.original?.digest) { TrainingDocumentCard(version, zone) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId) {
+    Panel {
+        Text(when (version.origin) {
+            TrainingOrigin.PROVIDER_SUMMARY -> "Сводка Garmin Connect"
+            TrainingOrigin.PROVIDER_DETAIL -> "Подробности Garmin Connect"
+            TrainingOrigin.ORIGINAL -> "Оригинал FIT"
+        }, style = MaterialTheme.typography.titleMedium)
+        version.original?.let { Text("${it.size / 1024} КиБ · SHA‑256 ${it.digest.take(12)}…", style = MaterialTheme.typography.bodySmall) }
+        val document = version.data
+        if (document == null) {
+            Text("Нет доступного результата декодирования")
+        } else {
+            document.fileCreatorModelCode?.let { Text("Код модели создателя файла · $it") }
+            document.start?.let { TrainingTimeText("Начало", it) }
+            document.end?.let { TrainingTimeText("Окончание", it) }
+            for (value in document.values) TrainingValueText(value)
+            if (document.points.isNotEmpty()) TrainingSeries(document.points, zone, version.revision)
+            if (document.segments.isNotEmpty()) TrainingSegments(document.segments, zone, version.revision)
+        }
+    }
+}
+
+@Composable
+private fun TrainingTimeText(label: String, time: TrainingTime) {
+    time.local?.let { Text("$label · ${it.toString().replace('T', ' ')} ${time.offset?.id.orEmpty()}") }
+    time.instant?.let { Text("$label · ${utcTime(it)} UTC", style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun TrainingSeries(points: List<TrainingPoint>, zone: ZoneId, revision: Long) {
+    var selected by remember(revision) { mutableStateOf<String?>(null) }
+    var page by remember(revision) { mutableIntStateOf(0) }
+    val available = remember(points) { points.asSequence().flatMap { it.values.asSequence() }.map { it.metric }.distinct().toList() }
+    TrainingSelect("Временной ряд", "Выбрать метрику", selected, available.map { it to trainingMetric(it) }) {
+        selected = it
+        page = 0
+    }
+    if (selected == null) return
+    // Keep sample timestamps and explicit gaps, even when a particular metric was absent in a record.
+    TrainingPage(page, points.size, { page = it })
+    for (point in points.drop(page * 12).take(12)) {
+        Text("${localTime(point.time, zone)} · ${utcTime(point.time)} UTC", style = MaterialTheme.typography.bodySmall)
+        val measurement = point.values.firstOrNull { it.metric == selected }
+        if (measurement == null) Text("Нет измерения") else TrainingValueText(measurement)
+    }
+}
+
+@Composable
+private fun TrainingSegments(segments: List<TrainingSegment>, zone: ZoneId, revision: Long) {
+    var selection by remember(revision) { mutableStateOf<String?>(null) }
+    var page by remember(revision) { mutableIntStateOf(0) }
+    val groups = remember(segments) { segments.groupBy {
+        when (it.kind) {
+            "active_set", "rest", "set" -> "sets"
+            else -> it.kind
+        }
+    } }
+    val labels = mapOf("sets" to "Подходы и отдых", "lap" to "Круги", "session" to "Сессии", "timer_event" to "События таймера")
+    TrainingSelect("Интервалы", "Выбрать вид", selection, groups.keys.map { it to (labels[it] ?: it) }) {
+        selection = it
+        page = 0
+    }
+    val group = groups[selection] ?: return
+    TrainingPage(page, group.size, { page = it })
+    for ((index, segment) in group.drop(page * 12).take(12).withIndex()) {
+        val kind = when (segment.kind) {
+            "active_set" -> "Рабочий подход"
+            "rest" -> "Отдых"
+            "set" -> "Подход"
+            "lap" -> "Круг"
+            "session" -> "Сессия"
+            else -> when (segment.code) {
+                "0" -> "Старт или возобновление"
+                "1", "4", "8", "9" -> "Остановка или пауза"
+                else -> "Событие таймера"
+            }
+        }
+        Text("$kind ${page * 12 + index + 1}", style = MaterialTheme.typography.titleSmall)
+        segment.start?.let { Text("Начало · ${localTime(it, zone)}", style = MaterialTheme.typography.bodySmall) }
+        segment.end?.let { Text("Конец · ${localTime(it, zone)}", style = MaterialTheme.typography.bodySmall) }
+        if (segment.categories.any { it != null }) Text("Категории FIT · ${segment.categories.joinToString { it?.toString() ?: "—" }}")
+        if (segment.subtypes.any { it != null }) Text("Подтипы FIT · ${segment.subtypes.joinToString { it?.toString() ?: "—" }}")
+        for (value in segment.values) TrainingValueText(value)
+        if (segment.kind == "active_set" && segment.values.none { it.metric == "weight" }) Text("Вес не указан")
+        HorizontalDivider()
+    }
+}
+
+@Composable
+private fun TrainingPage(page: Int, size: Int, select: (Int) -> Unit) {
+    Text("${page * 12 + 1}–${minOf(page * 12 + 12, size)} из $size", style = MaterialTheme.typography.labelMedium)
+    Row {
+        TextButton(onClick = { select(page - 1) }, enabled = page > 0) { Text("Предыдущие") }
+        TextButton(onClick = { select(page + 1) }, enabled = (page + 1) * 12 < size) { Text("Следующие") }
+    }
+}
+
+@Composable
+private fun TrainingValueText(value: TrainingValue) {
+    val estimate = when (value.method) {
+        TrainingMethod.DEVICE_ESTIMATE -> " · оценка устройства"
+        TrainingMethod.USER_REPORTED -> " · введено пользователем"
+        TrainingMethod.RECORDED -> ""
+    }
+    Text("${trainingMetric(value.metric)} · ${trainingValue(value)}$estimate", style = MaterialTheme.typography.bodyMedium)
+}
+
+private fun trainingValue(value: TrainingValue): String = when (value.unit) {
+    "s" -> {
+        val seconds = value.value.toLong()
+        "${seconds / 3600} ч ${seconds / 60 % 60} мин ${seconds % 60} с"
+    }
+    "rpm" -> formatMeasurement(value.value, UnitCode("об/мин"))
+    "m/s" -> formatMeasurement(value.value, UnitCode("м/с"))
+    "kg" -> formatMeasurement(value.value, UnitCode("кг"))
+    "C" -> formatMeasurement(value.value, UnitCode("°C"))
+    "W" -> formatMeasurement(value.value, UnitCode("Вт"))
+    "m" -> formatMeasurement(value.value, UnitCode("м"))
+    "mm" -> formatMeasurement(value.value, UnitCode("мм"))
+    "deg" -> formatMeasurement(value.value, UnitCode("°"))
+    "mL" -> formatMeasurement(value.value, UnitCode("мл"))
+    "fit_code", "garmin_code" -> "код ${value.value.toInt()}"
+    else -> formatMeasurement(value.value, UnitCode(value.unit))
+}
+
+private fun trainingMetric(id: String): String = metricLabels[id] ?: id
+private val metricLabels = mapOf(
+    "duration" to "Длительность", "elapsed_time" to "Общее время", "moving_time" to "Время движения",
+    "distance" to "Дистанция", "heart_rate" to "Пульс", "heart_rate_avg" to "Средний пульс",
+    "heart_rate_max" to "Максимальный пульс", "energy" to "Калории", "speed" to "Скорость",
+    "speed_avg" to "Средняя скорость", "speed_max" to "Максимальная скорость",
+    "cadence" to "Каденс", "cadence_fraction" to "Дробная часть каденса", "power" to "Мощность",
+    "power_avg" to "Средняя мощность", "power_max" to "Максимальная мощность", "altitude" to "Высота",
+    "ascent" to "Набор высоты", "descent" to "Сброс высоты", "latitude" to "Широта", "longitude" to "Долгота",
+    "step_length" to "Длина шага", "vertical_oscillation" to "Вертикальные колебания", "vertical_ratio" to "Вертикальное соотношение",
+    "ground_contact_time" to "Время контакта с землёй", "ground_contact_ratio" to "Доля контакта с землёй",
+    "ground_contact_balance" to "Баланс контакта с землёй", "temperature" to "Температура",
+    "training_effect_aerobic" to "Аэробный Training Effect", "training_effect_anaerobic" to "Анаэробный Training Effect",
+    "training_load" to "Training Load", "rpe" to "Субъективная нагрузка", "feel" to "Самочувствие",
+    "weight" to "Вес", "weight_display_unit" to "Единица отображения FIT", "repetitions" to "Повторения",
+    "repetitions_total" to "Всего повторений", "sets_active" to "Рабочие подходы", "sets_total" to "Всего подходов",
+    "water_estimated" to "Оценка потери воды", "body_battery_change" to "Изменение Body Battery",
+)
+
+private fun activityLabel(type: String?): String = when (type) {
+    "running", "trail_running", "treadmill_running" -> if (type == "running") "Бег" else
+        if (type == "trail_running") "Трейлраннинг" else "Бег на дорожке"
+    "walking" -> "Ходьба"
+    "strength_training" -> "Силовая тренировка"
+    "cycling" -> "Велотренировка"
+    "swimming" -> "Плавание"
+    "rowing" -> "Гребля"
+    "mobility" -> "Мобильность"
+    else -> type ?: "Тип не указан"
+}
+
+@Composable
+private fun TrainingSelect(label: String, empty: String, selected: String?, options: List<Pair<String, String>>,
+                           change: (String?) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth(), enabled = options.isNotEmpty()) {
+            Text("$label · ${options.firstOrNull { it.first == selected }?.second ?: empty}")
+        }
+        DropdownMenu(open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(text = { Text(empty) }, onClick = { open = false; change(null) })
+            for ((id, title) in options) DropdownMenuItem(text = { Text(title) }, onClick = { open = false; change(id) })
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TrainingDate(label: String, date: LocalDate, select: (LocalDate) -> Unit) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) { Text("$label · $date") }
+    if (open) {
+        val state = rememberDatePickerState(initialSelectedDateMillis = date.toEpochDay() * 86_400_000)
+        DatePickerDialog(onDismissRequest = { open = false }, confirmButton = {
+            TextButton(onClick = {
+                state.selectedDateMillis?.let { select(LocalDate.ofEpochDay(Math.floorDiv(it, 86_400_000L))) }
+                open = false
+            }, enabled = state.selectedDateMillis != null) { Text("Выбрать") }
+        }, dismissButton = { TextButton(onClick = { open = false }) { Text("Отмена") } }) { DatePicker(state) }
+    }
+}
+
+private suspend fun <T> trainingRead(read: suspend () -> T): Result<T> = try {
+    Result.success(read())
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    Result.failure(failure)
+}

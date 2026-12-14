@@ -101,6 +101,7 @@
     "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.7.3": {"license": "Apache-2.0", "source": "https://github.com/Kotlin/kotlinx.coroutines/blob/master/LICENSE.txt"},
     "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3": {"license": "Apache-2.0", "source": "https://github.com/Kotlin/kotlinx.coroutines/blob/master/LICENSE.txt"},
     "org.jetbrains:annotations:23.0.0": {"license": "Apache-2.0", "source": "https://github.com/JetBrains/java-annotations/blob/master/LICENSE.txt"},
+    "org.mozilla:rhino:1.8.1": {"license": "MPL-2.0", "source": "https://github.com/mozilla/rhino/tree/Rhino1_8_1_Release"},
     "org.jspecify:jspecify:1.0.0": {"license": "Apache-2.0", "source": "https://github.com/jspecify/jspecify/blob/main/LICENSE"}
   }
 }

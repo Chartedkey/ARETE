@@ -170,12 +170,14 @@ internal interface ResearchDao {
 @Database(
     entities = [ConnectionRow::class, SourceRow::class, DeviceRow::class, MetricRow::class, OriginalRow::class,
         MeasurementRow::class, SampleRow::class, CheckpointRow::class, AvailabilityRow::class, ObservationRow::class, SettingRow::class,
-        SourceOriginalRow::class, DailyCoverageRow::class, SyncTotalsRow::class],
-    version = 4,
+        SourceOriginalRow::class, DailyCoverageRow::class, SyncTotalsRow::class, PhysicalTrainingRow::class,
+        TrainingRow::class, TrainingRevisionRow::class, TrainingChunkRow::class, TrainingCheckpointRow::class],
+    version = 5,
     exportSchema = true,
 )
 internal abstract class ResearchDatabase : RoomDatabase() {
     abstract fun rows(): ResearchDao
+    abstract fun training(): TrainingDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -197,7 +199,11 @@ internal abstract class ResearchDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) = createTrainingTables(db)
+        }
+
         fun open(context: Context, name: String = "research.db"): ResearchDatabase =
-            Room.databaseBuilder(context, ResearchDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
+            Room.databaseBuilder(context, ResearchDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
     }
 }

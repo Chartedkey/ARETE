@@ -186,6 +186,151 @@ class RepositoryTest {
         assertTrue(revisions.all { it.originalDigest != null })
     }
 
+    @Test fun trainingCheckpointResumesAndRevisionsDeduplicateWithoutTouchingPhysiology() = runBlocking {
+        register(source, synthetic = false)
+        val health = accept(null, measure("physiology", value = 42.0))
+        var training = repo.training(File(directory, "training"))
+        val day = checkNotNull(interval.localDate)
+        val type = TrainingDocument("running", TrainingTime(epoch, null, null), values =
+            listOf(TrainingValue("distance", 100.0, "m", TrainingMethod.RECORDED)))
+        val first = training.begin(source, day, day)
+        val next = training.savePage(first, listOf(TrainingSummary("1", type)), 1)
+        assertFalse(next.complete)
+        assertEquals(1, next.offset)
+        try {
+            training.savePage(first, listOf(TrainingSummary("2", type)), 1)
+            fail("Stale checkpoint was accepted")
+        } catch (_: IllegalStateException) { }
+        try {
+            training.savePage(next, listOf(TrainingSummary("1", type)), 1)
+            fail("Repeated full page was accepted")
+        } catch (_: IllegalStateException) { }
+        database.close()
+        open()
+        training = repo.training(File(directory, "training"))
+        assertEquals(next, training.begin(source, day, day))
+        val end = training.savePage(next, listOf(TrainingSummary("2", type)), 2)
+        assertTrue(end.complete)
+        assertEquals(end, training.begin(source, day, day))
+        val key = TrainingKey(source, "1")
+        training.details(key, TrainingStatus.AVAILABLE, type)
+        training.details(key, TrainingStatus.AVAILABLE, type)
+        training.details(key, TrainingStatus.AVAILABLE, type.copy(values =
+            listOf(TrainingValue("distance", 103.0, "m", TrainingMethod.RECORDED))))
+        training.details(key, TrainingStatus.DENIED, null)
+        assertEquals(TrainingStatus.DENIED, training.entries().first { it.key == key }.detail)
+        assertEquals(
+            listOf(2L, 1L),
+            training.versions(key, history = true).filter { it.origin == TrainingOrigin.PROVIDER_DETAIL }.map { it.revision },
+        )
+        training.markEnriched(end, key)
+        assertEquals(end.generation, training.work(key)?.enrichedGeneration)
+        training.finish(end)
+        assertNotEquals(end.generation, training.begin(source, day, day).generation)
+        assertEquals(health, repo.checkpoint(source))
+        assertEquals(42.0, repo.history(true).single().measurement.value)
+        repo.disconnect(ConnectionId(source.value))
+        assertEquals(2, training.entries().size)
+        assertNotNull(training.versions(key).firstOrNull())
+    }
+
+    @Test fun trainingArchiveLimitsAndOriginalReprocessingPreservePreviousVersions() = runBlocking {
+        register(source, synthetic = false)
+        val training = repo.training(File(directory, "training"))
+        val stage = training.staging()
+        try {
+            val day = checkNotNull(interval.localDate)
+            val key = TrainingKey(source, "1")
+            val checkpoint = training.begin(source, day, day)
+            val doc = TrainingDocument("running", TrainingTime(epoch, null, null))
+            training.savePage(checkpoint, listOf(TrainingSummary("1", doc)), 100)
+            val download = File(stage, "bundle")
+            fun zip(vararg data: Pair<String, ByteArray>) {
+                java.util.zip.ZipOutputStream(download.outputStream()).use { output ->
+                    for ((name, bytes) in data) {
+                        output.putNextEntry(java.util.zip.ZipEntry(name))
+                        output.write(bytes)
+                        output.closeEntry()
+                    }
+                }
+            }
+            val a = ByteArray(16) { 0x11 }
+            val b = ByteArray(32) { 0x22 }
+            zip("first.fit" to a, "folder/second.FIT" to b, "duplicate.fit" to a)
+            val originals = training.unpack(download, stage)
+            assertEquals(2, originals.size)
+            training.storeOriginals(key, originals.mapIndexed { i, file ->
+                DecodedTrainingOriginal(file, doc.takeIf { i == 0 })
+            }, "test/1", null)
+            assertEquals(TrainingStatus.PARTIAL, training.entries().single().processed)
+            assertArrayEquals(a, training.verifiedOriginal(originals.first().original)?.readBytes())
+            assertTrue(training.validateOriginals())
+            training.reprocess(key, "test/2", training.originals(key).associateWith { doc })
+            assertEquals(TrainingStatus.AVAILABLE, training.entries().single().processed)
+            assertEquals(4, training.versions(key, history = true).count { it.origin == TrainingOrigin.ORIGINAL })
+
+            zip("../escape.fit" to a)
+            try {
+                training.unpack(download, stage)
+                fail("Unsafe archive accepted")
+            } catch (_: TrainingFileException) { }
+            download.writeBytes(byteArrayOf(80, 75, 4, 3) + ByteArray(20))
+            try {
+                training.unpack(download, stage)
+                fail("Broken archive accepted")
+            } catch (_: java.util.zip.ZipException) { }
+            download.writeBytes(byteArrayOf(80, 75, 4))
+            try {
+                training.unpack(download, stage)
+                fail("Truncated transfer accepted")
+            } catch (_: TrainingFileException) { }
+            assertEquals(2, training.originals(key).size)
+            assertTrue(training.validateOriginals())
+        } finally {
+            stage.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test fun migrationFromReleasedV4RetainsPhysiologyIncludingOriginalsCoverageAndCheckpoint() = runBlocking {
+        val oldName = "research-v4-${UUID.randomUUID()}.db"
+        val files = OriginalFiles(directory)
+        val original = files.store(raw)
+        try {
+            migration.createDatabase(oldName, 4).use { db ->
+                db.execSQL("INSERT INTO connections VALUES ('old', 'garmin.personal', NULL, 'Old', 'CONNECTED')")
+                db.execSQL("INSERT INTO sources VALUES ('old-source', 'old', 'Old', 0)")
+                db.execSQL("INSERT INTO metrics VALUES ('hrv', 'HRV', 'ms', 'SCALAR')")
+                db.execSQL("INSERT INTO original_blobs VALUES (?, ?, ?)", arrayOf<Any?>(original.digest, original.mediaType, original.size))
+                db.execSQL("INSERT INTO source_originals VALUES ('old-source', ?)", arrayOf(original.digest))
+                db.execSQL("""INSERT INTO measurement_revisions
+                    (sourceId, recordId, revision, metricId, unit, start, startMillis, method, value, digest, receivedAt)
+                    VALUES ('old-source','fixture',1,'hrv','ms',?,?,'rmssd',42,?,?)""",
+                    arrayOf<Any?>(epoch.toString(), epoch.toEpochMilli(), original.digest, epoch.toString()))
+                db.execSQL("INSERT INTO checkpoints VALUES ('old-source', 7, 'continue')")
+                db.execSQL("INSERT INTO daily_coverage VALUES ('old-source', '2026-10-25', 'hrv', 'AVAILABLE', 0)")
+            }
+            migration.runMigrationsAndValidate(oldName, 5, true, ResearchDatabase.MIGRATION_4_5).close()
+            val db = ResearchDatabase.open(context, oldName)
+            try {
+                val updated = RoomResearchRepository(db, files)
+                val oldSource = SourceId("old-source")
+                val day = LocalDate.of(2026, 10, 25)
+                assertEquals(42.0, updated.history(true).single().measurement.value)
+                assertEquals(Checkpoint(7, "continue"), updated.checkpoint(oldSource))
+                assertEquals(Availability.AVAILABLE, updated.dailyCoverage(oldSource, day, day).single().status)
+                assertArrayEquals(raw.bytes, updated.readSourceOriginal(oldSource, original.digest)?.bytes)
+                assertTrue(updated.validateAfterUpdate())
+                assertEquals(0, updated.training(File(directory, "training")).begin(oldSource, day, day).offset)
+            } finally {
+                db.close()
+            }
+        } finally {
+            context.deleteDatabase(oldName)
+        }
+        Unit
+    }
+
     @Test fun invalidMeasurementRollsBackFactsAndCheckpoint() = runBlocking {
         register(source)
         val before = accept(null, measure("previous"), cursor = "next")

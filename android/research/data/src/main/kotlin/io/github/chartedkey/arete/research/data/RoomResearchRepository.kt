@@ -282,6 +282,8 @@ class RoomResearchRepository internal constructor(
     override suspend fun putSetting(key: String, value: String) = rows.upsert(SettingRow(key, value))
     override suspend fun setting(key: String): String? = rows.setting(key)
 
+    fun training(directory: File) = TrainingRepository(database, directory)
+
     suspend fun validateAfterUpdate(): Boolean = withContext(Dispatchers.IO) {
         val sqliteHealthy = database.openHelper.readableDatabase.query("PRAGMA quick_check(1)").use {
             it.moveToFirst() && it.getString(0) == "ok"
