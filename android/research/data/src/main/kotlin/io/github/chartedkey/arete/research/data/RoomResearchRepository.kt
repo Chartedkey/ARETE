@@ -84,6 +84,9 @@ class RoomResearchRepository internal constructor(
     override suspend fun checkpoint(sourceId: SourceId): Checkpoint? =
         rows.checkpoint(sourceId.value)?.let { Checkpoint(it.page, it.nextCursor) }
 
+    suspend fun checkpointWithSetting(sourceId: SourceId, key: String): Pair<Checkpoint?, String?> =
+        database.withTransaction { checkpoint(sourceId) to rows.setting(key) }
+
     override suspend fun availability(sourceId: SourceId): Map<MetricId, Availability> =
         rows.availability(sourceId.value).associate { MetricId(it.metricId) to Availability.valueOf(it.status) }
 
