@@ -38,7 +38,7 @@ internal data class MeasurementRow(
     val start: String, val startMillis: Long, val endExclusive: String?,
     val startOffset: String?, val endOffset: String?, val localDate: String?, val zone: String?,
     val device: String?, val originApp: String?, val sensor: String?, val method: String,
-    val value: Double?, val digest: String?, val receivedAt: String,
+    val value: Double?, val digest: String?, val receivedAt: String, val attribution: String? = null,
 )
 
 @Entity(tableName = "series_samples", primaryKeys = ["sourceId", "recordId", "revision", "ordinal"],
@@ -144,6 +144,25 @@ internal interface ResearchDao {
     """)
     suspend fun history(latestOnly: Boolean): List<MeasurementRow>
 
+    @Query("""SELECT fact.* FROM measurement_revisions fact JOIN sources s ON fact.sourceId = s.id
+        JOIN connections c ON c.id = s.connectionId
+        WHERE c.provider != 'google-health' AND NOT EXISTS (
+          SELECT 1 FROM measurement_revisions newer WHERE newer.sourceId = fact.sourceId
+          AND newer.recordId = fact.recordId AND newer.revision > fact.revision)
+        ORDER BY fact.startMillis DESC""")
+    suspend fun recentHistory(): List<MeasurementRow>
+
+    @Query("SELECT MAX(startMillis) FROM measurement_revisions WHERE sourceId = :source AND startOffset IS NOT NULL")
+    suspend fun latestMeasurement(source: String): Long?
+
+    @Query("""SELECT fact.* FROM measurement_revisions fact
+        WHERE fact.sourceId = :source AND fact.startMillis >= :start AND fact.startMillis < :end
+        AND fact.metricId IN ('google-health.heart-rate.beatsPerMinute', 'google-health.distance.millimeters', 'google-health.steps.count')
+        AND NOT EXISTS (SELECT 1 FROM measurement_revisions newer WHERE newer.sourceId = fact.sourceId
+            AND newer.recordId = fact.recordId AND newer.revision > fact.revision)
+        ORDER BY fact.startMillis LIMIT :limit""")
+    suspend fun measurementsBetween(source: String, start: Long, end: Long, limit: Int): List<MeasurementRow>
+
     @Query("""
         SELECT fact.* FROM measurement_revisions AS fact
         JOIN sources AS source ON source.id = fact.sourceId
@@ -172,7 +191,7 @@ internal interface ResearchDao {
         MeasurementRow::class, SampleRow::class, CheckpointRow::class, AvailabilityRow::class, ObservationRow::class, SettingRow::class,
         SourceOriginalRow::class, DailyCoverageRow::class, SyncTotalsRow::class, PhysicalTrainingRow::class,
         TrainingRow::class, TrainingRevisionRow::class, TrainingChunkRow::class, TrainingCheckpointRow::class, TrainingJsonRow::class],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 internal abstract class ResearchDatabase : RoomDatabase() {
@@ -207,7 +226,13 @@ internal abstract class ResearchDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) = addTrainingJson(db)
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE measurement_revisions ADD COLUMN attribution TEXT")
+            }
+        }
+
         fun open(context: Context, name: String = "research.db"): ResearchDatabase =
-            Room.databaseBuilder(context, ResearchDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+            Room.databaseBuilder(context, ResearchDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
     }
 }

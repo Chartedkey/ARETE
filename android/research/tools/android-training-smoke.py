@@ -20,11 +20,14 @@ def launch():
     adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
 
 
+def visible_nodes():
+    adb("shell", "uiautomator", "dump", UI)
+    return list(ET.fromstring(adb("exec-out", "cat", UI)).iter("node"))
+
+
 def find(label, prefix=False):
     for _ in range(10):
-        adb("shell", "uiautomator", "dump", UI)
-        tree = ET.fromstring(adb("exec-out", "cat", UI))
-        for node in tree.iter("node"):
+        for node in visible_nodes():
             text = node.attrib.get("text", "")
             if text == label or prefix and text.startswith(label):
                 return node
@@ -32,10 +35,13 @@ def find(label, prefix=False):
     raise RuntimeError(f"Emulator UI did not show {label!r}")
 
 
-def tap(label, prefix=False):
-    node = find(label, prefix)
+def tap_node(node):
     x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
     adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+
+
+def tap(label, prefix=False):
+    tap_node(find(label, prefix))
 
 
 def seed_previous_version():
@@ -69,6 +75,14 @@ def capture_training(output):
     (output / "training-activity.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
 
 
+def capture_google_health(output):
+    launch()
+    tap("Google Health · Fitbit")
+    tap("Диагностический Bearer")
+    find("Временная диагностика")
+    (output / "google-health-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+
+
 if __name__ == "__main__":
     action = sys.argv[1]
     if action == "seed":
@@ -76,6 +90,8 @@ if __name__ == "__main__":
     elif action == "verify":
         verify_migrated_history()
     elif action == "capture":
-        capture_training(Path(sys.argv[2]))
+        output = Path(sys.argv[2])
+        capture_training(output)
+        capture_google_health(output)
     else:
         raise SystemExit("Expected seed, verify, or capture")

@@ -14,6 +14,7 @@ import io.github.chartedkey.arete.research.connectors.garmin.FitContentEncoding
 import io.github.chartedkey.arete.research.connectors.garmin.FitDownloadDiagnostic
 import io.github.chartedkey.arete.research.connectors.garmin.FitDownloadStage
 import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
+import io.github.chartedkey.arete.research.connectors.googlehealth.GOOGLE_HEALTH
 import io.github.chartedkey.arete.research.core.*
 import kotlinx.coroutines.CancellationException
 import java.text.NumberFormat
@@ -118,7 +119,7 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
                             Panel {
                                 Text(activityLabel(entry.type), style = MaterialTheme.typography.titleMedium)
                                 Text(entry.source.label)
-                                Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
+                                if (entry.provider != GOOGLE_HEALTH) Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
                                 TextButton(onClick = { selectedRecord = entry.key.externalId; recordSource = entry.key.source.value }) {
                                     Text("Открыть тренировку")
                                 }
@@ -155,40 +156,42 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
         Panel {
             Text(entry.source.label)
             Text("Сводка · ${trainingStatus(entry.summary)}")
-            Text("Подробности · ${trainingStatus(entry.detail)}")
-            Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
-            attempts[entry.key]?.let { Text(fitDiagnosticText(it), style = MaterialTheme.typography.bodySmall) }
-            Text("Актуальные файлы FIT · " + when (fileStatus) {
-                OriginalStatus.AVAILABLE -> "целостность подтверждена"
-                OriginalStatus.MISSING -> "один или несколько файлов отсутствуют"
-                OriginalStatus.CORRUPT -> "один или несколько файлов повреждены"
-                null -> when {
-                    local == null -> "проверка"
-                    local?.isFailure == true -> "не удалось проверить"
-                    else -> "нет локальных файлов"
+            if (entry.provider != GOOGLE_HEALTH) {
+                Text("Подробности · ${trainingStatus(entry.detail)}")
+                Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
+                attempts[entry.key]?.let { Text(fitDiagnosticText(it), style = MaterialTheme.typography.bodySmall) }
+                Text("Актуальные файлы FIT · " + when (fileStatus) {
+                    OriginalStatus.AVAILABLE -> "целостность подтверждена"
+                    OriginalStatus.MISSING -> "один или несколько файлов отсутствуют"
+                    OriginalStatus.CORRUPT -> "один или несколько файлов повреждены"
+                    null -> when {
+                        local == null -> "проверка"
+                        local?.isFailure == true -> "не удалось проверить"
+                        else -> "нет локальных файлов"
+                    }
+                })
+                Text("Обработка оригинала · ${trainingStatus(entry.processed)}")
+                if (connection != null) {
+                    TextButton(onClick = { model.retryTraining(connection, entry.key, false) }, enabled = !busy) {
+                        Text(if (needsRepair) "Восстановить FIT через синхронизацию" else "Повторить запрос")
+                    }
+                    if (!needsRepair) TextButton(onClick = { model.retryTraining(connection, entry.key, true) }, enabled = !busy) {
+                        Text("Загрузить FIT заново")
+                    }
+                } else if (needsRepair) {
+                    Text("Для восстановления FIT подключите Garmin.")
                 }
-            })
-            Text("Обработка оригинала · ${trainingStatus(entry.processed)}")
-            if (connection != null) {
-                TextButton(onClick = { model.retryTraining(connection, entry.key, false) }, enabled = !busy) {
-                    Text(if (needsRepair) "Восстановить FIT через синхронизацию" else "Повторить запрос")
+                if (fileStatus == OriginalStatus.AVAILABLE) {
+                    TextButton(onClick = { model.replayTraining(entry.key) }, enabled = !busy) {
+                        Text("Обработать локальные оригиналы")
+                    }
                 }
-                if (!needsRepair) TextButton(onClick = { model.retryTraining(connection, entry.key, true) }, enabled = !busy) {
-                    Text("Загрузить FIT заново")
+                if (current.any { it.metadata.current && it.metadata.cleanedOriginalDigest != null }) {
+                    TextButton(onClick = { model.replayTrainingJson(entry.key) }, enabled = !busy) {
+                        Text("Повторно нормализовать ответы Garmin")
+                    }
                 }
-            } else if (needsRepair) {
-                Text("Для восстановления FIT подключите Garmin.")
-            }
-            if (fileStatus == OriginalStatus.AVAILABLE) {
-                TextButton(onClick = { model.replayTraining(entry.key) }, enabled = !busy) {
-                    Text("Обработать локальные оригиналы")
-                }
-            }
-            if (current.any { it.metadata.current && it.metadata.cleanedOriginalDigest != null }) {
-                TextButton(onClick = { model.replayTrainingJson(entry.key) }, enabled = !busy) {
-                    Text("Повторно нормализовать ответы Garmin")
-                }
-            }
+            } else Text("Google Health · данные тренировки и локальный архив JSON")
             TextButton(onClick = { showHistory = !showHistory }) {
                 Text(if (showHistory) "К актуальным данным" else "История ревизий")
             }
@@ -198,6 +201,10 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
         } else {
             if (versions == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (versions?.isFailure == true) Text("Не удалось прочитать подробности.")
+            if (entry.provider == GOOGLE_HEALTH) {
+                val document = current.firstOrNull { it.origin == TrainingOrigin.PROVIDER_SUMMARY }?.data
+                if (document != null) GoogleTrainingRelated(entry.key, document, model)
+            }
             for (version in current) {
                 val ref = version.metadata.ref
                 key(ref) {
@@ -263,7 +270,7 @@ private fun trainingOriginLabel(origin: TrainingOrigin) = when (origin) {
 private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallback: Boolean = false,
                                  loading: Boolean = false, toggle: (() -> Unit)? = null) {
     Panel {
-        Text(trainingOriginLabel(version.origin), style = MaterialTheme.typography.titleMedium)
+        Text(if (version.data?.sourceAttribution != null) "Тренировка Google Health" else trainingOriginLabel(version.origin), style = MaterialTheme.typography.titleMedium)
         Text(when {
             fallback -> "Последний успешный результат предыдущей ревизии"
             version.metadata.current && version.original != null -> "Актуальный оригинал"
@@ -271,7 +278,7 @@ private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallbac
             else -> "Предыдущая ревизия"
         } + " · ${version.revision}", style = MaterialTheme.typography.labelMedium)
         version.metadata.cleanedOriginalDigest?.let {
-            Text("Очищенный ответ Garmin · SHA‑256 ${it.take(12)}…", style = MaterialTheme.typography.bodySmall)
+            Text("Очищенный ответ API · SHA‑256 ${it.take(12)}…", style = MaterialTheme.typography.bodySmall)
         }
         version.original?.let {
             val size = if (it.size < 1024L) "${it.size} байт" else "${it.size / 1024} КиБ"
@@ -285,6 +292,10 @@ private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallbac
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             else if (!version.metadata.hasData) Text("Нет доступного результата декодирования")
         } else {
+            document.sourceAttribution?.let { source ->
+                Text("${source.platform ?: "Платформа неизвестна"} · ${source.model ?: "модель не подтверждена"}")
+                source.recordingMethod?.let { Text("Метод записи · $it") }
+            }
             document.fileCreatorModelCode?.let { Text("Код модели создателя файла · $it") }
             val fit = version.origin == TrainingOrigin.ORIGINAL
             TrainingTimeText("Начало", document.start, fit)
@@ -293,6 +304,48 @@ private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallbac
             for (value in document.values) TrainingValueText(value)
             if (document.points.isNotEmpty()) TrainingSeries(document.points, zone, version.revision)
             if (document.segments.isNotEmpty()) TrainingSegments(document.segments, document.activityClocks, version.revision)
+        }
+    }
+}
+
+@Composable
+private fun GoogleTrainingRelated(key: TrainingKey, document: TrainingDocument, model: ResearchScreenModel) {
+    val first = document.start?.instant ?: return
+    val last = document.end?.instant ?: return
+    var open by remember(key) { mutableStateOf(false) }
+    var page by remember(key) { mutableIntStateOf(0) }
+    var selected by remember(key) { mutableStateOf<String?>(null) }
+    val result by produceState<Result<List<HistoryItem>>?>(null, key, open, first, last) {
+        value = if (open) trainingRead { model.googleTrainingSeries(key, first, last) } else null
+    }
+    Panel {
+        TextButton(onClick = { open = !open }) { Text("Данные Google Health за время тренировки") }
+        if (open) {
+            Text("Совпадение по времени. Источники записей показаны отдельно.")
+            val rows = result?.getOrNull()
+            if (result == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else if (rows == null) Text("Не удалось прочитать данные.")
+            else if (rows.isEmpty()) Text("Нет локальных записей в этом интервале. Синхронизируйте период Google Health.")
+            else {
+                if (rows.size >= 6000) Text("Показано до 6000 записей за диапазон.")
+                val grouping = rows.groupBy { it.measurement.metricId.value }
+                val titles = mapOf("google-health.heart-rate.beatsPerMinute" to "Пульс",
+                    "google-health.distance.millimeters" to "Дистанция", "google-health.steps.count" to "Шаги")
+                TrainingSelect("Показатель", "Выбрать", selected, grouping.keys.map { it to (titles[it] ?: it) }) {
+                    selected = it
+                    page = 0
+                }
+                val matches = grouping[selected].orEmpty()
+                if (matches.isNotEmpty()) TrainingPage(page, matches.size) { page = it }
+                for (entry in matches.drop(page * 12).take(12)) {
+                    val value = entry.measurement
+                    val origin = value.provenance.attribution
+                    val amount = value.value ?: value.samples.singleOrNull()?.value
+                    Text("${utcTime(value.interval.start)} UTC · ${formatMeasurement(amount, value.unit)}")
+                    Text(listOfNotNull(origin?.platform, origin?.model, origin?.recordingMethod).joinToString(" · ")
+                        .ifEmpty { "Происхождение неизвестно" }, style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
     }
 }
@@ -349,7 +402,7 @@ private fun TrainingSegments(segments: List<TrainingSegment>, clocks: List<Train
             else -> it.kind
         }
     } }
-    val labels = mapOf("sets" to "Подходы и отдых", "lap" to "Круги", "session" to "Сессии", "timer_event" to "События таймера")
+    val labels = mapOf("sets" to "Подходы и отдых", "lap" to "Круги", "session" to "Сессии", "timer_event" to "События таймера", "google_exercise_event" to "События Google Health")
     TrainingSelect("Интервалы", "Выбрать вид", selection, groups.keys.map { it to (labels[it] ?: it) }) {
         selection = it
         page = 0
@@ -363,6 +416,7 @@ private fun TrainingSegments(segments: List<TrainingSegment>, clocks: List<Train
             "set" -> "Подход"
             "lap" -> "Круг"
             "session" -> "Сессия"
+            "google_exercise_event" -> segment.code ?: "Событие"
             else -> when (segment.code) {
                 "0" -> "Старт или возобновление"
                 "1", "4", "8", "9" -> "Остановка или пауза"
@@ -374,7 +428,7 @@ private fun TrainingSegments(segments: List<TrainingSegment>, clocks: List<Train
             val offset = clocks.fitOffsetAt(it)
             TrainingTime(it, offset?.let { zone -> LocalDateTime.ofInstant(it, zone) }, offset, basis)
         }
-        if (segment.kind != "timer_event") {
+        if (segment.kind !in setOf("timer_event", "google_exercise_event")) {
             TrainingTimeText("Начало", time(segment.start, segment.startBasis), true)
             TrainingTimeText("Конец", time(segment.end, segment.endBasis), true)
         }

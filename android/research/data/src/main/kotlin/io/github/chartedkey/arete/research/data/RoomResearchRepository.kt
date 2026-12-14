@@ -124,7 +124,8 @@ class RoomResearchRepository internal constructor(
         savePageWithSettings(sourceId, expected, page, emptyMap())
 
     suspend fun savePageWithSettings(sourceId: SourceId, expected: Checkpoint?, page: ResearchPage,
-        settings: Map<String, String>, requests: Long? = null): WriteOutcome {
+        settings: Map<String, String>, requests: Long? = null,
+        trainingWrite: (suspend () -> Unit)? = null): WriteOutcome {
         val byKey = page.originals.associateBy { it.key }
         val nextCursor = page.nextCursor
         val referenced = page.measurements.mapNotNull { it.originalKey }.toSet()
@@ -168,6 +169,7 @@ class RoomResearchRepository internal constructor(
                 if (requests != null) addSyncTotals(sourceId, SyncTotals(requests, page.measurements.size.toLong(),
                     page.dailyCoverage.count { it.status == Availability.PARTIAL || it.status == Availability.EMPTY }.toLong(),
                     corrections, if (page.dailyCoverage.any { it.status in setOf(Availability.ERROR, Availability.DENIED) }) 1 else 0))
+                trainingWrite?.invoke()
                 val next = Checkpoint((expected?.page ?: 0) + 1, page.nextCursor)
                 rows.upsert(CheckpointRow(sourceId.value, next.page, next.nextCursor))
                 settings.forEach { (key, value) -> rows.upsert(SettingRow(key, value)) }
@@ -175,6 +177,27 @@ class RoomResearchRepository internal constructor(
             }
         } catch (_: InvalidPage) {
             WriteOutcome.InvalidPage
+        }
+    }
+
+    suspend fun replayPage(sourceId: SourceId, page: ResearchPage, trainingWrite: suspend () -> Unit): Boolean {
+        val original = page.originals.singleOrNull() ?: return false
+        val digest = withContext(Dispatchers.IO) { originals.store(original).digest }
+        return try {
+            database.withTransaction {
+                val source = rows.source(sourceId.value) ?: return@withTransaction false
+                if (rows.sourceOriginal(source.id, digest) == null) return@withTransaction false
+                val received = clock.instant().toString()
+                for (measurement in page.measurements) {
+                    if (rows.latestRevision(source.id, measurement.recordId)?.digest == digest) {
+                        saveMeasurement(source, measurement, digest, received, true)
+                    }
+                }
+                trainingWrite()
+                true
+            }
+        } catch (_: InvalidPage) {
+            false
         }
     }
 
@@ -198,13 +221,15 @@ class RoomResearchRepository internal constructor(
             interval.start.toString(), interval.start.toEpochMilli(), interval.endExclusive?.toString(),
             interval.startOffset?.id, interval.endOffset?.id, interval.localDate?.toString(), interval.zone?.id,
             provenance.device?.value, provenance.originApp, provenance.sensor, provenance.method.value,
-            measurement.value, digest, received,
+            measurement.value, digest, received, provenance.attribution?.toJson()?.toString(),
         )
         val samples = measurement.samples.mapIndexed { index, sample ->
             SampleRow(source.id, row.recordId, row.revision, index, sample.time.toString(), sample.value)
         }
         if (assignLocalRevision) {
             val latest = rows.latestRevision(source.id, row.recordId)
+            val oldUpdated = latest?.attribution?.let { org.json.JSONObject(it).toAttribution().updated }
+            if (oldUpdated != null && provenance.attribution?.updated?.let { it < oldUpdated } == true) return false
             if (latest != null && latest == row.copy(revision = latest.revision, digest = latest.digest, receivedAt = latest.receivedAt)
                 && rows.samples(source.id, row.recordId, latest.revision) == samples.map { it.copy(revision = latest.revision) }) return false
             val revision = (latest?.revision ?: 0L) + 1
@@ -226,6 +251,17 @@ class RoomResearchRepository internal constructor(
     override suspend fun history(latestOnly: Boolean): List<HistoryItem> = database.withTransaction {
         rows.history(latestOnly).map { historyItem(it) }
     }
+
+    suspend fun latestMeasurement(source: SourceId): Instant? = rows.latestMeasurement(source.value)?.let(Instant::ofEpochMilli)
+
+    suspend fun recentHistory(): List<HistoryItem> = database.withTransaction {
+        rows.recentHistory().map { historyItem(it) }
+    }
+
+    suspend fun measurementsBetween(sourceId: SourceId, start: Instant, end: Instant, limit: Int): List<HistoryItem> =
+        database.withTransaction {
+            rows.measurementsBetween(sourceId.value, start.toEpochMilli(), end.toEpochMilli(), limit).map { historyItem(it) }
+        }
 
     suspend fun measurementCatalog(): MeasurementCatalog = database.withTransaction {
         MeasurementCatalog(rows.sources().map { it.toSource() }, rows.metrics().map {
@@ -262,7 +298,8 @@ class RoomResearchRepository internal constructor(
             ObservedInterval(Instant.parse(row.start), row.endExclusive?.let(Instant::parse),
                 row.startOffset?.let(ZoneOffset::of), row.endOffset?.let(ZoneOffset::of),
                 row.localDate?.let(LocalDate::parse), row.zone?.let(ZoneId::of)),
-            Provenance(row.device?.let(::DeviceRef), row.originApp, row.sensor, Method(row.method)),
+            Provenance(row.device?.let(::DeviceRef), row.originApp, row.sensor, Method(row.method),
+                row.attribution?.let { org.json.JSONObject(it) }?.toAttribution()),
             row.value, samples)
         return HistoryItem(owner.toSource(), rows.connection(owner.connectionId)?.state == ConnectionState.CONNECTED.name,
             measurement, row.digest, Instant.parse(row.receivedAt))

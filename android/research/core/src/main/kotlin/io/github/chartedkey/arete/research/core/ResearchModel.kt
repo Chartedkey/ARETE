@@ -54,6 +54,20 @@ data class Provenance(
     val originApp: String?,
     val sensor: String?,
     val method: Method,
+    val attribution: OriginAttribution? = null,
+)
+
+data class OriginAttribution(
+    val platform: String? = null,
+    val manufacturer: String? = null,
+    val model: String? = null,
+    val recordingMethod: String? = null,
+    val family: String? = null,
+    val sourceRecord: String? = null,
+    val created: Instant? = null,
+    val updated: Instant? = null,
+    val originalRecordHash: String? = null,
+    val classification: String? = null,
 )
 
 data class ObservedInterval(
