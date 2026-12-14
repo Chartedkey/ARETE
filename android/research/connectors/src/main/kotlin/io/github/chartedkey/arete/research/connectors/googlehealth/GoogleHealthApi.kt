@@ -189,8 +189,10 @@ class GoogleHealthApi internal constructor(
                 refreshed = true
                 grant = credentials.refresh(grant) ?: throw HealthFailure(401)
             } else if (response.status in 500..599 && attempt < 2) {
-                val delayMillis = response.retryAt?.let { java.time.Duration.between(Instant.now(), it).toMillis() } ?: 0L
-                if (delayMillis > 8000) throw HealthFailure(response.status, response.retryAt)
+                val now = Instant.now()
+                val retryAt = response.retryAt
+                if (retryAt != null && retryAt > now.plusSeconds(8)) throw HealthFailure(response.status, retryAt)
+                val delayMillis = retryAt?.takeIf { it > now }?.let { java.time.Duration.between(now, it).toMillis() } ?: 0L
                 pause(maxOf(350L shl attempt, delayMillis))
             } else return checked(response)
         }

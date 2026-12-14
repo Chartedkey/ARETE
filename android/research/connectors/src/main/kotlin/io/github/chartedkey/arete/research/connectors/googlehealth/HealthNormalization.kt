@@ -122,7 +122,8 @@ class GoogleHealthAdapter : SourceAdapter {
         require(envelope.getInt("format") == HEALTH_ARCHIVE_VERSION)
         val resource = HealthResource.valueOf(envelope.getString("resource"))
         val window = HealthWindow(resource, LocalDate.parse(envelope.getString("first")), LocalDate.parse(envelope.getString("endExclusive")))
-        return normalizeClean(window, envelope.objects("points"), null, 0)
+        val replay = normalizeClean(window, envelope.objects("points"), null, 0)
+        return replay.copy(page = replay.page.copy(originals = listOf(original.copy(key = "page"))))
     }
 
     private fun normalizeClean(window: HealthWindow, points: List<JSONObject>, token: String?, unreadable: Int): HealthNormalizedPage {

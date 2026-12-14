@@ -69,6 +69,14 @@ def capture_training(output):
     (output / "training-activity.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
 
 
+def capture_google_health(output):
+    launch()
+    adb("shell", "input", "swipe", "360", "980", "360", "540", "450")
+    tap("Диагностический Bearer")
+    find("Временная диагностика")
+    (output / "google-health-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+
+
 if __name__ == "__main__":
     action = sys.argv[1]
     if action == "seed":
@@ -76,6 +84,8 @@ if __name__ == "__main__":
     elif action == "verify":
         verify_migrated_history()
     elif action == "capture":
-        capture_training(Path(sys.argv[2]))
+        output = Path(sys.argv[2])
+        capture_training(output)
+        capture_google_health(output)
     else:
         raise SystemExit("Expected seed, verify, or capture")

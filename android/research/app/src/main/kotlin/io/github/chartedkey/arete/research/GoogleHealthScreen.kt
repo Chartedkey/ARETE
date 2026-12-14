@@ -8,11 +8,13 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.google.android.gms.auth.api.identity.Identity
@@ -129,7 +131,8 @@ internal fun GoogleHealthPanel(model: ResearchScreenModel) {
                 Column {
                     Text("Вставьте краткоживущий access token. Он хранится только до отключения или завершения процесса.")
                     OutlinedTextField(token, { if (it.length <= 8192) token = it },
-                        label = { Text("Access token") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                        label = { Text("Access token") }, visualTransformation = PasswordVisualTransformation(), singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
                 }
             },
             confirmButton = {
@@ -171,7 +174,8 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
         Text("Последнее измерение с подтверждённым временем · ${latest ?: "—"}")
         if (coverage) {
             for ((metric, days) in rows.filter { it.metricId.value.count { c -> c == '.' } == 1 }.groupBy { it.metricId }) {
-                Text("${metric.value.substringAfter('.')}: " + days.groupingBy { it.status }.eachCount().entries.joinToString { "${it.key} ${it.value}" })
+                val statuses = days.groupingBy { coverageStatusLabels(it).joinToString(" · ") }.eachCount()
+                Text("${metric.value.substringAfter('.')} · " + statuses.entries.joinToString { "${it.key} ${it.value}" })
             }
         }
     }
