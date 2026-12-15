@@ -1,6 +1,7 @@
 package io.github.chartedkey.arete.research
 
 import io.github.chartedkey.arete.research.connectors.garmin.*
+import io.github.chartedkey.arete.research.connectors.coros.COROS_ARCHIVE_MEDIA
 import io.github.chartedkey.arete.research.connectors.googlehealth.*
 import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.data.*
@@ -100,7 +101,7 @@ private val civilResources = HealthResource.entries.filter { it.time == HealthTi
 internal fun ExportPoint.observedTime(): String? = when {
     sample != null -> sample
     civilResources.any(metric::startsWith) -> null
-    metric.startsWith("garmin.") && end == null && startOffset == null && start == "${date}T00:00:00Z" -> null
+    (metric.startsWith("garmin.") || metric.startsWith("coros.")) && end == null && startOffset == null && start == "${date}T00:00:00Z" -> null
     else -> start
 }
 
@@ -150,7 +151,7 @@ internal class ResearchArchive(private val reads: ResearchReads, private val tra
                         row(id, s.sources.getValue(key.source), ref.origin, ref.revision, metadata.current, metadata.decoder,
                             doc?.type ?: workout.type, kind, time, through,
                             if (summary) start?.offset else if (time != null) doc?.activityClocks?.fitOffsetAt(time) else null,
-                            end?.offset.takeIf { summary }, start?.local.takeIf { summary }, end?.local.takeIf { summary },
+                            end?.offset.takeIf { summary }, (start?.local ?: doc?.calendarDate).takeIf { summary }, end?.local.takeIf { summary },
                             value?.metric, value?.value, value?.unit, value?.method, attribution?.platform,
                             attribution?.manufacturer, attribution?.model, attribution?.recordingMethod, ref.part, cleaned,
                             code, doc?.device?.value)
@@ -195,14 +196,14 @@ internal class ResearchArchive(private val reads: ResearchReads, private val tra
         for ((digest, source) in pages) {
             currentCoroutineContext().ensureActive()
             val original = checkNotNull(reads.cleaned(source, digest))
-            require(original.mediaType in setOf(GARMIN_CLEANED_MEDIA_TYPE, HEALTH_ARCHIVE_MEDIA))
+            require(original.mediaType in setOf(GARMIN_CLEANED_MEDIA_TYPE, HEALTH_ARCHIVE_MEDIA, COROS_ARCHIVE_MEDIA))
             archive.entry("api/$digest.json") { it.write(original.bytes); 1L }
         }
         for ((digest, key) in responses) {
             currentCoroutineContext().ensureActive()
             if (digest in pages) continue
             val original = checkNotNull(training.providerOriginal(key.first, key.second))
-            require(original.mediaType in setOf(GARMIN_TRAINING_JSON_MEDIA_TYPE, HEALTH_ARCHIVE_MEDIA))
+            require(original.mediaType in setOf(GARMIN_TRAINING_JSON_MEDIA_TYPE, HEALTH_ARCHIVE_MEDIA, COROS_ARCHIVE_MEDIA))
             archive.entry("api/$digest.json") { it.write(original.bytes); 1L }
         }
         archive.entry("README.txt") { it.write(FORMAT.encodeToByteArray()); 1L }
@@ -220,6 +221,7 @@ measurements.csv: скаляр или отсчёт ряда; source + record + r
 current — последняя ревизия записи по всей базе, включая ревизии за пределами выбранного периода.
 interval_start_index_utc
 может быть технической полуночью календарных суток. start_offset/end_offset относятся к границам интервала.
+Для COROS local может содержать только дату. UTC и смещение тогда неизвестны.
 training.csv: workout + origin + part + revision. summary, point, segment/* или unavailable.
 PROVIDER_SUMMARY и PROVIDER_DETAIL — API, ORIGINAL — декодированный FIT. current — актуальная ревизия.
 overlapping_workouts: номера через |, только совпадение времени [начало, конец) в том же источнике с

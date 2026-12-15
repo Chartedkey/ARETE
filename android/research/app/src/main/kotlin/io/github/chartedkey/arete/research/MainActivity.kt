@@ -342,7 +342,7 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
     private var googleJob: Job? = null
 
     val coros = CorosController(graph, viewModelScope) {
-        state = state.copy(connections = repository.connections(), catalog = repository.measurementCatalog())
+        state = state.copy(connections = repository.connections(), catalog = repository.measurementCatalog(), recent = repository.recentHistory())
     }
 
     var googleAuthorization: GoogleAuthorization? by mutableStateOf(null)
@@ -497,7 +497,7 @@ private fun ResearchApp(
     var garminDialog by remember { mutableStateOf(false) }
     var garminReplacement by remember { mutableStateOf<Connection?>(null) }
     var confirmDemoDeletion by rememberSaveable { mutableStateOf(false) }
-    val garminLabels = remember(model) { model.garminMetrics.associate { it.id to it.label } }
+    val garminLabels = remember(model) { (model.garminMetrics + CorosMetric.entries.map { it.definition }).associate { it.id to it.label } }
     val update by model.updater.state.collectAsState()
     val measurementState = rememberSaveableStateHolder()
     MaterialTheme(colorScheme = if (useDark) dark else light) {

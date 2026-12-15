@@ -47,6 +47,13 @@ class RoomResearchRepository internal constructor(
                     rows.insert(DeviceRow(device.connectionId.value, device.ref.value, device.model, device.evidence))
                 }
             }
+            registerMetrics(metrics)
+        }
+    }
+
+    // Older connections can gain new metrics without replacing their source or history.
+    suspend fun registerMetrics(metrics: List<MetricDefinition>) {
+        database.withTransaction {
             for (metric in metrics) {
                 val row = MetricRow(metric.id.value, metric.label, metric.canonicalUnit.value, metric.kind.name)
                 val existing = rows.metric(row.id)

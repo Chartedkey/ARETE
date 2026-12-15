@@ -93,7 +93,7 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
 
     suspend fun discover(): Set<String> {
         val init = rpc("initialize", JSONObject().put("protocolVersion", "2025-06-18")
-            .put("capabilities", JSONObject()).put("clientInfo", JSONObject().put("name", "ARETE Research").put("version", "0.4.3")))
+            .put("capabilities", JSONObject()).put("clientInfo", JSONObject().put("name", "ARETE Research").put("version", "0.4.4")))
         version = init.string("protocolVersion")
         expect(version in setOf("2025-03-26", "2025-06-18", "2025-11-25"))
         // COROS's stateless login helper goes directly from initialize to tools/list.
@@ -130,7 +130,7 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
         val schema = tools[name] ?: throw CorosFailure(CorosProblem.TOOL_UNAVAILABLE)
         expect(name in readable && valid(schema, arguments), CorosProblem.TOOL_UNAVAILABLE)
         val result = rpc("tools/call", JSONObject().put("name", name).put("arguments", arguments))
-        expect(!result.optBoolean("isError"))
+        if (result.optBoolean("isError")) throw CorosFailure(CorosProblem.PROTOCOL, toolError = true)
         return result
     }
 

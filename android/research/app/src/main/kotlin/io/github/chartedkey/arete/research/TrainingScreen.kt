@@ -73,7 +73,7 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
                 } else {
                     item {
                         Panel {
-                            Text("Загрузка истории", style = MaterialTheme.typography.titleMedium)
+                            Text("Загрузка истории Garmin", style = MaterialTheme.typography.titleMedium)
                             if (linked.size > 1) {
                                 TrainingSelect("Подключение", "Выбрать Garmin", sourceToSync,
                                     linked.map { it.id.value to it.label }, { sourceToSync = it })
@@ -119,7 +119,7 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
                             Panel {
                                 Text(activityLabel(entry.type), style = MaterialTheme.typography.titleMedium)
                                 Text(entry.source.label)
-                                if (entry.provider != GOOGLE_HEALTH) Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
+                                if (entry.provider == GARMIN_PROVIDER) Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
                                 TextButton(onClick = { selectedRecord = entry.key.externalId; recordSource = entry.key.source.value }) {
                                     Text("Открыть тренировку")
                                 }
@@ -156,7 +156,7 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
         Panel {
             Text(entry.source.label)
             Text("Сводка · ${trainingStatus(entry.summary)}")
-            if (entry.provider != GOOGLE_HEALTH) {
+            if (entry.provider == GARMIN_PROVIDER) {
                 Text("Подробности · ${trainingStatus(entry.detail)}")
                 Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
                 attempts[entry.key]?.let { Text(fitDiagnosticText(it), style = MaterialTheme.typography.bodySmall) }
@@ -191,7 +191,8 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
                         Text("Повторно нормализовать ответы Garmin")
                     }
                 }
-            } else Text("Google Health · данные тренировки и локальный архив JSON")
+            } else if (entry.provider == GOOGLE_HEALTH) Text("Google Health · данные тренировки и локальный архив JSON")
+            else Text("COROS · сводка тренировки")
             TextButton(onClick = { showHistory = !showHistory }) {
                 Text(if (showHistory) "К актуальным данным" else "История ревизий")
             }
@@ -298,6 +299,7 @@ private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallbac
             }
             document.fileCreatorModelCode?.let { Text("Код модели создателя файла · $it") }
             val fit = version.origin == TrainingOrigin.ORIGINAL
+            document.calendarDate?.let { Text("Дата по календарю источника · $it") }
             TrainingTimeText("Начало", document.start, fit)
             TrainingTimeText("Окончание", document.end, fit)
             if (fit) for (clock in document.activityClocks) TrainingTimeText("Отметка Activity", clock, true)

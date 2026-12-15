@@ -67,7 +67,7 @@ class TrainingRepository internal constructor(private val database: ResearchData
             val state = dao.activity(key.source.value, key.externalId) ?: TrainingRow(
                 key.source.value, id, null, null, null, "PENDING", "PENDING", "PENDING", "PENDING", null, null, null, null,
             )
-            dao.upsert(state.copy(type = document.type ?: state.type, date = document.start?.date?.toString() ?: state.date,
+            dao.upsert(state.copy(type = document.type ?: state.type, date = (document.start?.date ?: document.calendarDate)?.toString() ?: state.date,
                 summary = TrainingStatus.AVAILABLE.name))
             require(sourceRecord == null || sourceRecord.data == document)
             saveVersion(key, TrainingOrigin.PROVIDER_SUMMARY, document, sourceRecord = sourceRecord)

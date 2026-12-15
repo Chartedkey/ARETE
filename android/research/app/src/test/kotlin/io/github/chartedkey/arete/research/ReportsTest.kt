@@ -30,6 +30,7 @@ class ReportsTest {
             sample = null, value = null, startOffset = null)
         assertNull(civil.observedTime())
         assertNull(civil.copy(metric = "garmin.steps", start = "2025-03-05T00:00:00Z").observedTime())
+        assertNull(civil.copy(metric = "coros.sleep.score", start = "2025-03-05T00:00:00Z").observedTime())
         csv.row("a\rb\nc", null, 0.0)
         assertTrue(writer.toString().endsWith("\"a\rb\nc\",,0.0\r\n"))
     }

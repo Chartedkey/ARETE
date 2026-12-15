@@ -14,6 +14,7 @@ internal object TrainingDocumentCodec {
             .put("device", document.device?.value).put("fileCreator", document.fileCreatorModelCode)
             .put("values", encodeValues(document.values))
             .put("sourceAttribution", document.sourceAttribution?.toJson())
+            .put("calendarDate", document.calendarDate?.toString())
             .put("activityClocks", document.activityClocks.takeIf { it.isNotEmpty() }?.let { clocks ->
                 JSONArray(clocks.map(::encodeTime))
             }).toString())
@@ -67,7 +68,8 @@ internal object TrainingDocumentCodec {
             header.optJSONObject("end")?.let(::decodeTime), header.string("device")?.let(::DeviceRef),
             values(header), points, segments, header.string("fileCreator"),
             if (clocks == null) emptyList() else (0 until clocks.length()).map { decodeTime(clocks.getJSONObject(it)) },
-            header.optJSONObject("sourceAttribution")?.toAttribution())
+            header.optJSONObject("sourceAttribution")?.toAttribution(),
+            header.string("calendarDate")?.let(java.time.LocalDate::parse))
     }
 
     private fun encodeTime(time: TrainingTime) = JSONObject().put("utc", time.instant?.toString())

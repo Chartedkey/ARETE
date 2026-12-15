@@ -1,6 +1,7 @@
 package io.github.chartedkey.arete.research
 
 import io.github.chartedkey.arete.research.connectors.fit.FitTrainingDecoder
+import io.github.chartedkey.arete.research.connectors.coros.CorosMetric
 import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import io.github.chartedkey.arete.research.connectors.googlehealth.*
 import io.github.chartedkey.arete.research.core.*
@@ -32,12 +33,12 @@ internal fun diagnosticSource(alias: String, state: ConnectionState, checkpoint:
 
 internal suspend fun ResearchApplication.diagnosticReport(): String = withContext(Dispatchers.IO) {
     val repo = repository
-    val known = (googleAdapter.descriptor.metrics + garminAdapter.descriptor.metrics).map { it.id }.toSet()
+    val known = (googleAdapter.descriptor.metrics + garminAdapter.descriptor.metrics + CorosMetric.entries.map { it.definition }).map { it.id }.toSet()
     val connections = repo.connections().associateBy { it.id }
     val sources = repo.measurementCatalog().sources
     buildString {
         appendLine("ARETE Research ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ${Instant.now()}")
-        appendLine("${FitTrainingDecoder().version} · Garmin/2 · Garmin Activity/1 · Google Health v4/1")
+        appendLine("${FitTrainingDecoder().version} · Garmin/2 · Garmin Activity/1 · Google Health v4/1 · COROS MCP/1")
         coros.responseIssuerSupport?.let {
             appendLine("COROS OAuth · authorization_response_iss_parameter_supported=$it")
         }

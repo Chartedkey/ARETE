@@ -18,7 +18,7 @@ enum class CorosProblem {
 }
 
 class CorosFailure(val problem: CorosProblem, val retryAfter: String? = null,
-                   internal val bodyStarted: Boolean = false) : Exception(problem.name)
+                   internal val bodyStarted: Boolean = false, val toolError: Boolean = false) : Exception(problem.name)
 
 internal fun expect(valid: Boolean, problem: CorosProblem = CorosProblem.PROTOCOL) {
     if (!valid) throw CorosFailure(problem)
