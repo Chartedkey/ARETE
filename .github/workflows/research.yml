@@ -102,7 +102,7 @@ jobs:
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
           ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
-            -PresearchVersionName=0.4.2 -PresearchVersionCode=15
+            -PresearchVersionName=0.4.3 -PresearchVersionCode=16
           phase="emulator boot"
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
@@ -141,7 +141,7 @@ jobs:
             install_baseline "$1" "$2"
             adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             account_after_restart seed
-            phase="update $1 with encrypted bindings to 0.4.2"
+            phase="update $1 with encrypted bindings to 0.4.3"
             adb install -r app/build/outputs/apk/debug/app-debug.apk
             account_after_restart verify
             adb uninstall io.github.chartedkey.arete.research.test
@@ -149,6 +149,7 @@ jobs:
           }
           check_account_upgrade 0.4.0 d6905006d9cf44c48a568781db220e7b009df4d380b4f52a72d1ee523bd58d46
           check_account_upgrade 0.4.1 72dd74aaacfe72eff61e4b22e0aa83bf2f1f87e3674cbb110cccfe7b1f0ef754
+          check_account_upgrade 0.4.2 d428b8161c81940c732547099928d9f339fba6d17e26939931d97f4976d34461
           install_baseline 0.3.4 8f9cd8b0bd120a502e57bace6e9efd39cb8ab5fbaf12ee5eb4214d04f1b8e40d
           # Isolate the provider upgrade fixture from the existing UI smoke test.
           adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
@@ -160,7 +161,7 @@ jobs:
             require_tests "$RUNNER_TEMP/arete-upgrade-$1.log" 'OK (1 test)'
           }
           check_history seed
-          phase="install 0.4.2 update"
+          phase="install 0.4.3 update"
           adb install -r app/build/outputs/apk/debug/app-debug.apk
           check_history verify
           phase="verify updates and history in app UI"
