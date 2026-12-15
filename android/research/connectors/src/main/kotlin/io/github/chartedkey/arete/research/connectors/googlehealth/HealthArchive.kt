@@ -6,7 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val HEALTH_ARCHIVE_VERSION = 1
-internal const val HEALTH_ARCHIVE_MEDIA = "application/vnd.arete.google-health+json"
+const val HEALTH_ARCHIVE_MEDIA = "application/vnd.arete.google-health+json"
 internal val HEALTH_DATE_TIME = Regex("[0-9T:Z+.\\-]{10,40}")
 internal val HEALTH_DURATION = Regex("-?[0-9]{1,14}(\\.[0-9]{1,9})?s")
 private val modelText = Regex("[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,47}")

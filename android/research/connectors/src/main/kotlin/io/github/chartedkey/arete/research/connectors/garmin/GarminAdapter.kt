@@ -136,12 +136,14 @@ class GarminAdapter internal constructor(
         if (connection.provider != GARMIN_PROVIDER || connection.state != ConnectionState.CONNECTED) {
             return PageResult.Failed(SourceFailure.NotConnected)
         }
+        var http: Int? = null
         fun status(availability: Availability) = PageResult.Received(
             ResearchPage(emptyList(), emptyList(), request.metrics.associateWith { availability }, null,
-                dailyCoverage = request.coverage(availability, asOf))
+                dailyCoverage = request.coverage(availability, asOf)), httpStatus = http
         )
         return try {
             val response = session(connection.id).get(if (legacyPath) request.endpoint.path(request.first) else request.path())
+            http = response.status
             when (response.status) {
                 200 -> {
                     val body = response.body?.takeUnless(String::isBlank)?.let { JSONTokener(it).nextValue() }

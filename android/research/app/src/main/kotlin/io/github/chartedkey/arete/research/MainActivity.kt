@@ -371,12 +371,15 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
                 googleMessage = "Остановлено. Полученные страницы и позиция сохранены."
                 throw cancelled
             } catch (failure: HealthFailure) {
-                googleMessage = when (failure.status) {
+                googleMessage = if (failure.reason == HealthReason.NETWORK) {
+                    "Нет связи с Google Health. Проверьте сеть и продолжите с сохранённой позиции."
+                } else when (failure.status) {
                     401 -> "Сессия истекла. Подтвердите доступ Google Health."
                     403 -> "Google Health отклонил запрос. Проверьте разрешения."
                     409 -> "Play services не вернули аккаунт для отзыва. Отзовите доступ в настройках аккаунта Google."
                     429 -> "Достигнут лимит Google Health. Следующая попытка · ${failure.retryAt ?: "позже"}."
-                    else -> "Не удалось выполнить операцию Google Health · HTTP ${failure.status}."
+                    in 500..599 -> "Сервис недоступен. Позиция сохранена. Повторите после ${failure.retryAt ?: "восстановления связи"}."
+                    else -> "Не удалось выполнить операцию Google Health · ${failure.reason}."
                 }
             } catch (_: Exception) {
                 googleMessage = "Не удалось выполнить операцию Google Health. Сохранённая история доступна."
@@ -437,6 +440,7 @@ private fun ResearchApp(
 ) {
     val state = model.state
     var tab by rememberSaveable { mutableStateOf(Tab.OVERVIEW) }
+    var showReports by rememberSaveable { mutableStateOf(false) }
     var showSummary by rememberSaveable { mutableStateOf(false) }
     var showTraining by rememberSaveable { mutableStateOf(false) }
     var showGoogleHealth by rememberSaveable { mutableStateOf(false) }
@@ -452,6 +456,10 @@ private fun ResearchApp(
             androidx.activity.compose.BackHandler { setShowUpdates(false) }
             UpdateScreen(update, model, { setShowUpdates(false) }, openInstallAccess, openConfirmation,
                 notificationsAllowed, openNotificationAccess)
+            return@MaterialTheme
+        }
+        if (showReports) {
+            ReportsScreen(model) { showReports = false }
             return@MaterialTheme
         }
         if (showTraining) {
@@ -552,6 +560,9 @@ private fun ResearchApp(
                         Tab.ARCHIVE -> measurementDay(checkNotNull(day), model, summary = false)
                         Tab.SETTINGS -> item {
                             Panel {
+                                OutlinedButton(onClick = { showReports = true }, enabled = !state.busy) {
+                                    Text("Диагностика и экспорт")
+                                }
                                 Text("Тема", style = MaterialTheme.typography.titleMedium)
                                 for (appearance in Appearance.entries) {
                                     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {

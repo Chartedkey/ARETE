@@ -26,6 +26,7 @@ class RoomResearchRepository internal constructor(
     private val clock: Clock = Clock.systemUTC(),
 ) : ResearchRepository {
     private val rows = database.rows()
+    val reports = ResearchReads(database, originals)
 
     override suspend fun register(connection: Connection, source: Source, devices: List<Device>, metrics: List<MetricDefinition>) {
         require(source.connectionId == connection.id && devices.all { it.connectionId == connection.id })

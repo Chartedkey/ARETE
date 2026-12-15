@@ -228,6 +228,8 @@ internal class GarminTrainingSync(
             phase(FitDownloadStage.CANCELLED)
             throw cancelled
         } finally {
+            updater.rememberEvent(research, key.source, SyncEvent(SyncResult.FIT, status = attempt.status,
+                bytes = attempt.receivedBytes, fit = attempt.stage))
             lastFitAttempts.update { previous ->
                 val updated = (previous - key) + (key to attempt)
                 if (updated.size > 200) updated - updated.keys.first() else updated

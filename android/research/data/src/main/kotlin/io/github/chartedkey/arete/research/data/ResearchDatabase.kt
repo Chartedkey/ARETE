@@ -96,6 +96,8 @@ internal interface ResearchDao {
     suspend fun hasDevice(connectionId: String, ref: String): Boolean
     @Query("SELECT * FROM metrics WHERE id = :id") suspend fun metric(id: String): MetricRow?
     @Query("SELECT * FROM metrics ORDER BY label, id") suspend fun metrics(): List<MetricRow>
+    @Query("SELECT DISTINCT metricId FROM measurement_revisions WHERE sourceId = :source")
+    suspend fun recordedMetrics(source: String): List<String>
     @Query("SELECT digest FROM measurement_revisions WHERE digest IS NOT NULL UNION SELECT digest FROM source_originals")
     suspend fun referencedDigests(): List<String>
 
@@ -118,6 +120,8 @@ internal interface ResearchDao {
     @Query("SELECT digest FROM source_originals WHERE sourceId = :sourceId ORDER BY digest") suspend fun sourceOriginals(sourceId: String): List<String>
     @Query("SELECT original_blobs.* FROM original_blobs JOIN source_originals USING(digest) WHERE sourceId = :sourceId AND digest = :digest")
     suspend fun sourceOriginal(sourceId: String, digest: String): OriginalRow?
+    @Query("SELECT * FROM original_blobs WHERE digest = :digest AND EXISTS (SELECT 1 FROM measurement_revisions WHERE sourceId = :source AND digest = :digest)")
+    suspend fun exportOriginal(source: String, digest: String): OriginalRow?
     @Query("SELECT * FROM checkpoints WHERE sourceId = :sourceId") suspend fun checkpoint(sourceId: String): CheckpointRow?
     @Query("SELECT * FROM metric_availability WHERE sourceId = :sourceId") suspend fun availability(sourceId: String): List<AvailabilityRow>
     @Query("SELECT * FROM daily_coverage WHERE sourceId = :sourceId AND date BETWEEN :first AND :last ORDER BY date, metricId")

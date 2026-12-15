@@ -123,7 +123,22 @@ internal class GarminSync(
         start: LocalDate,
         mode: GarminSyncMode = GarminSyncMode.INCREMENTAL,
         progress: (GarminProgress) -> Unit,
-    ): String = exclusive { collectExclusive(connection, start, mode, progress) }
+    ): String = exclusive {
+        val source = source(connection.id)
+        try {
+            val message = collectExclusive(connection, start, mode, progress)
+            val state = when {
+                repository.checkpoint(source)?.complete == false -> SyncResult.RUNNING
+                repository.setting(key(connection.id, "partial")) == "true" -> SyncResult.GAPS
+                else -> SyncResult.DONE
+            }
+            updater.rememberEvent(repository, source, SyncEvent(state, stats = repository.stats(source)))
+            message
+        } catch (failure: Exception) {
+            updater.rememberEvent(repository, source, SyncEvent(failure.result()))
+            throw failure
+        }
+    }
 
     private suspend fun collectExclusive(
         connection: Connection,
@@ -148,12 +163,13 @@ internal class GarminSync(
         val requests = withContext(Dispatchers.Default) { plan.requests }
         // The starting checkpoint page is unique within this source, even when both plans start at index zero.
         val position = if (resume) checkNotNull(storedPosition) else GarminPosition((checkpoint?.page ?: 0) + 1, 0)
+        var stats = if (resume) repository.stats(sourceId) else SyncStats()
         if (!resume) {
             checkpoint = updater.coordinatedWrite {
                 val nextCursor = if (requests.isEmpty()) null else position.encode()
                 repository.savePageWithSettings(sourceId, checkpoint, ResearchPage(emptyList(), emptyList(), emptyMap(), nextCursor),
                     mapOf(key(id, "start") to start.toString(), key(id, "partial") to "false",
-                        key(id, "plan") to plan.encode())).accepted()
+                        key(id, "plan") to plan.encode(), statsKey(sourceId) to stats.json().toString())).accepted()
             }
         }
         if (requests.isEmpty()) return "За выбранный период пропусков для догрузки нет."
@@ -184,7 +200,15 @@ internal class GarminSync(
                         partial = partial || error
                         val done = pageIndex == requests.lastIndex
                         val next = if (done) null else position.copy(index = pageIndex + 1).encode()
+                        val count = page.measurements.size
+                        stats = stats.copy(pages = stats.pages + 1, received = stats.received + count,
+                            processed = stats.processed + count, errors = stats.errors + if (error) 1 else 0,
+                            empty = stats.empty + page.dailyCoverage.count { it.status == Availability.EMPTY && !it.provisional },
+                            provisional = stats.provisional + page.dailyCoverage.count { it.provisional })
+                        if (error) updater.rememberEvent(repository, sourceId, SyncEvent(SyncResult.GAPS,
+                            endpoint = request.endpoint, status = result.httpStatus))
                         val settings = buildMap {
+                            put(statsKey(sourceId), stats.json().toString())
                             put(key(id, "partial"), partial.toString())
                             if (!error && page.dailyCoverage.any { it.status in setOf(Availability.AVAILABLE, Availability.PARTIAL, Availability.EMPTY) }) {
                                 put(key(id, "lastSuccess"), now().toString())
