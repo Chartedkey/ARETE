@@ -56,7 +56,8 @@ internal fun sseResult(body: String, id: Int): JSONObject? =
 
 enum class CorosMcpStage { INITIALIZE, INITIALIZED, TOOLS_LIST, TOOL_CALL, DEVICE_FORMAT }
 
-data class CorosMcpFailure(val stage: CorosMcpStage, val httpStatus: Int?, val problem: CorosProblem)
+data class CorosMcpFailure(val stage: CorosMcpStage, val httpStatus: Int?, val problem: CorosProblem,
+                           val deviceFormat: DeviceFormat? = null)
 
 internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
     init { expect(!grant.needsConfirmation && !grant.rotationPending, CorosProblem.ACCOUNT_MISMATCH) }
@@ -92,7 +93,7 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
 
     suspend fun discover(): Set<String> {
         val init = rpc("initialize", JSONObject().put("protocolVersion", "2025-06-18")
-            .put("capabilities", JSONObject()).put("clientInfo", JSONObject().put("name", "ARETE Research").put("version", "0.4.2")))
+            .put("capabilities", JSONObject()).put("clientInfo", JSONObject().put("name", "ARETE Research").put("version", "0.4.3")))
         version = init.string("protocolVersion")
         expect(version in setOf("2025-03-26", "2025-06-18", "2025-11-25"))
         // COROS's stateless login helper goes directly from initialize to tools/list.
@@ -133,10 +134,10 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
         return result
     }
 
-    suspend fun devices(): List<String?> {
+    suspend fun devices(): DeviceResult {
         val result = call("queryDevices", JSONObject())
         stage = CorosMcpStage.DEVICE_FORMAT
-        return deviceModels(result)
+        return decodeDevices(result)
     }
 
     suspend fun close() {
@@ -149,41 +150,6 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
             throw cancelled
         } catch (_: CorosFailure) {
             // Session termination is optional. HTTP streams are closed independently.
-        }
-    }
-}
-
-internal fun deviceModels(result: JSONObject): List<String?> {
-    fun devices(value: Any?, depth: Int): JSONArray? {
-        if (depth > 4) return null
-        if (value is JSONArray) return value
-        if (value !is JSONObject) return null
-        for (key in listOf("devices", "deviceList", "data", "list", "result")) {
-            devices(value.opt(key), depth + 1)?.let { return it }
-        }
-        return null
-    }
-    var rows = devices(result.opt("structuredContent"), 0)
-    if (rows == null) {
-        val content = result.optJSONArray("content") ?: throw CorosFailure(CorosProblem.PROTOCOL)
-        for (i in 0 until content.length()) {
-            val item = content.getJSONObject(i)
-            if (item.optString("type") != "text") continue
-            val text = item.string("text").trim()
-            rows = when {
-                text.startsWith("[") -> JSONArray(text)
-                text.startsWith("{") -> devices(json(text), 0)
-                else -> null
-            }
-            if (rows != null) break
-        }
-    }
-    val devices = rows ?: throw CorosFailure(CorosProblem.PROTOCOL)
-    expect(devices.length() <= 128)
-    return (0 until devices.length()).map { index ->
-        val device = devices.getJSONObject(index)
-        listOf("model", "deviceModel", "modelName", "deviceName", "name").firstNotNullOfOrNull { field ->
-            (device.opt(field) as? String)?.trim()?.takeIf { it.length in 1..100 && it.none(Char::isISOControl) }
         }
     }
 }

@@ -19,6 +19,8 @@ internal class CorosController(
         private set
     var message by mutableStateOf<String?>(null)
         private set
+    var modelsCurrent by mutableStateOf(false)
+        private set
     var models by mutableStateOf<List<String?>?>(null)
         private set
     var tools by mutableStateOf(emptySet<String>())
@@ -41,6 +43,7 @@ internal class CorosController(
             try {
                 previous?.join()
                 busy = true
+                modelsCurrent = false
                 message = action()
             } catch (cancelled: CancellationException) {
                 message = "Запрос COROS остановлен."
@@ -90,6 +93,8 @@ internal class CorosController(
 
     private fun connected(info: CorosConnection): String {
         tools = info.tools
+        modelsCurrent = info.models != null
+        if (!modelsCurrent) return "COROS MCP подключён. Не удалось распознать список устройств."
         return "Подключено · ${info.issuer}"
     }
 
@@ -131,7 +136,8 @@ internal fun CorosPanel(controller: CorosController, otherBusy: Boolean) {
             controller.message?.let { Text(it) }
             if (controller.linked) {
                 controller.models?.let { models ->
-                    if (models.isEmpty()) Text("Нет привязанных устройств")
+                    if (controller.modelsCurrent && models.isEmpty()) Text("Нет привязанных устройств")
+                    if (!controller.modelsCurrent && models.isNotEmpty()) Text("Последние сохранённые устройства")
                     models.forEach { Text(it ?: "Модель не указана") }
                 }
                 if (controller.tools.isNotEmpty()) {
