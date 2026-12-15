@@ -162,7 +162,7 @@ jobs:
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
-          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (10 tests)'
+          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (12 tests)'
           phase="update instrumentation"
           adb install -r update/build/outputs/apk/androidTest/debug/update-debug-androidTest.apk
           adb shell am instrument -w -e class io.github.chartedkey.arete.research.update.AndroidUpdateTest,io.github.chartedkey.arete.research.update.UpdateOfferTest \
