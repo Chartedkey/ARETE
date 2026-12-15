@@ -101,14 +101,15 @@ class UpgradeExportTest {
                     app.googleSync.pendingPlan(ConnectionId(source.value.substringAfter('.'))))
             } else assertEquals("garmin2/1", repo.checkpoint(source)?.nextCursor)
         }
-        val selection = ExportSelection(date, date, sources, setOf(MetricId("garmin.heart_rate"),
-            MetricId("google-health.heart-rate.beatsPerMinute")), emptyList())
-        assertCsv(app, repo, selection, 4)
-        assertCsv(app, repo, selection.copy(last = date.plusDays(1)), 6)
+        assertCsv(app, repo, sources, date, 4)
+        assertCsv(app, repo, sources, date.plusDays(1), 6)
     }
 
-    private suspend fun assertCsv(app: ResearchApplication, repo: RoomResearchRepository, selection: ExportSelection,
-                                  expectedRows: Int) {
+    // JUnit resolves test class method signatures while 0.3.1 is still installed.
+    private suspend fun assertCsv(app: ResearchApplication, repo: RoomResearchRepository, sources: Map<SourceId, String>,
+                                  through: LocalDate, expectedRows: Int) {
+        val selection = ExportSelection(date, through, sources, setOf(MetricId("garmin.heart_rate"),
+            MetricId("google-health.heart-rate.beatsPerMinute")), emptyList())
         val bytes = ByteArrayOutputStream()
         ResearchArchive(repo.reports, app.training).write(selection, bytes)
         ZipInputStream(bytes.toByteArray().inputStream()).use {
