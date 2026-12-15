@@ -92,6 +92,10 @@ class RoomResearchRepository internal constructor(
     suspend fun checkpointWithSetting(sourceId: SourceId, key: String): Pair<Checkpoint?, String?> =
         database.withTransaction { checkpoint(sourceId) to rows.setting(key) }
 
+    // A report must not pair the new plan with the preceding plan's position or counters.
+    suspend fun checkpointWithSettings(sourceId: SourceId, keys: List<String>): Pair<Checkpoint?, Map<String, String?>> =
+        database.withTransaction { checkpoint(sourceId) to keys.associateWith { rows.setting(it) } }
+
     override suspend fun availability(sourceId: SourceId): Map<MetricId, Availability> =
         rows.availability(sourceId.value).associate { MetricId(it.metricId) to Availability.valueOf(it.status) }
 

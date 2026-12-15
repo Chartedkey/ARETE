@@ -21,9 +21,10 @@ internal fun safeCursor(checkpoint: Checkpoint?) = when {
 }
 
 internal fun diagnosticSource(alias: String, state: ConnectionState, checkpoint: Checkpoint?,
-                              totals: SyncTotals, stats: SyncStats?, events: List<SyncEvent>) = buildString {
+                              totals: SyncTotals, stats: SyncStats?, events: List<SyncEvent>, plan: String = "") = buildString {
     appendLine("$alias · $state · курсор: ${safeCursor(checkpoint)}")
     appendLine("Всего запросов по журналу ${totals.requests}, записей ${totals.records}, исправлений ${totals.corrections}, ошибок ${totals.errors}")
+    append(plan)
     stats?.let { appendLine("Последний план · ${it.text()}") }
     for (event in events.asReversed()) appendLine(event.text())
 }
@@ -39,14 +40,21 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
         appendLine("Google Play Services · ${googleSession.available}")
         appendLine("Garmin: счётчики записей относятся к нормализованным измерениям. Google Health: к записям API.")
         appendLine("EMPTY — нет измерений, PARTIAL — неполно, ERROR — ошибка загрузки, DENIED — отказ доступа.")
+        appendLine("Google Health · DONE — план закрыт, GAPS — закрыт с пропусками, включая EMPTY, PENDING — есть незакрытые окна или курсор.")
         if (sources.isEmpty()) appendLine("Нет подключений")
         for ((i, source) in sources.withIndex()) {
             val connection = connections.getValue(source.connectionId)
             val id = source.id
             appendLine()
-            append(diagnosticSource(sourceAlias(connection, i + 1), connection.state, repo.checkpoint(id),
-                repo.syncTotals(id), repo.setting(statsKey(id))?.let { SyncStats.read(org.json.JSONArray(it)) },
-                journal(repo.setting(journalKey(id)))))
+            val google = connection.provider == GOOGLE_HEALTH
+            val planKey = GoogleHealthSync.setting(connection.id, "plan")
+            val positionKey = GoogleHealthSync.setting(connection.id, "position")
+            val keys = listOf(journalKey(id), statsKey(id)) + if (google) listOf(planKey, positionKey) else emptyList()
+            val (checkpoint, settings) = repo.checkpointWithSettings(id, keys)
+            val events = journal(settings[journalKey(id)])
+            val plan = if (google) healthPlanReport(checkpoint, settings[planKey], settings[positionKey], events.lastOrNull()) else ""
+            append(diagnosticSource(sourceAlias(connection, i + 1), connection.state, checkpoint,
+                repo.syncTotals(id), settings[statsKey(id)]?.let { SyncStats.read(org.json.JSONArray(it)) }, events, plan))
             repo.latestMeasurement(id)?.let { appendLine("Последнее измерение с подтверждённым временем · $it") }
             if (source.synthetic) continue
             if (connection.provider == GOOGLE_HEALTH) {
@@ -55,8 +63,6 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
                     googleSession.diagnostic -> "Временная сессия · разрешения проверяются при запросе"
                     else -> "Разрешения Google · " + googleSession.scopes.joinToString { it.name }
                 })
-                val pending = googleSync.pendingPlan(connection.id)
-                if (pending != null) appendLine("Незавершённый план · ${pending.mode} с ${pending.first}")
             } else if (connection.provider == GARMIN_PROVIDER) {
                 appendLine("Доступ Garmin · ${connection.state}, разрешения ресурсов по ответам API")
             }

@@ -18,7 +18,7 @@ class UpgradeExportTest {
     private val time = Instant.parse("2025-03-05T05:30:01.123456789Z")
     private val marker = "synthetic-private-marker"
 
-    // Only APIs present in the signed 0.3.1 baseline may be called during this phase.
+    // Only APIs present in the signed 0.3.2 baseline may be called during this phase.
     private suspend fun seed(repo: RoomResearchRepository, source: SourceId, id: ConnectionId, google: Boolean) {
         val provider = if (google) GOOGLE_HEALTH else GARMIN_PROVIDER
         val metric = MetricDefinition(MetricId(if (google) "google-health.heart-rate.beatsPerMinute" else "garmin.heart_rate"),
@@ -93,11 +93,15 @@ class UpgradeExportTest {
             assertEquals(time, fact.samples.single().time)
             assertEquals(67.123456789, fact.samples.single().value!!, 0.0)
             if (name == "google-health") {
+                assertTrue("Начало плана · —" in section)
+                assertTrue("Завершение плана · —" in section)
+                assertTrue("Статус плана · PENDING" in section)
+                assertTrue("Остались окна · $date" in section)
                 assertEquals("FITBIT", fact.provenance.attribution?.platform)
                 assertEquals("fixture/0/1/false", repo.checkpoint(source)?.nextCursor)
                 val saved = org.json.JSONObject(repo.setting("${source.value}.position")!!)
                 assertEquals(marker, HealthPosition.decode(saved).token)
-                assertEquals(PendingHealthSync(date, HealthSyncMode.FULL),
+                assertEquals(HealthPeriod(date, date, HealthSyncMode.FULL),
                     app.googleSync.pendingPlan(ConnectionId(source.value.substringAfter('.'))))
             } else assertEquals("garmin2/1", repo.checkpoint(source)?.nextCursor)
         }
@@ -105,7 +109,7 @@ class UpgradeExportTest {
         assertCsv(app, repo, sources, date.plusDays(1), 6)
     }
 
-    // JUnit resolves test class method signatures while 0.3.1 is still installed.
+    // JUnit resolves test class method signatures while 0.3.2 is still installed.
     private suspend fun assertCsv(app: ResearchApplication, repo: RoomResearchRepository, sources: Map<SourceId, String>,
                                   through: LocalDate, expectedRows: Int) {
         val selection = ExportSelection(date, through, sources, setOf(MetricId("garmin.heart_rate"),

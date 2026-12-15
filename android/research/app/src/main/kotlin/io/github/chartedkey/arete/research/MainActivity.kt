@@ -330,8 +330,8 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     suspend fun pendingGooglePlan(connection: Connection) = graph.googleSync.pendingPlan(connection.id)
 
-    fun collectGoogle(connection: Connection, start: LocalDate, mode: HealthSyncMode) = googleOperation {
-        graph.googleSync.collect(connection, start, LocalDate.now(), mode) { googleProgress = it }
+    fun collectGoogle(connection: Connection, period: HealthPeriod) = googleOperation {
+        graph.googleSync.collect(connection, period) { googleProgress = it }
     }
 
     fun replayGoogle(connection: Connection) = googleOperation {
