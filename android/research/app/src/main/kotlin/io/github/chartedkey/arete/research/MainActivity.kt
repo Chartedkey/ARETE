@@ -5,6 +5,9 @@ import android.app.Application
 import android.content.pm.PackageManager
 import android.os.Build
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.Settings
 import android.os.Bundle
@@ -90,6 +93,34 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        private var validated = false
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            val online = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (online && !validated) runOnUiThread {
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) model.retryGoogleAccess()
+            }
+            validated = online
+        }
+
+        override fun onLost(network: Network) {
+            validated = false
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        connectivity.registerDefaultNetworkCallback(networkCallback)
+        model.retryGoogleAccess()
+    }
+
+    override fun onStop() {
+        connectivity.unregisterNetworkCallback(networkCallback)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         refreshNotifications()
@@ -146,11 +177,6 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     var state by mutableStateOf(ScreenState())
         private set
-
-    init {
-        viewModelScope.launch { updater.start() }
-        perform { }
-    }
 
     fun checkUpdate() = viewModelScope.launch { updater.check(manual = true) }
     fun channel(channel: UpdateChannel) = viewModelScope.launch { updater.selectChannel(channel) }
@@ -314,15 +340,30 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         private set
     private var googleJob: Job? = null
 
-    fun connectGoogleHealth(result: com.google.android.gms.auth.api.identity.AuthorizationResult, account: android.accounts.Account?) = googleOperation {
+    var googleAuthorization: GoogleAuthorization? by mutableStateOf(null)
+
+    init {
+        viewModelScope.launch { updater.start() }
+        perform { graph.googleSync.restoreAccess() }
+    }
+
+    fun retryGoogleAccess(force: Boolean = false) {
+        if (state.busy || googleAuthorization != null) return
+        val retryable = googleSession.access.value in setOf(GoogleAccess.TEMPORARY_FAILURE, GoogleAccess.PLAY_SERVICES_UNAVAILABLE)
+        if (force || retryable) perform { graph.googleSync.restoreAccess() }
+    }
+
+    suspend fun savedGoogleAuthorization(settings: Boolean) = graph.googleSync.savedAuthorization(settings)
+
+    fun connectGoogleHealth(result: com.google.android.gms.auth.api.identity.AuthorizationResult, request: GoogleAuthorization) = googleOperation {
+        graph.googleSync.connect(result.healthGrant(request.account), request)
         googleDevices = emptyList()
-        graph.googleSync.connect(googleSession.install(result, account))
         "Разрешения Google Health проверены."
     }
 
     fun connectGoogleDiagnostic(token: String) = googleOperation {
+        graph.googleSync.connect(HealthGrant(token.trim(), emptySet(), diagnostic = true))
         googleDevices = emptyList()
-        graph.googleSync.connect(googleSession.installDiagnostic(token))
         "Диагностический Bearer проверен через Google Health. Токен действует только в памяти."
     }
 
@@ -370,6 +411,8 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
             } catch (cancelled: CancellationException) {
                 googleMessage = "Остановлено. Полученные страницы и позиция сохранены."
                 throw cancelled
+            } catch (_: GoogleOwnerMismatch) {
+                googleMessage = "Google Health вернул другого владельца. Выберите нужный аккаунт."
             } catch (failure: HealthFailure) {
                 googleMessage = if (failure.reason == HealthReason.NETWORK) {
                     "Нет связи с Google Health. Проверьте сеть и продолжите с сохранённой позиции."

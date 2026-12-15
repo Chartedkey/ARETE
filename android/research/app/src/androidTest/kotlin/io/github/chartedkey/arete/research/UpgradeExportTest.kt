@@ -18,7 +18,7 @@ class UpgradeExportTest {
     private val time = Instant.parse("2025-03-05T05:30:01.123456789Z")
     private val marker = "synthetic-private-marker"
 
-    // Only APIs present in the signed 0.3.2 baseline may be called during this phase.
+    // Only APIs present in the signed 0.3.3 baseline may be called during this phase.
     private suspend fun seed(repo: RoomResearchRepository, source: SourceId, id: ConnectionId, google: Boolean) {
         val provider = if (google) GOOGLE_HEALTH else GARMIN_PROVIDER
         val metric = MetricDefinition(MetricId(if (google) "google-health.heart-rate.beatsPerMinute" else "garmin.heart_rate"),
@@ -107,6 +107,26 @@ class UpgradeExportTest {
         }
         assertCsv(app, repo, sources, date, 4)
         assertCsv(app, repo, sources, date.plusDays(1), 6)
+        verifyGoogleRebind(app, repo, sources.entries.single { it.value == "google-health" }.key)
+    }
+
+    private suspend fun verifyGoogleRebind(app: ResearchApplication, repo: RoomResearchRepository, source: SourceId) {
+        val session = GoogleHealthSession(app, resolveOwner = { AccountRef(marker) })
+        val sync = GoogleHealthSync(repo, app.training, app.updateEngine, session,
+            io.github.chartedkey.arete.research.connectors.googlehealth.GoogleHealthApi(session), app.googleAdapter)
+        assertEquals(GoogleAccess.NO_SELECTION, sync.restoreAccess())
+        val checkpoint = repo.checkpoint(source)
+        val account = android.accounts.Account("synthetic-upgrade@example.invalid", "com.google")
+        val scopes = googleHealthDataScopes
+        val grant = io.github.chartedkey.arete.research.connectors.googlehealth.HealthGrant("synthetic-upgrade-grant", scopes)
+        val id = ConnectionId(source.value.substringAfter('.'))
+        sync.connect(grant, GoogleAuthorization(account, scopes))
+        val selected = repo.connections().single { it.provider == GOOGLE_HEALTH && it.account == AccountRef(marker) }
+        assertEquals(id, selected.id)
+        assertEquals(ConnectionState.CONNECTED, selected.state)
+        assertEquals(checkpoint, repo.checkpoint(source))
+        assertEquals(3, repo.measurementRevisions(source, marker).size)
+        sync.disconnect(selected, revoke = false)
     }
 
     // JUnit resolves test class method signatures while 0.3.2 is still installed.

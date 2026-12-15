@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 val internalKey = providers.environmentVariable("RESEARCH_INTERNAL_DEBUG_KEYSTORE").orNull
-val releaseVersion = providers.gradleProperty("researchVersionName").orElse("0.3.3").get()
-val releaseCode = providers.gradleProperty("researchVersionCode").orElse("11").get().toInt()
+val releaseVersion = providers.gradleProperty("researchVersionName").orElse("0.3.4").get()
+val releaseCode = providers.gradleProperty("researchVersionCode").orElse("12").get().toInt()
 require(releaseVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+")) && releaseCode in 1..2_100_000_000)
 val fixtureAssets = providers.gradleProperty("researchFixtureAssets")
 val updateChannel = providers.gradleProperty("researchUpdateChannel").orElse("test").get()

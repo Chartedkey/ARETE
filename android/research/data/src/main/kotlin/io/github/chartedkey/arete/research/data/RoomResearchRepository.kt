@@ -28,6 +28,8 @@ class RoomResearchRepository internal constructor(
     private val rows = database.rows()
     val reports = ResearchReads(database, originals)
 
+    suspend fun connectionTransaction(write: suspend () -> Unit) = database.withTransaction { write() }
+
     override suspend fun register(connection: Connection, source: Source, devices: List<Device>, metrics: List<MetricDefinition>) {
         require(source.connectionId == connection.id && devices.all { it.connectionId == connection.id })
         database.withTransaction {

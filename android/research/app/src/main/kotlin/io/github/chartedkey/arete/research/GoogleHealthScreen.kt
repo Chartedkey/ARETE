@@ -47,46 +47,45 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
     var diagnostic by remember { mutableStateOf(false) }
     var revoke by remember { mutableStateOf<Connection?>(null) }
     val session = model.googleSession
-    val busy = model.state.busy || consentBusy
+    val access by session.access.collectAsState()
+    val busy = model.state.busy || consentBusy || model.googleAuthorization != null
     val client = remember(context) { Identity.getAuthorizationClient(context) }
-    var selectedAccount by remember { mutableStateOf<Account?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         consentBusy = false
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+        val request = model.googleAuthorization
+        model.googleAuthorization = null
+        if (result.resultCode == Activity.RESULT_OK && result.data != null && request != null) {
             try {
-                model.connectGoogleHealth(client.getAuthorizationResultFromIntent(result.data), selectedAccount)
+                model.connectGoogleHealth(client.getAuthorizationResultFromIntent(result.data), request)
             } catch (_: com.google.android.gms.common.api.ApiException) {
                 model.googleAuthorizationFeedback("Play services не завершили авторизацию Google Health.")
             }
-        } else model.googleAuthorizationFeedback("Предоставление доступа отменено.")
+        } else model.googleAuthorizationFeedback("Предоставление доступа не завершено.")
     }
-    fun authorize(settings: Boolean, account: Account) {
+    suspend fun authorize(request: GoogleAuthorization) {
         if (!session.available) {
             model.googleAuthorizationFeedback("Google Play services отсутствуют или требуют обновления.")
             return
         }
-        selectedAccount = account
         consentBusy = true
-        job.launch {
-            var resolving = false
-            try {
-                val scopes = setOf(HealthScope.METRICS, HealthScope.SLEEP, HealthScope.ACTIVITY) +
-                    if (settings) setOf(HealthScope.SETTINGS) else emptySet()
-                val response = client.authorize(session.request(scopes, account)).awaitTask()
-                val resolution = response.pendingIntent
-                if (response.hasResolution() && resolution != null) {
-                    launcher.launch(IntentSenderRequest.Builder(resolution).build())
-                    resolving = true
-                } else model.connectGoogleHealth(response, account)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: com.google.android.gms.common.api.ApiException) {
-                model.googleAuthorizationFeedback("Авторизация Google Health не завершена · код Play services ${failure.statusCode}.")
-            } catch (_: Exception) {
-                model.googleAuthorizationFeedback("Не удалось открыть авторизацию Google Health.")
-            } finally {
-                if (!resolving) consentBusy = false
-            }
+        model.googleAuthorization = request
+        var resolving = false
+        try {
+            val response = client.authorize(googleAuthorizationRequest(request.account, request.scopes)).awaitTask()
+            val resolution = response.pendingIntent
+            if (response.hasResolution() && resolution != null) {
+                launcher.launch(IntentSenderRequest.Builder(resolution).build())
+                resolving = true
+            } else model.connectGoogleHealth(response, request)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: com.google.android.gms.common.api.ApiException) {
+            model.googleAuthorizationFeedback("Авторизация Google Health не завершена · код Play services ${failure.statusCode}.")
+        } catch (_: Exception) {
+            model.googleAuthorizationFeedback("Не удалось открыть авторизацию Google Health.")
+        } finally {
+            consentBusy = false
+            if (!resolving) model.googleAuthorization = null
         }
     }
 
@@ -96,7 +95,10 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
         val name = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
         val type = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_TYPE)
         if (result.resultCode == Activity.RESULT_OK && !name.isNullOrBlank() && type == "com.google") {
-            authorize(requestSettings, Account(name, type))
+            job.launch {
+                val scopes = googleHealthDataScopes + if (requestSettings) setOf(HealthScope.SETTINGS) else emptySet()
+                authorize(GoogleAuthorization(Account(name, type), scopes))
+            }
         } else model.googleAuthorizationFeedback("Аккаунт Google не выбран.")
     }
     fun selectAccount(settings: Boolean) {
@@ -115,11 +117,45 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
         }
     }
 
+    fun authorizeSaved(settings: Boolean) {
+        consentBusy = true
+        job.launch {
+            var selecting = false
+            try {
+                val request = model.savedGoogleAuthorization(settings)
+                if (request != null) authorize(request) else {
+                    selectAccount(settings)
+                    selecting = true
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                model.googleAuthorizationFeedback("Сохранённый выбор недоступен. Выберите аккаунт Google.")
+            } finally {
+                if (!selecting) consentBusy = false
+            }
+        }
+    }
+
     Panel {
         Text("Google Health · Fitbit", style = MaterialTheme.typography.titleMedium)
         HorizontalDivider(color = Color(0xFF35C7AF), thickness = 2.dp)
         TextButton(onClick = { selectAccount(false) }, enabled = !busy) { Text("Подключить или сменить аккаунт Google") }
         TextButton(onClick = { diagnostic = true }, enabled = !busy) { Text("Диагностический Bearer") }
+        when (access) {
+            GoogleAccess.RESTORING -> Text("Восстановление доступа Google Health…")
+            GoogleAccess.CONSENT_REQUIRED -> TextButton(onClick = { authorizeSaved(false) }, enabled = !busy) {
+                Text("Подтвердить доступ сохранённого аккаунта")
+            }
+            GoogleAccess.TEMPORARY_FAILURE, GoogleAccess.PLAY_SERVICES_UNAVAILABLE -> {
+                Text(if (access == GoogleAccess.PLAY_SERVICES_UNAVAILABLE) "Google Play services недоступны."
+                    else "Доступ пока не восстановлен. Сохранённая история доступна.")
+                TextButton(onClick = { model.retryGoogleAccess(force = true) }, enabled = !busy) { Text("Повторить восстановление") }
+            }
+            GoogleAccess.ACCOUNT_CHANGED -> Text("Не удалось подтвердить владельца. Выберите нужный аккаунт Google.")
+            GoogleAccess.STORAGE_ERROR -> Text("Сохранённый выбор недоступен. Выберите аккаунт Google.")
+            else -> Unit
+        }
         model.googleMessage?.let { Text(it) }
         model.googleProgress?.let {
             Text(it)
@@ -127,7 +163,7 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
         }
         for (connection in model.state.connections.filter { it.provider == GOOGLE_HEALTH }) {
             val online = connection.account == session.owner && connection.state == ConnectionState.CONNECTED
-            GoogleConnectionCard(connection, online, busy, model, { selectAccount(true) }) { revoke = connection }
+            GoogleConnectionCard(connection, online, busy, model, { authorizeSaved(true) }) { revoke = connection }
         }
         for ((index, device) in model.googleDevices.withIndex()) {
             Text("Устройство ${index + 1} · ${device.version ?: "модель неизвестна"} · ${device.type ?: "тип неизвестен"}")
@@ -198,7 +234,7 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
     Text(when {
         online && model.googleSession.diagnostic -> "Временная диагностика · доступ проверяется каждым запросом"
         online -> "Разрешения · " + model.googleSession.scopes.joinToString { it.name }
-        else -> "Для получения новых данных подтвердите доступ к этому аккаунту Google."
+        else -> "Доступ к Google Health сейчас отсутствует."
     })
     status?.let { (lastSync, rows, latest) ->
         Text("Последний сбор ARETE · ${lastSync ?: "—"}")
@@ -246,8 +282,10 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
         if (model.googleSession.diagnostic || HealthScope.SETTINGS in model.googleSession.scopes) {
             TextButton(onClick = model::diagnoseGoogle, enabled = !busy) { Text("Проверить устройства") }
         } else TextButton(onClick = authorizeSettings, enabled = !busy) { Text("Разрешить диагностику устройств") }
-        TextButton(onClick = { model.disconnectGoogle(connection, false) }, enabled = !busy) { Text("Отключить Google Health") }
         if (!model.googleSession.diagnostic) TextButton(onClick = revoke, enabled = !busy) { Text("Отозвать доступ Google") }
+    }
+    if (connection.state != ConnectionState.DISCONNECTED) {
+        TextButton(onClick = { model.disconnectGoogle(connection, false) }, enabled = !busy) { Text("Отключить Google Health") }
     }
     TextButton(onClick = { model.replayGoogle(connection) }, enabled = !busy) { Text("Повторно обработать локальный архив") }
 }

@@ -2,6 +2,8 @@ package io.github.chartedkey.arete.research
 
 import android.accounts.Account
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
@@ -9,101 +11,203 @@ import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import io.github.chartedkey.arete.research.connectors.googlehealth.*
 import io.github.chartedkey.arete.research.core.AccountRef
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
+import java.io.IOException
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/** Play services manages its own consent and token cache. ARETE keeps only the current grant in memory. */
-internal class GoogleHealthSession(private val context: Context) : HealthCredentials {
-    private class Session(val owner: AccountRef, val grant: HealthGrant, val account: Account?, val manual: Boolean)
-    private var active: Session? = null
+internal val googleHealthDataScopes = setOf(HealthScope.METRICS, HealthScope.SLEEP, HealthScope.ACTIVITY)
+
+internal enum class GoogleAccess {
+    NO_SELECTION, RESTORING, ACTIVE, CONSENT_REQUIRED, ACCOUNT_CHANGED, TEMPORARY_FAILURE, PLAY_SERVICES_UNAVAILABLE, STORAGE_ERROR,
+}
+
+internal class GoogleAuthorization(val account: Account, val scopes: Set<HealthScope>, val expected: GoogleHealthAccount? = null) {
+    init { require(account.type == "com.google" && account.name.isNotBlank()) }
+}
+
+internal interface GoogleAuthorizationClient {
+    val available: Boolean
+    /** null means that a user interaction is needed. */
+    suspend fun silent(account: Account, scopes: Set<HealthScope>): HealthGrant?
+    suspend fun clear(grant: HealthGrant)
+    suspend fun revoke(binding: GoogleHealthAccount)
+}
+
+private class PlayGoogleAuthorization(private val context: Context) : GoogleAuthorizationClient {
+    private val client get() = Identity.getAuthorizationClient(context)
+    override val available get() = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
+
+    override suspend fun silent(account: Account, scopes: Set<HealthScope>): HealthGrant? {
+        val result = client.authorize(googleAuthorizationRequest(account, scopes)).awaitTask()
+        return if (result.hasResolution()) null else result.healthGrant(account)
+    }
+
+    override suspend fun clear(grant: HealthGrant) {
+        client.clearToken(ClearTokenRequest.builder().setToken(grant.bearer).build()).awaitTask()
+    }
+
+    override suspend fun revoke(binding: GoogleHealthAccount) {
+        client.revokeAccess(RevokeAccessRequest.builder().setAccount(binding.account)
+            .setScopes(binding.scopes.map { Scope(it.wire) }).build()).awaitTask()
+    }
+}
+
+internal fun googleAuthorizationRequest(account: Account, scopes: Set<HealthScope>): AuthorizationRequest =
+    AuthorizationRequest.builder().setAccount(account).setRequestedScopes(scopes.map { Scope(it.wire) })
+        .setOptOutIncludingGrantedScopes(true).build()
+
+internal fun AuthorizationResult.healthGrant(requested: Account): HealthGrant {
+    val returned = toGoogleSignInAccount()?.account
+    if (returned != null && returned != requested) throw GoogleOwnerMismatch()
+    val scopes = HealthScope.entries.filter { it.wire in grantedScopes.orEmpty() }.toSet()
+    if (scopes.none { it != HealthScope.SETTINGS }) throw HealthFailure(401, reason = HealthReason.AUTH_REQUIRED)
+    return HealthGrant(accessToken ?: throw HealthFailure(401, reason = HealthReason.AUTH_REQUIRED), scopes)
+}
+
+internal class GoogleOwnerMismatch : IllegalStateException("Google Health identity mismatch")
+
+/** The sync lock serializes account changes, restore, and API work. Grants live only in this process. */
+internal class GoogleHealthSession(
+    context: Context,
+    private val google: GoogleAuthorizationClient = PlayGoogleAuthorization(context),
+    private val resolveOwner: suspend (HealthGrant) -> AccountRef = ::googleHealthOwner,
+) : HealthCredentials {
+    private class Session(val owner: AccountRef, val grant: HealthGrant, val binding: GoogleHealthAccount?)
+    @Volatile private var active: Session? = null
+    private val status = MutableStateFlow(GoogleAccess.NO_SELECTION)
+    val access = status.asStateFlow()
     val owner get() = active?.owner
     val scopes get() = active?.grant?.scopes.orEmpty()
-    val diagnostic get() = active?.manual == true
-    val available get() = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
+    val diagnostic get() = active?.grant?.diagnostic == true
+    val available get() = google.available
 
     override fun current(): HealthGrant? = active?.grant
+    suspend fun verify(grant: HealthGrant): AccountRef = resolveOwner(grant)
 
-    fun request(scopes: Set<HealthScope>, account: Account? = null): AuthorizationRequest =
-        AuthorizationRequest.builder().setRequestedScopes(scopes.map { Scope(it.wire) })
-            .setOptOutIncludingGrantedScopes(true)
-            .apply { account?.let(::setAccount) }
-            .build()
-
-    suspend fun install(result: AuthorizationResult, selected: Account?): AccountRef {
-        val token = result.accessToken ?: throw HealthFailure(401)
-        val permissions = HealthScope.entries.filter { it.wire in result.grantedScopes.orEmpty() }.toSet()
-        require(permissions.any { it != HealthScope.SETTINGS })
-        return install(HealthGrant(token, permissions), result.toGoogleSignInAccount()?.account ?: selected, false)
+    fun activate(owner: AccountRef, grant: HealthGrant, binding: GoogleHealthAccount?) {
+        check(if (grant.diagnostic) binding == null else binding?.owner == owner)
+        active = Session(owner, grant, binding)
+        status.value = GoogleAccess.ACTIVE
     }
 
-    suspend fun installDiagnostic(token: String): AccountRef =
-        install(HealthGrant(token.trim(), emptySet(), diagnostic = true), null, true)
-
-    private suspend fun install(grant: HealthGrant, account: Account?, manual: Boolean): AccountRef {
-        val owner = resolve(grant)
-        active = Session(owner, grant, account, manual)
-        return owner
+    fun report(result: GoogleAccess): GoogleAccess {
+        status.value = result
+        return result
     }
 
-    private suspend fun resolve(grant: HealthGrant): AccountRef {
-        val id = GoogleHealthApi(this).identity(grant)
-        return withContext(Dispatchers.IO) {
-            val alias = "arete.google-health.account"
-            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            val key = store.getKey(alias, null) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256,
-                "AndroidKeyStore").apply {
-                init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN).build())
-            }.generateKey()
-            val digest = Mac.getInstance("HmacSHA256").apply { init(key) }.doFinal(id.encodeToByteArray())
-            AccountRef(digest.joinToString("") { "%02x".format(it) })
-        }
+    suspend fun restore(binding: GoogleHealthAccount, commit: suspend () -> Unit): GoogleAccess {
+        report(GoogleAccess.RESTORING)
+        return authorize(binding, commit = commit)?.let { GoogleAccess.ACTIVE } ?: access.value
     }
 
     override suspend fun refresh(rejected: HealthGrant): HealthGrant? {
         val previous = active ?: return null
         if (previous.grant !== rejected) return null
         active = null
-        if (previous.manual || !available) return null
-        val client = Identity.getAuthorizationClient(context)
+        val binding = previous.binding ?: run {
+            report(GoogleAccess.NO_SELECTION)
+            return null
+        }
+        report(GoogleAccess.RESTORING)
+        val renewed = authorize(binding, rejected)
+        if (renewed == null && access.value in setOf(GoogleAccess.TEMPORARY_FAILURE, GoogleAccess.PLAY_SERVICES_UNAVAILABLE)) {
+            throw HealthFailure(503, reason = HealthReason.NETWORK)
+        }
+        return renewed
+    }
+
+    private suspend fun authorize(binding: GoogleHealthAccount, rejected: HealthGrant? = null,
+                                  commit: suspend () -> Unit = {}): HealthGrant? {
+        if (!available) {
+            report(GoogleAccess.PLAY_SERVICES_UNAVAILABLE)
+            return null
+        }
         return try {
-            client.clearToken(ClearTokenRequest.builder().setToken(rejected.bearer).build()).awaitTask()
-            val result = client.authorize(request(rejected.scopes, previous.account)).awaitTask()
-            if (result.hasResolution()) return null
-            val scopes = HealthScope.entries.filter { it.wire in result.grantedScopes.orEmpty() }.toSet()
-            val renewed = HealthGrant(result.accessToken ?: return null, scopes)
-            if (resolve(renewed) != previous.owner) return null
-            if (active != null) return null
-            active = Session(previous.owner, renewed, result.toGoogleSignInAccount()?.account ?: previous.account, false)
+            val renewed = withTimeoutOrNull(25_000) {
+                if (rejected != null) google.clear(rejected)
+                val grant = google.silent(binding.account, binding.scopes)
+                if (grant == null || !grant.scopes.containsAll(binding.scopes)) {
+                    report(GoogleAccess.CONSENT_REQUIRED)
+                    return@withTimeoutOrNull null
+                }
+                if (grant.diagnostic || resolveOwner(grant) != binding.owner) throw GoogleOwnerMismatch()
+                grant
+            }
+            if (renewed == null) {
+                if (access.value != GoogleAccess.CONSENT_REQUIRED) report(GoogleAccess.TEMPORARY_FAILURE)
+                return null
+            }
+            commit()
+            activate(binding.owner, renewed, binding)
             renewed
-        } catch (_: com.google.android.gms.common.api.ApiException) {
+        } catch (_: GoogleOwnerMismatch) {
+            report(GoogleAccess.ACCOUNT_CHANGED)
             null
-        } catch (_: java.io.IOException) {
+        } catch (failure: ApiException) {
+            report(when (failure.statusCode) {
+                CommonStatusCodes.SIGN_IN_REQUIRED, CommonStatusCodes.RESOLUTION_REQUIRED -> GoogleAccess.CONSENT_REQUIRED
+                CommonStatusCodes.INVALID_ACCOUNT -> GoogleAccess.ACCOUNT_CHANGED
+                else -> GoogleAccess.TEMPORARY_FAILURE
+            })
+            null
+        } catch (failure: HealthFailure) {
+            val requiresConsent = failure.status in setOf(401, 403)
+            report(if (requiresConsent) GoogleAccess.CONSENT_REQUIRED else GoogleAccess.TEMPORARY_FAILURE)
+            if (rejected != null && !requiresConsent) throw failure
+            null
+        } catch (_: IOException) {
+            report(GoogleAccess.TEMPORARY_FAILURE)
+            if (rejected != null) throw HealthFailure(503, reason = HealthReason.NETWORK)
             null
         }
     }
 
-    fun clear(owner: AccountRef?) {
-        if (active?.owner == owner) active = null
+    fun requireConsent() {
+        if (active == null) return
+        val binding = active?.binding
+        active = null
+        report(if (binding == null) GoogleAccess.NO_SELECTION else GoogleAccess.CONSENT_REQUIRED)
     }
 
-    suspend fun revoke(owner: AccountRef?) {
-        val current = active?.takeIf { it.owner == owner && !it.manual } ?: throw HealthFailure(401)
-        val account = current.account ?: throw HealthFailure(409)
-        Identity.getAuthorizationClient(context).revokeAccess(RevokeAccessRequest.builder()
-            .setAccount(account).setScopes(current.grant.scopes.map { Scope(it.wire) }).build()).awaitTask()
-        clear(owner)
+    fun clear(owner: AccountRef?) {
+        if (active?.owner == owner) {
+            active = null
+            report(GoogleAccess.NO_SELECTION)
+        }
+    }
+
+    suspend fun revoke(binding: GoogleHealthAccount) = google.revoke(binding)
+}
+
+private suspend fun googleHealthOwner(grant: HealthGrant): AccountRef {
+    val id = GoogleHealthApi(object : HealthCredentials {
+        override fun current() = grant
+        override suspend fun refresh(rejected: HealthGrant): HealthGrant? = null
+    }).identity(grant)
+    return withContext(Dispatchers.IO) {
+        val alias = "arete.google-health.account"
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val key = store.getKey(alias, null) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256,
+            "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN).build())
+        }.generateKey()
+        val digest = Mac.getInstance("HmacSHA256").apply { init(key) }.doFinal(id.encodeToByteArray())
+        AccountRef(digest.joinToString("") { "%02x".format(it) })
     }
 }
 
