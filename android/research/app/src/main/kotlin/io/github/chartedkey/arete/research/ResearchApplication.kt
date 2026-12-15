@@ -16,6 +16,7 @@ class ResearchApplication : Application(), UpdateEngineOwner {
     internal val garminSync by lazy { GarminSync(repository, garminAdapter, updateEngine) }
     internal val training by lazy { repository.training(File(noBackupFilesDir, "training-originals")) }
     internal val trainingSync by lazy { GarminTrainingSync(repository, training, garminAdapter, garminSync, updateEngine) }
+    internal val corosSync by lazy { CorosSync(this) }
     internal val corosStore by lazy { CorosAccountStore(this) }
     internal val coros by lazy {
         io.github.chartedkey.arete.research.connectors.coros.CorosClient(corosStore, BuildConfig.COROS_DOCUMENT.ifEmpty { null })

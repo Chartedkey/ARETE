@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.github.chartedkey.arete.research.connectors.coros.COROS
 import io.github.chartedkey.arete.research.connectors.garmin.FitContentEncoding
 import io.github.chartedkey.arete.research.connectors.garmin.FitDownloadDiagnostic
 import io.github.chartedkey.arete.research.connectors.garmin.FitDownloadStage
@@ -119,7 +120,7 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
                             Panel {
                                 Text(activityLabel(entry.type), style = MaterialTheme.typography.titleMedium)
                                 Text(entry.source.label)
-                                if (entry.provider != GOOGLE_HEALTH) Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
+                                if (hasFitSection(entry.provider)) Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
                                 TextButton(onClick = { selectedRecord = entry.key.externalId; recordSource = entry.key.source.value }) {
                                     Text("Открыть тренировку")
                                 }
@@ -156,7 +157,7 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
         Panel {
             Text(entry.source.label)
             Text("Сводка · ${trainingStatus(entry.summary)}")
-            if (entry.provider != GOOGLE_HEALTH) {
+            if (hasFitSection(entry.provider)) {
                 Text("Подробности · ${trainingStatus(entry.detail)}")
                 Text("Последняя загрузка FIT · ${trainingStatus(entry.original)}")
                 attempts[entry.key]?.let { Text(fitDiagnosticText(it), style = MaterialTheme.typography.bodySmall) }
@@ -191,13 +192,14 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
                         Text("Повторно нормализовать ответы Garmin")
                     }
                 }
-            } else Text("Google Health · данные тренировки и локальный архив JSON")
+            } else if (entry.provider == GOOGLE_HEALTH) Text("Google Health · данные тренировки и локальный архив JSON")
+            else Text("COROS · сводка тренировки")
             TextButton(onClick = { showHistory = !showHistory }) {
                 Text(if (showHistory) "К актуальным данным" else "История ревизий")
             }
         }
         if (showHistory) {
-            TrainingHistory(entry.key, model, zone)
+            TrainingHistory(entry, model, zone)
         } else {
             if (versions == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (versions?.isFailure == true) Text("Не удалось прочитать подробности.")
@@ -213,10 +215,10 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
                         val loaded by produceState<Result<TrainingVersion?>?>(null, ref, busy) {
                             value = trainingRead { model.trainingRevision(entry.key, ref) }
                         }
-                        TrainingDocumentCard(loaded?.getOrNull() ?: version, zone, fallback = !version.metadata.current,
+                        TrainingDocumentCard(loaded?.getOrNull() ?: version, zone, entry.provider, fallback = !version.metadata.current,
                             loading = loaded == null, toggle = { selectedFit = null })
                     } else {
-                        TrainingDocumentCard(version, zone, fallback = !version.metadata.current,
+                        TrainingDocumentCard(version, zone, entry.provider, fallback = !version.metadata.current,
                             toggle = if (version.original != null && version.metadata.hasData) ({ selectedFit = ref }) else null)
                     }
                 }
@@ -226,7 +228,8 @@ private fun TrainingDetails(entry: TrainingEntry, model: ResearchScreenModel, co
 }
 
 @Composable
-private fun TrainingHistory(trainingKey: TrainingKey, model: ResearchScreenModel, zone: ZoneId) {
+private fun TrainingHistory(entry: TrainingEntry, model: ResearchScreenModel, zone: ZoneId) {
+    val trainingKey = entry.key
     val busy = model.state.busy
     val versions by produceState<Result<List<TrainingRevision>>?>(null, trainingKey, busy) {
         value = trainingRead { model.trainingRevisionHistory(trainingKey) }
@@ -244,7 +247,7 @@ private fun TrainingHistory(trainingKey: TrainingKey, model: ResearchScreenModel
             for (item in metadata.drop(visiblePage * 12).take(12)) {
                 val status = if (item.current) " · актуальная" else ""
                 TextButton(onClick = { selected = item.ref }) {
-                    Text("${trainingOriginLabel(item.ref.origin)} · ревизия ${item.ref.revision}$status")
+                    Text("${trainingOriginLabel(item.ref.origin, entry.provider)} · ревизия ${item.ref.revision}$status")
                 }
                 Text("${utcTime(item.recordedAt)} UTC", style = MaterialTheme.typography.bodySmall)
             }
@@ -255,22 +258,29 @@ private fun TrainingHistory(trainingKey: TrainingKey, model: ResearchScreenModel
             value = trainingRead { model.trainingRevision(trainingKey, ref) }
         }
         val version = selectedVersion?.getOrNull()
-        if (version != null) key(ref) { TrainingDocumentCard(version, zone) }
+        if (version != null) key(ref) { TrainingDocumentCard(version, zone, entry.provider) }
         else if (selectedVersion != null) Text("Не удалось прочитать ревизию.")
     }
 }
 
-private fun trainingOriginLabel(origin: TrainingOrigin) = when (origin) {
-    TrainingOrigin.PROVIDER_SUMMARY -> "Сводка Garmin Connect"
-    TrainingOrigin.PROVIDER_DETAIL -> "Подробности Garmin Connect"
-    TrainingOrigin.ORIGINAL -> "Оригинал FIT"
+internal fun hasFitSection(provider: ProviderId) = provider != COROS && provider != GOOGLE_HEALTH
+
+internal fun trainingOriginLabel(origin: TrainingOrigin, provider: ProviderId): String {
+    if (origin == TrainingOrigin.ORIGINAL) return "Оригинал FIT"
+    val source = when (provider) {
+        COROS -> "COROS"
+        GOOGLE_HEALTH -> "Google Health"
+        GARMIN_PROVIDER -> "Garmin Connect"
+        else -> "источника"
+    }
+    return if (origin == TrainingOrigin.PROVIDER_SUMMARY) "Сводка $source" else "Подробности $source"
 }
 
 @Composable
-private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallback: Boolean = false,
+private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, provider: ProviderId, fallback: Boolean = false,
                                  loading: Boolean = false, toggle: (() -> Unit)? = null) {
     Panel {
-        Text(if (version.data?.sourceAttribution != null) "Тренировка Google Health" else trainingOriginLabel(version.origin), style = MaterialTheme.typography.titleMedium)
+        Text(trainingOriginLabel(version.origin, provider), style = MaterialTheme.typography.titleMedium)
         Text(when {
             fallback -> "Последний успешный результат предыдущей ревизии"
             version.metadata.current && version.original != null -> "Актуальный оригинал"
@@ -298,6 +308,7 @@ private fun TrainingDocumentCard(version: TrainingVersion, zone: ZoneId, fallbac
             }
             document.fileCreatorModelCode?.let { Text("Код модели создателя файла · $it") }
             val fit = version.origin == TrainingOrigin.ORIGINAL
+            document.calendarDate?.let { Text("Дата по календарю источника · $it") }
             TrainingTimeText("Начало", document.start, fit)
             TrainingTimeText("Окончание", document.end, fit)
             if (fit) for (clock in document.activityClocks) TrainingTimeText("Отметка Activity", clock, true)

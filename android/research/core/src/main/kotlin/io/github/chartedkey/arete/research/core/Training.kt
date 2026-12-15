@@ -60,6 +60,8 @@ data class TrainingDocument(
     val fileCreatorModelCode: String? = null,
     val activityClocks: List<TrainingTime> = emptyList(),
     val sourceAttribution: OriginAttribution? = null,
+    /** Provider may report a date without any start time or UTC offset. */
+    val calendarDate: LocalDate? = null,
 )
 
 data class TrainingProviderRecord(val data: TrainingDocument, val original: Original, val normalizer: String)

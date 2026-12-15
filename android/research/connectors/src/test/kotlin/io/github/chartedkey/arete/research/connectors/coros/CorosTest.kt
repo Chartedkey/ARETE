@@ -281,6 +281,11 @@ class CorosTest {
         assertEquals(warning, session.lastMcpFailure)
         assertEquals(first.id, session.restore()?.id)
         assertEquals(warning, session.lastMcpFailure)
+        val beforeRead = requests.size
+        val records = client().read(first.id, "querySportRecords", JSONObject().put("limit", 1))
+        assertTrue(records.has("content"))
+        val calls = requests.drop(beforeRead).mapNotNull { it.body?.let(::json)?.optJSONObject("params")?.opt("name") }
+        assertEquals(listOf("querySportRecords"), calls)
         response = """{"structuredContent":{"deviceName":"Synthetic watch"}}"""
         assertEquals(listOf("Synthetic watch"), session.restore()?.models)
         assertNull(session.lastMcpFailure)

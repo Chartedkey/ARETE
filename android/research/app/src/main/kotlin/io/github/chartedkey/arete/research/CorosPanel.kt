@@ -15,6 +15,10 @@ internal class CorosController(
     private var job: Job? = null
     var busy by mutableStateOf(false)
         private set
+    var progress by mutableStateOf<String?>(null)
+        private set
+    var pending by mutableStateOf(false)
+        private set
     var linked by mutableStateOf(false)
         private set
     var message by mutableStateOf<String?>(null)
@@ -31,6 +35,9 @@ internal class CorosController(
             it.provider == COROS && it.state != ConnectionState.DISCONNECTED
         }
         linked = selected != null
+        pending = selected?.let {
+            app.repository.checkpoint(io.github.chartedkey.arete.research.core.SourceId("coros.${it.id.value}"))?.complete == false
+        } == true
         models = null
         if (selected != null) models = app.corosStore.models(selected.id)
     }
@@ -85,7 +92,8 @@ internal class CorosController(
                     } catch (_: Exception) {
                         message = "Не удалось прочитать локальную привязку COROS."
                     }
-                    busy = false
+                    progress = null
+                busy = false
                 }
             }
         }
@@ -94,7 +102,7 @@ internal class CorosController(
     private fun connected(info: CorosConnection): String {
         tools = info.tools
         modelsCurrent = info.models != null
-        if (!modelsCurrent) return "COROS MCP подключён. Не удалось распознать список устройств."
+        if (!modelsCurrent) return "COROS MCP подключён. Модель не определена. Данные можно загрузить."
         return "Подключено · ${info.issuer}"
     }
 
@@ -109,6 +117,13 @@ internal class CorosController(
         connected(app.coros.authorize(switch) { url ->
             withContext(Dispatchers.Main.immediate) { browse(url) }
         })
+    }
+
+    fun importHistory() = operation {
+        val active = app.repository.connections().singleOrNull {
+            it.provider == COROS && it.state == ConnectionState.CONNECTED
+        } ?: throw CorosFailure(CorosProblem.AUTH_REQUIRED)
+        app.corosSync.collect(active) { progress = it }
     }
 
     fun disconnect() = operation {
@@ -130,11 +145,15 @@ internal fun CorosPanel(controller: CorosController, otherBusy: Boolean) {
     Panel {
         Text("COROS MCP", style = MaterialTheme.typography.titleMedium)
         if (controller.busy) {
-            Text("Проверка подключения COROS…")
+            Text(controller.progress ?: "Проверка подключения COROS…")
             TextButton(onClick = { controller.stop() }) { Text("Остановить") }
         } else {
             controller.message?.let { Text(it) }
             if (controller.linked) {
+                Text("Сон, ночная HRV, средний пульс и сводки тренировок", style = MaterialTheme.typography.bodySmall)
+                Button(enabled = !otherBusy, onClick = controller::importHistory) {
+                    Text(if (controller.pending) "Продолжить импорт COROS" else "Загрузить с 12.12.2026")
+                }
                 controller.models?.let { models ->
                     if (controller.modelsCurrent && models.isEmpty()) Text("Нет привязанных устройств")
                     if (!controller.modelsCurrent && models.isNotEmpty()) Text("Последние сохранённые устройства")
