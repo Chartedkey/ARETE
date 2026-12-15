@@ -81,7 +81,7 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
 
     suspend fun discover(): Set<String> {
         val init = rpc("initialize", JSONObject().put("protocolVersion", "2025-06-18")
-            .put("capabilities", JSONObject()).put("clientInfo", JSONObject().put("name", "ARETE Research").put("version", "0.4.0")))
+            .put("capabilities", JSONObject()).put("clientInfo", JSONObject().put("name", "ARETE Research").put("version", "0.4.1")))
         version = init.string("protocolVersion")
         expect(version in setOf("2025-03-26", "2025-06-18", "2025-11-25"))
         rpc("notifications/initialized", JSONObject(), notify = true)

@@ -102,7 +102,7 @@ jobs:
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
           ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
-            -PresearchVersionName=0.4.0 -PresearchVersionCode=13
+            -PresearchVersionName=0.4.1 -PresearchVersionCode=14
           phase="emulator boot"
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
@@ -114,18 +114,38 @@ jobs:
           adb shell wm dismiss-keyguard
           adb shell wm size 720x1280
           adb shell wm density 240
-          phase="verify and install 0.3.4 baseline"
-          public_apk="$RUNNER_TEMP/ARETE-Research-0.3.4.apk"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
-            -o "$public_apk" https://github.com/Chartedkey/ARETE/releases/download/research-test-v0.3.4/ARETE-Research-0.3.4.apk
-          printf '%s  %s\n' 8f9cd8b0bd120a502e57bace6e9efd39cb8ab5fbaf12ee5eb4214d04f1b8e40d "$public_apk" | sha256sum --check
-          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          "$apksigner" verify --print-certs "$public_apk" > "$RUNNER_TEMP/arete-public-cert.txt"
-          grep -Fx 'Signer #1 certificate SHA-256 digest: ba1cbe653b8981f032c4cc1efe0cc1701274fb52c9599b592dad39e8f3a23eea' \
-            "$RUNNER_TEMP/arete-public-cert.txt"
-          "$apksigner" sign --ks "$RESEARCH_INTERNAL_DEBUG_KEYSTORE" --ks-key-alias androiddebugkey --ks-pass pass:android \
-            --out "$RUNNER_TEMP/arete-upgrade-baseline.apk" "$public_apk"
-          adb install "$RUNNER_TEMP/arete-upgrade-baseline.apk"
+          account_after_restart() {
+            phase="Google and COROS accounts $1"
+            adb shell am instrument -w -e account_reboot "$1" \
+              -e class 'io.github.chartedkey.arete.research.GoogleHealthAccountTest#selectedAccountSurvivesProcessRestartAndReboot,io.github.chartedkey.arete.research.CorosAccountTest#encryptedBindingSurvivesRestart' \
+              io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
+              tee "$RUNNER_TEMP/arete-account-$1.log"
+            require_tests "$RUNNER_TEMP/arete-account-$1.log" 'OK (2 tests)'
+          }
+          install_baseline() {
+            local version="$1" sha="$2"
+            phase="verify and install $version baseline"
+            public_apk="$RUNNER_TEMP/ARETE-Research-$version.apk"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
+              -o "$public_apk" https://github.com/Chartedkey/ARETE/releases/download/research-test-v$version/ARETE-Research-$version.apk
+            printf '%s  %s\n' "$sha" "$public_apk" | sha256sum --check
+            apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+            "$apksigner" verify --print-certs "$public_apk" > "$RUNNER_TEMP/arete-public-cert.txt"
+            grep -Fx 'Signer #1 certificate SHA-256 digest: ba1cbe653b8981f032c4cc1efe0cc1701274fb52c9599b592dad39e8f3a23eea' \
+              "$RUNNER_TEMP/arete-public-cert.txt"
+            "$apksigner" sign --ks "$RESEARCH_INTERNAL_DEBUG_KEYSTORE" --ks-key-alias androiddebugkey --ks-pass pass:android \
+              --out "$RUNNER_TEMP/arete-baseline-$version.apk" "$public_apk"
+            adb install "$RUNNER_TEMP/arete-baseline-$version.apk"
+          }
+          install_baseline 0.4.0 d6905006d9cf44c48a568781db220e7b009df4d380b4f52a72d1ee523bd58d46
+          adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          account_after_restart seed
+          phase="update 0.4.0 with encrypted bindings to 0.4.1"
+          adb install -r app/build/outputs/apk/debug/app-debug.apk
+          account_after_restart verify
+          adb uninstall io.github.chartedkey.arete.research.test
+          adb uninstall io.github.chartedkey.arete.research
+          install_baseline 0.3.4 8f9cd8b0bd120a502e57bace6e9efd39cb8ab5fbaf12ee5eb4214d04f1b8e40d
           # Isolate the provider upgrade fixture from the existing UI smoke test.
           adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           check_history() {
@@ -136,13 +156,13 @@ jobs:
             require_tests "$RUNNER_TEMP/arete-upgrade-$1.log" 'OK (1 test)'
           }
           check_history seed
-          phase="install 0.4.0 update"
+          phase="install 0.4.1 update"
           adb install -r app/build/outputs/apk/debug/app-debug.apk
           check_history verify
           phase="verify updates and history in app UI"
           adb uninstall io.github.chartedkey.arete.research.test
           adb uninstall io.github.chartedkey.arete.research
-          adb install "$RUNNER_TEMP/arete-upgrade-baseline.apk"
+          adb install "$RUNNER_TEMP/arete-baseline-0.3.4.apk"
           python3 tools/android-training-smoke.py seed
           adb install -r app/build/outputs/apk/debug/app-debug.apk
           python3 tools/android-training-smoke.py verify
@@ -163,14 +183,6 @@ jobs:
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
           require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (20 tests)'
-          account_after_restart() {
-            phase="Google and COROS accounts $1"
-            adb shell am instrument -w -e account_reboot "$1" \
-              -e class 'io.github.chartedkey.arete.research.GoogleHealthAccountTest#selectedAccountSurvivesProcessRestartAndReboot,io.github.chartedkey.arete.research.CorosAccountTest#encryptedBindingSurvivesRestart' \
-              io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
-              tee "$RUNNER_TEMP/arete-account-$1.log"
-            require_tests "$RUNNER_TEMP/arete-account-$1.log" 'OK (2 tests)'
-          }
           account_after_restart seed
           phase="reboot with saved Google and COROS accounts"
           adb shell am force-stop io.github.chartedkey.arete.research
