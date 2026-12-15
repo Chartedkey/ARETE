@@ -69,13 +69,20 @@ class UpgradeExportTest {
         assertFalse(report.contains(marker))
         assertFalse(report.contains("67.123456789"))
         val latest = time.plusSeconds(86_400).plusNanos(100)
-        assertTrue(report.lineSequence().count { it == "Последнее измерение с подтверждённым временем · $latest" } >= 2)
+        val catalog = repo.measurementCatalog()
+        val connections = repo.connections().associateBy { it.id }
         for ((source, name) in sources) {
             assertFalse(report.contains(source.value))
             val history = repo.measurementRevisions(source, marker).map { it.measurement }
             assertEquals(listOf(1L, 2L, 3L), history.map { it.revision }.sorted())
             val fact = history.single { it.revision == 1L }
-            val coverage = report.lineSequence().filter { it.startsWith("${fact.metricId.value} ") }.toSet()
+            val index = catalog.sources.indexOfFirst { it.id == source }
+            val connection = connections.getValue(catalog.sources[index].connectionId)
+            val alias = sourceAlias(connection, index + 1)
+            val section = report.lineSequence().dropWhile { !it.startsWith("$alias · ") }.drop(1)
+                .takeWhile(String::isNotBlank).toList()
+            assertTrue("Последнее измерение с подтверждённым временем · $latest" in section)
+            val coverage = section.filter { it.startsWith("${fact.metricId.value} ") }.toSet()
             assertEquals(setOf(
                 "${fact.metricId.value} $date…${date.plusDays(1)} AVAILABLE",
                 "${fact.metricId.value} ${date.plusDays(3)} AVAILABLE",
