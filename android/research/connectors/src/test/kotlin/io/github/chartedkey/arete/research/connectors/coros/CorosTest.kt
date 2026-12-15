@@ -61,7 +61,12 @@ class CorosTest {
             "$eu/owner" -> if (userInfoOffline) throw CorosFailure(CorosProblem.NETWORK) else Reply(200, """{"sub":"$subject"}""")
             "$eu/mcp" -> {
                 assertEquals("access-$refreshes", req.bearer)
-                if (rejected) Reply(401) else rpc(json(req.body!!))
+                val body = json(req.body!!)
+                when {
+                    rejected -> Reply(401)
+                    req.session == null && body.string("method") == "notifications/initialized" -> Reply(400)
+                    else -> rpc(body)
+                }
             }
             else -> error("unexpected destination")
         }
@@ -180,7 +185,10 @@ class CorosTest {
         assertEquals(setOf("queryDevices", "querySportRecords"), info.tools)
         assertEquals(listOf("Synthetic watch", null), info.models)
         val methods = requests.filter { it.url == "$eu/mcp" && it.bearer != null }.map { json(it.body!!).string("method") }
-        assertEquals(listOf("initialize", "notifications/initialized", "tools/list", "tools/list", "tools/call"), methods)
+        assertEquals(listOf("initialize", "tools/list", "tools/list", "tools/call"), methods)
+        assertTrue(requests.all { it.session == null && it.method != "DELETE" })
+        assertEquals(info.id, client().restore()?.id)
+        assertEquals(1, requests.count { it.url == "$eu/token" })
         val count = requests.size
         fails(CorosProblem.TOOL_UNAVAILABLE) { client().read(info.id, "createWorkout", JSONObject()) }
         fails(CorosProblem.ACCOUNT_MISMATCH) { client().read(ConnectionId("another"), "queryDevices", JSONObject()) }
@@ -189,6 +197,68 @@ class CorosTest {
             fails(CorosProblem.TOOL_UNAVAILABLE) { client().read(info.id, name, JSONObject()) }
         }
         assertTrue(client().read(info.id, "querySportRecords", JSONObject().put("limit", 1)).has("content"))
+    }
+
+    @Test fun explicitSessionSendsInitializedAndClosesOnce() = runBlocking {
+        val methods = mutableListOf<String>()
+        val transport = CorosTransport { req ->
+            if (req.url != "$eu/mcp" || req.probe) return@CorosTransport http.send(req)
+            val method = req.body?.let { json(it).string("method") } ?: req.method
+            methods += method
+            if (method == "initialize") {
+                assertNull(req.session)
+                Reply(200, http.send(req).body, session = "synthetic-session")
+            } else {
+                assertEquals("synthetic-session", req.session)
+                if (method == "DELETE") Reply(204) else http.send(req)
+            }
+        }
+        val pending = start()
+        val instance = CorosClient(store, transport, { now })
+        instance.finish("${pending.redirect}?code=fixture&state=${pending.state}")
+        assertEquals(listOf("initialize", "notifications/initialized", "tools/list", "tools/list", "tools/call", "DELETE"), methods)
+        assertNull(instance.lastMcpFailure)
+    }
+
+    @Test fun protocolFailuresAfterBindingPreserveAccessAndIdentifyOnlySafeStage() = runBlocking {
+        val marker = "synthetic-private-marker"
+        for ((stage, method) in mapOf(CorosMcpStage.INITIALIZE to "initialize",
+            CorosMcpStage.TOOLS_LIST to "tools/list", CorosMcpStage.TOOL_CALL to "tools/call",
+            CorosMcpStage.DEVICE_FORMAT to "tools/call")) {
+            store.disconnect()
+            requests.clear()
+            var broken = true
+            val transport = CorosTransport { req ->
+                if (!broken || req.bearer == null || req.url != "$eu/mcp" ||
+                    json(req.body!!).string("method") != method) return@CorosTransport http.send(req)
+                val id = req.responseId
+                when (stage) {
+                    CorosMcpStage.INITIALIZE -> Reply(400, marker)
+                    CorosMcpStage.TOOLS_LIST -> Reply(200, """{"jsonrpc":"2.0","id":$id,"result":{"tools":"$marker"}}""")
+                    CorosMcpStage.TOOL_CALL -> Reply(200, """{"jsonrpc":"2.0","id":$id,"result":{"isError":true}}""")
+                    else -> Reply(200, """{"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"$marker"}]}}""")
+                }
+            }
+            val session = CorosClient(store, transport, { now })
+            val flow = start()
+            fails(CorosProblem.PROTOCOL) { session.finish("${flow.redirect}?code=fixture&state=${flow.state}") }
+            val saved = store.row
+            assertNotNull(saved)
+            val status = if (stage == CorosMcpStage.INITIALIZE) 400 else 200
+            val expected = CorosMcpFailure(stage, status, CorosProblem.PROTOCOL)
+            assertEquals(expected, session.lastMcpFailure)
+            fails(CorosProblem.PROTOCOL) { session.restore() }
+            assertEquals(expected, session.lastMcpFailure)
+            for (secret in listOf(marker, subject, flow.state, eu, "access-0", "renew-0")) {
+                assertFalse(secret in session.lastMcpFailure.toString())
+            }
+            assertEquals(saved, store.row)
+            assertFalse(store.authRequired)
+            broken = false
+            assertEquals(listOf("Synthetic watch", null), session.restore()?.models)
+            assertNull(session.lastMcpFailure)
+            assertEquals(1, requests.count { it.url == "$eu/token" })
+        }
     }
 
     @Test fun offlineRestartRotationAndOneRetryOnly() = runBlocking {

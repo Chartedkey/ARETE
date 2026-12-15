@@ -34,6 +34,8 @@ class CorosClient internal constructor(
 
     private val discovery = Discovery(http)
     private val oauth = OAuth(http, now, document)
+    @Volatile var lastMcpFailure: CorosMcpFailure? = null
+        private set
     val responseIssuerSupport: ResponseIssuerSupport? get() = discovery.responseIssuerSupport
     val identityStatus: CorosIdentityStatus? get() = oauth.identity
 
@@ -41,6 +43,7 @@ class CorosClient internal constructor(
     // callback URI, so only expose our finite error categories to callers.
     private suspend fun <T> serialized(block: suspend () -> T): T = withContext(Dispatchers.IO) {
         store.authorizationLock.withLock {
+            lastMcpFailure = null
             try {
                 block()
             } catch (_: org.json.JSONException) {
@@ -108,7 +111,7 @@ class CorosClient internal constructor(
     }
 
     private suspend fun inspect(id: ConnectionId) = withAccess(id) { mcp, issuer, tools ->
-        val models = deviceModels(mcp.call("queryDevices", JSONObject()))
+        val models = mcp.devices()
         store.devices(id, models)
         CorosConnection(id, issuer, tools, models)
     }
@@ -166,7 +169,13 @@ class CorosClient internal constructor(
                 try {
                     return read(mcp, grant.client.issuer, mcp.discover())
                 } catch (failure: CorosFailure) {
-                    if (failure.problem != CorosProblem.AUTH_REQUIRED || refreshed) throw failure
+                    if (failure.problem != CorosProblem.AUTH_REQUIRED || refreshed) {
+                        lastMcpFailure = mcp.failure(failure.problem)
+                        throw failure
+                    }
+                } catch (_: org.json.JSONException) {
+                    lastMcpFailure = mcp.failure(CorosProblem.PROTOCOL)
+                    throw CorosFailure(CorosProblem.PROTOCOL)
                 } finally {
                     mcp.close()
                 }
