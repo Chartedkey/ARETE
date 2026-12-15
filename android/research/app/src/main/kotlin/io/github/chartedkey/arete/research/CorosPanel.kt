@@ -51,6 +51,7 @@ internal class CorosController(
                     CorosProblem.METADATA -> "Не удалось проверить параметры OAuth и регион COROS."
                     CorosProblem.REGISTRATION -> "COROS не подтвердил регистрацию публичного клиента."
                     CorosProblem.LOOPBACK_UNAVAILABLE -> "Локальный порт 43123 занят или недоступен. Повторите вход позже."
+                    CorosProblem.CALLBACK_LIMIT -> "Слишком много неверных запросов к порту входа COROS. Начните вход заново."
                     CorosProblem.CALLBACK_TIMEOUT -> "Время ожидания COROS истекло. Начните вход заново."
                     CorosProblem.IDENTITY_UNCONFIRMED -> "COROS не подтвердил постоянный идентификатор аккаунта. Привязка остановлена."
                     CorosProblem.CALLBACK -> "Ответ авторизации недействителен или устарел."

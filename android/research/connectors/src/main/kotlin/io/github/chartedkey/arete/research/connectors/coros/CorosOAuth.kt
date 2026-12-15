@@ -62,7 +62,10 @@ internal class Pending(val client: Client, val state: String, val verifier: Stri
             fields[key] = URLDecoder.decode(item.substringAfter('='), "UTF-8")
         }
         expect(fields["state"] == state && fields["iss"] == client.issuer, CorosProblem.CALLBACK)
-        if ("error" in fields) throw CorosFailure(CorosProblem.CONSENT_DENIED)
+        if ("error" in fields) {
+            expect(fields["error"] == "access_denied" && "code" !in fields, CorosProblem.CALLBACK)
+            throw CorosFailure(CorosProblem.CONSENT_DENIED)
+        }
         return fields["code"]?.takeIf { it.isNotBlank() } ?: throw CorosFailure(CorosProblem.CALLBACK)
     }
 

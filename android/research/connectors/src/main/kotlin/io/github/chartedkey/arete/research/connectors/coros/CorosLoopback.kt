@@ -11,9 +11,14 @@ import java.nio.channels.SocketChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** One browser response, on the official IPv4 loopback port. Called on Dispatchers.IO. */
+private const val MAX_INVALID_CONNECTIONS = 8
+private const val READ_TIMEOUT_MS = 3_000L
+private val headerName = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+/** Accept a single validated browser response within the original PKCE lifetime. */
 internal class CorosLoopback(private val now: () -> Long) {
     private val redirect = URI(CALLBACK)
+    private val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
 
     suspend fun receive(pending: Pending, openBrowser: suspend () -> Unit): String {
         val remaining = pending.expires - now()
@@ -22,29 +27,19 @@ internal class CorosLoopback(private val now: () -> Long) {
             return withTimeoutOrNull(remaining * 1000) {
                 ServerSocketChannel.open().use { listener ->
                     listener.configureBlocking(false)
-                    val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
                     listener.socket().reuseAddress = true
-                    listener.socket().bind(InetSocketAddress(address, redirect.port), 1)
+                    listener.socket().bind(InetSocketAddress(address, redirect.port), MAX_INVALID_CONNECTIONS)
                     openBrowser()
-                    var peer = listener.accept()
-                    while (peer == null) {
-                        delay(50)
-                        peer = listener.accept()
-                    }
-                    peer.use { socket ->
-                        socket.configureBlocking(false)
-                        val target = withTimeoutOrNull(3_000) { request(socket) }
-                            ?: throw CorosFailure(CorosProblem.CALLBACK)
-                        val callback = "http://${redirect.rawAuthority}$target"
-                        try {
-                            pending.code(callback, now())
-                        } catch (failure: CorosFailure) {
-                            respond(socket, false)
-                            throw failure
+                    repeat(MAX_INVALID_CONNECTIONS) {
+                        var peer = listener.accept()
+                        while (peer == null) {
+                            delay(50)
+                            peer = listener.accept()
                         }
-                        respond(socket, true)
-                        callback
+                        val callback = peer.use { handle(it, pending) }
+                        if (callback != null) return@withTimeoutOrNull callback
                     }
+                    throw CorosFailure(CorosProblem.CALLBACK_LIMIT)
                 }
             } ?: throw CorosFailure(CorosProblem.CALLBACK_TIMEOUT)
         } catch (_: BindException) {
@@ -52,6 +47,34 @@ internal class CorosLoopback(private val now: () -> Long) {
         } catch (_: IOException) {
             throw CorosFailure(CorosProblem.CALLBACK)
         }
+    }
+
+    // A malformed request, incomplete read or peer reset consumes only this connection.
+    private suspend fun handle(socket: SocketChannel, pending: Pending): String? {
+        val callback = try {
+            socket.configureBlocking(false)
+            expect(socket.socket().inetAddress == address, CorosProblem.CALLBACK)
+            val target = withTimeoutOrNull(READ_TIMEOUT_MS) { request(socket) }
+                ?: throw CorosFailure(CorosProblem.CALLBACK)
+            val url = "http://${redirect.rawAuthority}$target"
+            val time = now()
+            expect(time < pending.expires, CorosProblem.CALLBACK_TIMEOUT)
+            pending.code(url, time)
+            url
+        } catch (failure: CorosFailure) {
+            when (failure.problem) {
+                CorosProblem.CONSENT_DENIED -> {
+                    respond(socket, Response.DENIED)
+                    throw failure
+                }
+                CorosProblem.CALLBACK -> null
+                else -> throw failure
+            }
+        } catch (_: IOException) {
+            null
+        }
+        respond(socket, if (callback == null) Response.INVALID else Response.ACCEPTED)
+        return callback
     }
 
     private suspend fun request(socket: SocketChannel): String {
@@ -66,25 +89,43 @@ internal class CorosLoopback(private val now: () -> Long) {
                 val char = buffer.get(index).toInt().toChar()
                 expect(char in ' '..'~' || char == '\r' || char == '\n', CorosProblem.CALLBACK)
                 headers.append(char)
-                if (headers.endsWith("\r\n\r\n")) {
-                    val lines = headers.toString().split("\r\n")
-                    val parts = lines.first().split(' ')
-                    expect(parts.size == 3 && parts.first() == "GET" && parts.last() == "HTTP/1.1" &&
-                        parts[1].substringBefore('?') == redirect.rawPath, CorosProblem.CALLBACK)
-                    val host = lines.filter { it.startsWith("Host:", ignoreCase = true) }.singleOrNull()
-                    expect(host?.substringAfter(':')?.trim() == redirect.rawAuthority, CorosProblem.CALLBACK)
-                    return parts[1]
-                }
+                if (headers.endsWith("\r\n\r\n")) return target(headers.dropLast(4).toString())
             }
         }
         throw CorosFailure(CorosProblem.CALLBACK)
     }
 
-    private suspend fun respond(socket: SocketChannel, valid: Boolean) {
-        val status = if (valid) "200 OK" else "400 Bad Request"
-        val message = if (valid) "Ответ получен. Вернитесь в ARETE Research." else "Вход не выполнен. Вернитесь в ARETE Research."
-        val reply = ByteBuffer.wrap(("HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\n" +
-            "Content-Type: text/plain; charset=utf-8\r\nReferrer-Policy: no-referrer\r\n\r\n$message").encodeToByteArray())
+    private fun target(headers: String): String {
+        val lines = headers.split("\r\n")
+        val parts = lines.first().split(' ')
+        expect(parts.size == 3 && parts.first() == "GET" && parts.last() == "HTTP/1.1" &&
+            parts[1].substringBefore('?') == redirect.rawPath, CorosProblem.CALLBACK)
+        var hostSeen = false
+        for (line in lines.drop(1)) {
+            val name = line.substringBefore(':')
+            expect(':' in line && headerName.matches(name) && '\r' !in line && '\n' !in line, CorosProblem.CALLBACK)
+            when (name.lowercase()) {
+                "host" -> {
+                    expect(!hostSeen && line.substringAfter(':').trim() == redirect.rawAuthority, CorosProblem.CALLBACK)
+                    hostSeen = true
+                }
+                "transfer-encoding" -> throw CorosFailure(CorosProblem.CALLBACK)
+                "content-length" -> expect(line.substringAfter(':').trim() == "0", CorosProblem.CALLBACK)
+            }
+        }
+        expect(hostSeen, CorosProblem.CALLBACK)
+        return parts[1]
+    }
+
+    private enum class Response(val status: String, val message: String) {
+        INVALID("400 Bad Request", "Некорректный запрос."),
+        ACCEPTED("200 OK", "Ответ получен. Вернитесь в ARETE Research."),
+        DENIED("200 OK", "Авторизация COROS отменена. Вернитесь в ARETE Research."),
+    }
+
+    private suspend fun respond(socket: SocketChannel, response: Response) {
+        val reply = ByteBuffer.wrap(("HTTP/1.1 ${response.status}\r\nConnection: close\r\nCache-Control: no-store\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\nReferrer-Policy: no-referrer\r\n\r\n${response.message}").encodeToByteArray())
         try {
             withTimeoutOrNull(500) {
                 while (reply.hasRemaining()) if (socket.write(reply) == 0) delay(10)

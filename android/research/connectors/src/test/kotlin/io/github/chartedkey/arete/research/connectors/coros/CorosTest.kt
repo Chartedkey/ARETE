@@ -3,6 +3,7 @@ package io.github.chartedkey.arete.research.connectors.coros
 import io.github.chartedkey.arete.research.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.runTest
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -472,10 +473,13 @@ class CorosTest {
     }
 
     private val local = InetSocketAddress("127.0.0.1", 43123)
-    private fun send(target: String, host: String = "127.0.0.1:43123") = Socket().apply {
+    private fun send(target: String, host: String = "127.0.0.1:43123", method: String = "GET") =
+        raw("$method $target HTTP/1.1\r\nHost: $host\r\n\r\n")
+
+    private fun raw(request: String) = Socket().apply {
         soTimeout = 2000
         connect(local, 1000)
-        getOutputStream().write("GET $target HTTP/1.1\r\nHost: $host\r\n\r\n".encodeToByteArray())
+        getOutputStream().write(request.encodeToByteArray())
     }
 
     private fun assertReleased() {
@@ -500,23 +504,109 @@ class CorosTest {
         assertReleased()
     }
 
-    @Test fun wrongStateHostPathIssuerOrDenialClosesListenerBeforeExchange() = runBlocking {
-        for (bad in listOf("state", "host", "path", "issuer", "missing", "denied")) {
-            val reason = if (bad == "denied") CorosProblem.CONSENT_DENIED else CorosProblem.CALLBACK
-            fails(reason) {
-                client().authorize(true) { url ->
-                    val path = if (bad == "path") "/callback/" else "/callback"
-                    val host = if (bad == "host") "other.invalid" else "127.0.0.1:43123"
-                    val state = if (bad == "state") "invalid" else field(url.substringAfter('?'), "state")
-                    val issuer = when (bad) { "issuer" -> "&iss=$us"; "missing" -> ""; else -> "&iss=$eu" }
-                    val result = if (bad == "denied") "error=access_denied" else "code=fixture"
-                    send("$path?state=$state$issuer&$result", host).close()
+    private suspend fun exerciseListener(
+        expected: CorosProblem? = null,
+        browser: suspend (String) -> Unit,
+    ) {
+        withTimeout(12_000) {
+            val ready = CompletableDeferred<String>()
+            val outcome = async {
+                runCatching {
+                    client().authorize(true) { url -> ready.complete(field(url.substringAfter('?'), "state")) }
                 }
             }
-            assertNull(store.flow)
-            assertReleased()
+            browser(ready.await())
+            val result = outcome.await()
+            if (expected == null) {
+                assertEquals(eu, result.getOrThrow().issuer)
+            } else {
+                assertEquals(expected, (result.exceptionOrNull() as? CorosFailure)?.problem)
+            }
         }
-        assertFalse(requests.any { it.url == "$eu/token" })
+        assertNull(store.flow)
+        assertEquals(if (expected == null) 1 else 0, requests.count { it.url == "$eu/token" })
+        assertReleased()
+    }
+
+    private fun Socket.response(status: Int, state: String): String = use {
+        val text = it.getInputStream().bufferedReader().readText()
+        assertTrue(text.startsWith("HTTP/1.1 $status "))
+        assertTrue("Cache-Control: no-store" in text)
+        for (secret in listOf(state, "synthetic-private-code", eu, "/callback?")) {
+            assertFalse(secret in text)
+        }
+        text
+    }
+
+    private fun validTarget(state: String) = "/callback?state=$state&iss=$eu&code=synthetic-private-code"
+
+    private fun retryAfter(invalid: (String) -> Socket) = runBlocking {
+        exerciseListener { state ->
+            invalid(state).response(400, state)
+            assertNotNull(store.flow)
+            send(validTarget(state)).response(200, state)
+        }
+    }
+
+    @Test fun wrongHostThenValidCallback() = retryAfter { send(validTarget(it), "other.invalid") }
+    @Test fun wrongPathThenValidCallback() = retryAfter { send(validTarget(it).replace("/callback?", "/callback/?")) }
+    @Test fun wrongStateThenValidCallback() = retryAfter { send(validTarget("wrong")) }
+    @Test fun wrongIssuerThenValidCallback() = retryAfter { send(validTarget(it).replace(eu, us)) }
+    @Test fun missingIssuerThenValidCallback() = retryAfter { send(validTarget(it).replace("&iss=$eu", "")) }
+    @Test fun wrongMethodThenValidCallback() = retryAfter { send(validTarget(it), method = "POST") }
+    @Test fun malformedHttpThenValidCallback() = retryAfter {
+        raw("GET ${validTarget(it)} HTTP/1.1\r\nHost: 127.0.0.1:43123\r\nnot-a-header\r\n\r\n")
+    }
+
+    @Test fun invalidErrorResponsesDoNotCancelAuthorization() = runBlocking {
+        exerciseListener { state ->
+            val denied = "/callback?state=$state&iss=$eu&error=access_denied"
+            for (invalid in listOf(denied.replace(state, "wrong"), denied.replace(eu, us),
+                denied.replace("&iss=$eu", ""), "$denied&code=synthetic-private-code",
+                "$denied&state=$state", denied.replace("access_denied", "unknown"))) {
+                send(invalid).response(400, state)
+            }
+            send(validTarget(state)).response(200, state)
+        }
+    }
+
+    @Test fun verifiedDenialClosesListenerAndClearsOnlyPendingAuthorization() = runBlocking {
+        connect()
+        val previous = store.row
+        requests.clear()
+        exerciseListener(CorosProblem.CONSENT_DENIED) { state ->
+            send("/callback?state=wrong&iss=$eu&error=access_denied").response(400, state)
+            val text = send("/callback?state=$state&iss=$eu&error=access_denied").response(200, state)
+            assertTrue(text.contains("отменена"))
+        }
+        assertTrue(previous == store.row)
+    }
+
+    @Test fun invalidConnectionLimitEndsAuthorizationWithoutExchange() = runBlocking {
+        exerciseListener(CorosProblem.CALLBACK_LIMIT) { state ->
+            repeat(8) { send("/wrong").response(400, state) }
+        }
+    }
+
+    @Test fun lastAvailableAttemptCanStillSucceed() = runBlocking {
+        exerciseListener { state ->
+            repeat(7) { send("/wrong").response(400, state) }
+            send(validTarget(state)).response(200, state)
+        }
+    }
+
+    @Test fun interruptedConnectionThenValidCallback() = runBlocking {
+        exerciseListener { state ->
+            raw("GET /callback HTTP/1.1\r\n").close()
+            send(validTarget(state)).response(200, state)
+        }
+    }
+
+    @Test fun slowConnectionTimesOutThenValidCallback() = runBlocking {
+        exerciseListener { state ->
+            raw("GET /callback HTTP/1.1\r\n").apply { soTimeout = 5_000 }.response(400, state)
+            send(validTarget(state)).response(200, state)
+        }
     }
 
     @Test fun occupiedPortNeverOpensBrowser() = runBlocking {
@@ -529,17 +619,40 @@ class CorosTest {
         assertReleased()
     }
 
-    @Test fun cancellationAndTimeoutCloseListenerAndForgetPendingRequest() = runBlocking {
+    @Test fun cancellationDuringReadClosesListenerAndClearsPendingRequest() = runBlocking {
         val opened = CompletableDeferred<Unit>()
         val task = launch { client().authorize(true) { opened.complete(Unit) } }
         withTimeout(5000) { opened.await() }
-        task.cancelAndJoin()
+        send("/wrong").response(400, "wrong-state")
+        raw("GET /callback HTTP/1.1\r\n").use { socket ->
+            delay(100)
+            task.cancelAndJoin()
+            assertEquals(-1, socket.getInputStream().read())
+        }
         assertNull(store.flow)
+        assertFalse(requests.any { it.url == "$eu/token" })
         assertReleased()
-        val pending = Pending(Client(eu, "test", "$eu/mcp"), "state", "verifier", "nonce", now + 1)
-        fails(CorosProblem.CALLBACK_TIMEOUT) { CorosLoopback { now }.receive(pending) {} }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun invalidAndSlowRequestsCannotExtendTheTenMinuteDeadline() = runTest {
+        val pending = Pending(Client(eu, "test", "$eu/mcp"), "state", "verifier", "nonce", now + 600)
+        val listener = async {
+            fails(CorosProblem.CALLBACK_TIMEOUT) {
+                CorosLoopback { now + testScheduler.currentTime / 1000 }.receive(pending) {}
+            }
+        }
+        testScheduler.advanceTimeBy(598_000)
+        val invalid = send("/wrong")
+        testScheduler.advanceTimeBy(1_000)
+        invalid.response(400, "private-state")
+        raw("GET /callback HTTP/1.1\r\n").use { peer ->
+            listener.await()
+            assertEquals(600_000L, testScheduler.currentTime)
+            assertEquals(-1, peer.getInputStream().read())
+        }
         assertReleased()
-        fails(CorosProblem.CALLBACK) { pending.code("$CALLBACK?state=state&iss=$eu&code=ok", now + 1) }
+        fails(CorosProblem.CALLBACK) { pending.code("$CALLBACK?state=state&iss=$eu&code=ok", pending.expires) }
     }
 
     private fun idToken(claims: JSONObject): String {
