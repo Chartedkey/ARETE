@@ -17,7 +17,8 @@ enum class CorosProblem {
     LOOPBACK_UNAVAILABLE, CALLBACK_TIMEOUT, IDENTITY_UNCONFIRMED, PERMISSION, RATE_LIMIT, SERVER, RESPONSE_SIZE, PROTOCOL, TOOL_UNAVAILABLE, STORAGE
 }
 
-class CorosFailure(val problem: CorosProblem, val retryAfter: String? = null) : Exception(problem.name)
+class CorosFailure(val problem: CorosProblem, val retryAfter: String? = null,
+                   internal val bodyStarted: Boolean = false) : Exception(problem.name)
 
 internal fun expect(valid: Boolean, problem: CorosProblem = CorosProblem.PROTOCOL) {
     if (!valid) throw CorosFailure(problem)
@@ -66,12 +67,14 @@ internal object CorosHttps : CorosTransport {
         suspendCancellableCoroutine { continuation ->
             val active = AtomicReference<HttpsURLConnection?>()
             val job = workers.submit {
+                var bodyStarted = false
                 try {
                     val connection = URL(request.url).openConnection() as HttpsURLConnection
                     active.set(connection)
-                    if (continuation.isActive) continuation.resume(exchange(connection, request))
+                    if (continuation.isActive) continuation.resume(exchange(connection, request) { bodyStarted = true })
                 } catch (failure: Exception) {
-                    continuation.resumeWithException(failure as? CorosFailure ?: CorosFailure(CorosProblem.NETWORK))
+                    continuation.resumeWithException(failure as? CorosFailure ?:
+                        CorosFailure(CorosProblem.NETWORK, bodyStarted = bodyStarted))
                 } finally {
                     active.getAndSet(null)?.disconnect()
                 }
@@ -81,9 +84,9 @@ internal object CorosHttps : CorosTransport {
                 active.getAndSet(null)?.disconnect()
             }
         }
-    } ?: throw CorosFailure(CorosProblem.NETWORK)
+    } ?: throw CorosFailure(CorosProblem.NETWORK, bodyStarted = request.body != null)
 
-    private fun exchange(http: HttpsURLConnection, request: Request): Reply {
+    private fun exchange(http: HttpsURLConnection, request: Request, beforeWrite: () -> Unit): Reply {
         http.instanceFollowRedirects = false
         http.useCaches = false
         http.connectTimeout = 10_000
@@ -98,7 +101,10 @@ internal object CorosHttps : CorosTransport {
             http.doOutput = true
             http.setFixedLengthStreamingMode(bytes.size)
             http.setRequestProperty("Content-Type", request.contentType)
-            http.outputStream.use { stream -> stream.write(bytes) }
+            http.outputStream.use { stream ->
+                beforeWrite()
+                stream.write(bytes)
+            }
         }
         val status = http.responseCode
         val sse = http.contentType?.substringBefore(';')?.trim() == "text/event-stream"

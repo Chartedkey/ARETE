@@ -12,6 +12,8 @@ import org.json.JSONObject
 
 /** Implemented by the Android encrypted store. A grant and its Room connection change together. */
 interface CorosStore {
+    /** All clients sharing this grant must serialize refresh, confirmation and account changes. */
+    val authorizationLock: Mutex
     suspend fun pending(): String?
     suspend fun savePending(encoded: String?)
     suspend fun active(): String?
@@ -30,15 +32,15 @@ class CorosClient internal constructor(
 ) : CorosReader {
     constructor(store: CorosStore, document: String? = null) : this(store, CorosHttps, { Instant.now().epochSecond }, document)
 
-    private val lock = Mutex()
     private val discovery = Discovery(http)
     private val oauth = OAuth(http, now, document)
+    val responseIssuerSupport: ResponseIssuerSupport? get() = discovery.responseIssuerSupport
     val identityStatus: CorosIdentityStatus? get() = oauth.identity
 
     // Keep parsing off the main thread. Parser errors can include server data or a
     // callback URI, so only expose our finite error categories to callers.
     private suspend fun <T> serialized(block: suspend () -> T): T = withContext(Dispatchers.IO) {
-        lock.withLock {
+        store.authorizationLock.withLock {
             try {
                 block()
             } catch (_: org.json.JSONException) {
@@ -118,15 +120,30 @@ class CorosClient internal constructor(
 
     private suspend fun rotate(grant: Grant): Grant {
         val meta = discovery.discover(grant.client.issuer)
-        val renewed = persist(oauth.refresh(meta, grant))
+        grant.client.check(meta)
+        // Reserve the token durably before sending it. If the process dies after the
+        // server rotates it, a restart must never replay the old refresh request.
+        persist(grant, rotating = true)
+        val renewed = try {
+            oauth.refresh(meta, grant)
+        } catch (failure: CorosFailure) {
+            if ((failure.problem == CorosProblem.NETWORK && !failure.bodyStarted) ||
+                failure.problem == CorosProblem.RATE_LIMIT) {
+                persist(grant)
+            } else {
+                withContext(NonCancellable) { store.requireAuthorization() }
+            }
+            throw failure
+        }
+        persist(renewed)
         return if (renewed.needsConfirmation) persist(oauth.confirm(meta, renewed)) else renewed
     }
 
-    private suspend fun persist(renewed: Grant): Grant {
+    private suspend fun persist(renewed: Grant, rotating: Boolean = false): Grant {
         withContext(NonCancellable) {
             val owner = renewed.owner()
             store.verify(owner)
-            store.bind(owner, renewed.json().toString())
+            store.bind(owner, renewed.json().put("rotating", rotating).toString())
         }
         return renewed
     }
@@ -136,6 +153,7 @@ class CorosClient internal constructor(
         expect(store.verify(grant.owner()) == id, CorosProblem.ACCOUNT_MISMATCH)
         var refreshed = false
         try {
+            expect(!grant.rotationPending, CorosProblem.AUTH_REQUIRED)
             if (grant.needsConfirmation) {
                 grant = persist(oauth.confirm(discovery.discover(grant.client.issuer), grant))
             }

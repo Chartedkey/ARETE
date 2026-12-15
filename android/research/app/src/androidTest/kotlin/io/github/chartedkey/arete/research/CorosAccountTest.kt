@@ -13,7 +13,7 @@ class CorosAccountTest {
     private val repo = app.repository
     private val issuer = "https://mcpeu.coros.com"
     private val subject = "synthetic-coros-subject"
-    private val grant = """{"access":"synthetic-access","refresh":"synthetic-refresh","subject":"$subject","issuer":"$issuer"}"""
+    private val grant = """{"access":"synthetic-access","refresh":"synthetic-refresh","subject":"$subject","issuer":"$issuer","nonce":"synthetic-coros-nonce","confirm":true}"""
     private val pending = "synthetic-verifier"
     private val model = "Synthetic model"
     private val key = "coros.active.v1"
@@ -30,7 +30,7 @@ class CorosAccountTest {
         for (name in names) {
             val sealed = checkNotNull(repo.setting(name))
             assertTrue(sealed.isNotBlank())
-            for (marker in listOf(subject, issuer, owner.value, pending, "synthetic-access", "synthetic-refresh", model)) {
+            for (marker in listOf(subject, issuer, owner.value, pending, "synthetic-coros-nonce", "synthetic-access", "synthetic-refresh", model)) {
                 assertFalse(sealed.contains(marker))
                 assertFalse(report.contains(marker))
             }

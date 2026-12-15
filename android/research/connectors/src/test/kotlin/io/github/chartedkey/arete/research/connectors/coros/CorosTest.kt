@@ -2,6 +2,7 @@ package io.github.chartedkey.arete.research.connectors.coros
 
 import io.github.chartedkey.arete.research.core.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -26,6 +27,7 @@ class CorosTest {
     private var userInfoOffline = false
     private var rejected = false
     private var refreshes = 0
+    private var onRefresh: (JSONObject) -> Unit = {}
     private val requests = mutableListOf<Request>()
     private val http = CorosTransport { req ->
         if (offline) throw CorosFailure(CorosProblem.NETWORK)
@@ -49,7 +51,10 @@ class CorosTest {
                     assertTrue(body.contains("refresh_token=renew-$refreshes"))
                     refreshes++
                 } else assertTrue("code_verifier=" in body)
-                Reply(200, """{"access_token":"access-$refreshes","refresh_token":"renew-$refreshes","expires_in":120}""")
+                val pair = JSONObject().put("access_token", "access-$refreshes")
+                    .put("refresh_token", "renew-$refreshes").put("expires_in", 120)
+                if ("grant_type=refresh_token" in body) onRefresh(pair)
+                Reply(200, pair.toString())
             }
             "$eu/owner" -> if (userInfoOffline) throw CorosFailure(CorosProblem.NETWORK) else Reply(200, """{"sub":"$subject"}""")
             "$eu/mcp" -> {
@@ -90,6 +95,7 @@ class CorosTest {
     }
 
     private class Memory : CorosStore {
+        override val authorizationLock = Mutex()
         var row: String? = null
         var flow: String? = null
         var selected: AccountRef? = null
@@ -144,9 +150,8 @@ class CorosTest {
         assertTrue(requests.all { it.bearer == null && it.method == "GET" })
     }
 
-    @Test fun cimdNeedsRealConfigurationAndRegistrationNeverGuessesAnEndpoint() = runBlocking {
+    @Test fun configuredCimdTakesPriorityWithoutRegistrationEndpoint() = runBlocking {
         server.put("client_id_metadata_document_supported", true).remove("registration_endpoint")
-        fails(CorosProblem.REGISTRATION) { start() }
         val url = CorosClient(store, http, { now }, "https://fixture.invalid/client.json").start(true)
         assertTrue("fixture.invalid" in url)
         assertTrue(requests.all { it.method == "GET" })
@@ -248,12 +253,10 @@ class CorosTest {
     @Test fun idTokenRequiresIssuerAudienceExpiryAndLoginNonce() = runBlocking {
         val flow = start()
         val claims = JSONObject().put("sub", subject).put("aud", flow.client.id).put("exp", now + 600)
-            .put("iss", eu).put("nonce", flow.nonce)
-        fun encode(text: String) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(text.encodeToByteArray())
+            .put("iss", eu).put("nonce", flow.nonce).put("iat", now)
         val tokenEndpoint = CorosTransport { request ->
             assertEquals("$eu/token", request.url)
-            val header = encode("""{"alg":"RS256"}""")
-            val token = "$header.${encode(claims.toString())}.fixture"
+            val token = idToken(claims)
             Reply(200, """{"id_token":"$token","access_token":"fixture-a","refresh_token":"fixture-r","expires_in":600}""")
         }
         val oauth = OAuth(tokenEndpoint, { now })
@@ -407,17 +410,42 @@ class CorosTest {
         }
     }
 
-    @Test fun officialRegisterRouteMustBeAdvertisedAndConfiguredCimdWins() = runBlocking {
-        server.remove("registration_endpoint")
-        fails(CorosProblem.REGISTRATION) { start() }
-        assertFalse(requests.any { it.url.endsWith("/connect/register") })
-        server.put("registration_endpoint", "$eu/connect/register")
-        val transport = CorosTransport { req ->
-            if (req.url == "$eu/connect/register") Reply(201, """{"client_id":"public-test"}""") else http.send(req)
-        }
-        assertTrue(CorosClient(store, transport, { now }).start(true).contains("client_id=public-test"))
+    @Test fun registrationUsesDeclaredEndpointBeforeFallbackAndCimdBeforeBoth() = runBlocking {
+        start()
+        assertEquals(listOf("$eu/register"), requests.filter { it.method == "POST" }.map { it.url })
+        requests.clear()
         server.put("client_id_metadata_document_supported", true)
-        assertTrue(CorosClient(store, http, { now }, "https://fixture.invalid/doc.json").start(true).contains("fixture.invalid"))
+        val url = CorosClient(store, http, { now }, "https://fixture.invalid/doc.json").start(true)
+        assertEquals("https://fixture.invalid/doc.json", field(url.substringAfter('?'), "client_id"))
+        assertTrue(requests.all { it.method == "GET" })
+    }
+
+    @Test fun officialFallbackOnlyForTrustedIssuerWithNoDeclaredRegistration() = runBlocking {
+        server.remove("registration_endpoint")
+        var posts = 0
+        val transport = CorosTransport { req ->
+            if (req.url == "$eu/connect/register") {
+                posts++
+                val body = json(req.body!!)
+                assertEquals("POST", req.method)
+                assertEquals("none", body.string("token_endpoint_auth_method"))
+                assertEquals(listOf(CALLBACK), body.getJSONArray("redirect_uris").strings())
+                assertEquals(listOf("authorization_code", "refresh_token"), body.getJSONArray("grant_types").strings())
+                assertFalse(body.has("client_secret"))
+                Reply(201, """{"client_id":"public-test"}""")
+            } else http.send(req)
+        }
+        val url = CorosClient(store, transport, { now }).start(true)
+        assertEquals("public-test", field(url.substringAfter('?'), "client_id"))
+        assertEquals("$eu/mcp", field(url.substringAfter('?'), "resource"))
+        assertEquals("S256", field(url.substringAfter('?'), "code_challenge_method"))
+        assertEquals(1, posts)
+        val foreign = "https://not-coros.invalid"
+        server.put("registration_endpoint", "$foreign/register")
+        fails(CorosProblem.METADATA) { CorosClient(store, transport, { now }).start(true) }
+        val untrusted = Metadata(foreign, "$foreign/login", "$foreign/token", null, null, false, "$foreign/mcp")
+        fails(CorosProblem.METADATA) { OAuth(transport, { now }).start(untrusted, null) }
+        assertEquals(1, posts)
     }
 
     @Test fun onlyConfirmedSubjectMayBindAndDiagnosticsContainFlagsOnly() = runBlocking {
@@ -512,5 +540,173 @@ class CorosTest {
         fails(CorosProblem.CALLBACK_TIMEOUT) { CorosLoopback { now }.receive(pending) {} }
         assertReleased()
         fails(CorosProblem.CALLBACK) { pending.code("$CALLBACK?state=state&iss=$eu&code=ok", now + 1) }
+    }
+
+    private fun idToken(claims: JSONObject): String {
+        fun encode(value: String) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(value.encodeToByteArray())
+        val header = encode("""{"alg":"RS256"}""")
+        return "$header.${encode(claims.toString())}.fixture"
+    }
+
+    private fun claims() = JSONObject().put("iss", eu).put("aud", "fixture").put("azp", "fixture")
+        .put("sub", subject).put("iat", now).put("exp", now + 300)
+
+    @Test fun strictClaimsRequireNumericDatesAndPrintableAsciiSubject() = runBlocking {
+        val pending = start()
+        val meta = Discovery(http).discover(eu)
+        var payload = claims().put("nonce", pending.nonce)
+        val oauth = OAuth(CorosTransport {
+            Reply(200, JSONObject().put("id_token", idToken(payload)).put("access_token", "fixture-a")
+                .put("refresh_token", "fixture-r").put("expires_in", 120).toString())
+        }, { now })
+        suspend fun exchange() = oauth.exchange(meta, pending, "fixture")
+        for (field in listOf("iat", "exp", "iss", "aud", "sub", "nonce")) {
+            payload = claims().put("nonce", pending.nonce).also { it.remove(field) }
+            assertTrue(runCatching { exchange() }.exceptionOrNull() is CorosFailure)
+        }
+        for ((field, bad) in listOf("iat" to now.toString(), "iat" to false, "iat" to (now + 61), "iat" to -1,
+            "exp" to (now + 300).toString(), "exp" to now, "azp" to "wrong", "aud" to org.json.JSONArray().put(123),
+            "sub" to " ", "sub" to "x".repeat(256), "sub" to "ü", "sub" to "a\nb", "sub" to 123)) {
+            payload = claims().put("nonce", pending.nonce).put(field, bad)
+            assertTrue(runCatching { exchange() }.exceptionOrNull() is CorosFailure)
+        }
+        payload = claims().put("nonce", pending.nonce).put("iat", now + 60).put("sub", "x".repeat(255))
+        assertEquals(255, exchange().subject.length)
+    }
+
+    @Test fun refreshWithoutIdentityEndpointsKeepsOnlyTheOriginalGrantOwner() = runBlocking {
+        val info = connect()
+        val initial = Grant.read(json(store.row!!))
+        server.remove("userinfo_endpoint")
+        now += 121
+        val instance = client()
+        assertEquals(info.id, instance.restore()?.id)
+        val saved = Grant.read(json(store.row!!))
+        assertEquals(initial.subject, saved.subject)
+        assertEquals(initial.client.json().toString(), saved.client.json().toString())
+        assertEquals(initial.nonce, saved.nonce)
+        assertNotEquals(initial.refresh, saved.refresh)
+        assertFalse(store.authRequired)
+        assertEquals(CorosIdentityStatus(false, false, CorosSubjectSource.EXISTING_GRANT), instance.identityStatus)
+        now += 121
+        assertEquals(info.id, client().restore()?.id)
+        assertEquals(2, refreshes)
+    }
+
+    @Test fun rotatedIdTokenWithOrWithoutNonceMatchesOriginalRequestAcrossRestarts() = runBlocking {
+        val info = connect()
+        val nonce = checkNotNull(Grant.read(json(store.row!!)).nonce)
+        userInfoOffline = true
+        for (includeNonce in listOf(false, true)) {
+            now += 121
+            onRefresh = { pair ->
+                val token = claims()
+                if (includeNonce) token.put("nonce", nonce)
+                pair.put("id_token", idToken(token))
+            }
+            val instance = client()
+            assertEquals(info.id, instance.restore()?.id)
+            assertEquals(CorosSubjectSource.ID_TOKEN, instance.identityStatus?.confirmedBy)
+            assertEquals(nonce, Grant.read(json(store.row!!)).nonce)
+        }
+        assertEquals(2, refreshes)
+    }
+
+    @Test fun refreshRejectsWrongSubjectNonceOrIssuerBeforeMcp() = runBlocking {
+        for ((key, value) in listOf("sub" to "another", "nonce" to "wrong", "iss" to us, "aud" to "other-client",
+            "azp" to "other-client")) {
+            connect(true)
+            now += 121
+            onRefresh = { it.put("id_token", idToken(claims().put(key, value))) }
+            requests.clear()
+            fails(CorosProblem.ACCOUNT_MISMATCH) { client().restore() }
+            fails(CorosProblem.AUTH_REQUIRED) { client().restore() }
+            assertTrue(store.authRequired)
+            assertFalse(requests.any { it.bearer != null })
+            assertEquals(1, requests.count { it.url == "$eu/token" })
+        }
+    }
+
+    @Test fun missingBlankOrUnchangedRefreshTokenStopsProtocolAndCannotBeReplayed() = runBlocking {
+        for (value in listOf(null, "", "same")) {
+            connect(true)
+            now += 121
+            val previous = Grant.read(json(store.row!!))
+            onRefresh = { it.put("refresh_token", if (value == "same") previous.refresh else value) }
+            requests.clear()
+            fails(CorosProblem.PROTOCOL) { client().restore() }
+            assertTrue(store.authRequired)
+            fails(CorosProblem.AUTH_REQUIRED) { client().restore() }
+            assertEquals(1, requests.count { it.url == "$eu/token" })
+            assertTrue(requests.none { it.bearer != null })
+        }
+    }
+
+    @Test fun userInfoOutageAfterRotationPersistsBothTokensAndBlocksMcpUntilConfirmed() = runBlocking {
+        val info = connect()
+        now += 121
+        requests.clear()
+        userInfoOffline = true
+        fails(CorosProblem.NETWORK) { client().restore() }
+        val rotated = Grant.read(json(store.row!!))
+        assertTrue(rotated.refresh == "renew-1" && rotated.access == "access-1" && rotated.needsConfirmation)
+        fails(CorosProblem.NETWORK) { client().read(info.id, "queryDevices", JSONObject()) }
+        assertFalse(requests.any { it.url == "$eu/mcp" && it.bearer != null })
+        userInfoOffline = false
+        val instance = client()
+        assertEquals(info.id, instance.restore()?.id)
+        assertEquals(CorosSubjectSource.USER_INFO, instance.identityStatus?.confirmedBy)
+        assertEquals(1, refreshes)
+        assertFalse(Grant.read(json(store.row!!)).needsConfirmation)
+    }
+
+    @Test fun interruptedRefreshPreservesPairAndBlocksReplayWhenDeliveryIsUncertain() = runBlocking {
+        connect()
+        now += 121
+        val before = store.row
+        var started = false
+        val failedHttp = CorosTransport { req ->
+            if (req.url == "$eu/token") throw CorosFailure(CorosProblem.NETWORK, bodyStarted = started)
+            http.send(req)
+        }
+        fails(CorosProblem.NETWORK) { CorosClient(store, failedHttp, { now }).restore() }
+        assertTrue(before == store.row)
+        started = true
+        fails(CorosProblem.NETWORK) { CorosClient(store, failedHttp, { now }).restore() }
+        val interrupted = Grant.read(json(store.row!!))
+        val original = Grant.read(json(before!!))
+        assertTrue(interrupted.access == original.access && interrupted.refresh == original.refresh)
+        assertTrue(interrupted.rotationPending)
+        fails(CorosProblem.AUTH_REQUIRED) { client().restore() }
+        assertEquals(0, refreshes)
+    }
+
+    @Test fun concurrentReadersRotateOnlyOnce() = runBlocking {
+        val info = connect()
+        now += 121
+        listOf(async { client().restore() }, async { client().restore() }).awaitAll().forEach {
+            assertEquals(info.id, it?.id)
+        }
+        assertEquals(1, refreshes)
+    }
+
+    @Test fun issuerAdvertisementDoesNotRelaxStrictCallbackAndDoesNotExposeSecrets() = runBlocking {
+        val field = "authorization_response_iss_parameter_supported"
+        for ((flag, expected) in listOf(null to ResponseIssuerSupport.ABSENT, false to ResponseIssuerSupport.DISABLED,
+            true to ResponseIssuerSupport.SUPPORTED)) {
+            if (flag == null) server.remove(field) else server.put(field, flag)
+            val instance = client()
+            instance.start(true)
+            assertEquals(expected, instance.responseIssuerSupport)
+            val pending = Pending.read(json(store.flow!!))
+            val callback = "$CALLBACK?state=${pending.state}&code=synthetic-private"
+            fails(CorosProblem.CALLBACK) { instance.finish(callback) }
+            instance.finish("$callback&iss=$eu")
+            val diagnostics = "${instance.identityStatus} ${instance.responseIssuerSupport}"
+            for (secret in listOf(eu, subject, pending.nonce, pending.verifier, pending.state, "access-0",
+                "renew-0", "synthetic-private")) assertFalse(secret in diagnostics)
+        }
+        server.put(field, "false")
+        fails(CorosProblem.METADATA) { start() }
     }
 }

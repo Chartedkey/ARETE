@@ -61,7 +61,7 @@ internal class CorosController(
                     CorosProblem.RATE_LIMIT -> "Лимит запросов COROS." + (failure.retryAfter?.let { " Повтор через $it с." } ?: "")
                     CorosProblem.SERVER -> "Сервис COROS временно недоступен."
                     CorosProblem.RESPONSE_SIZE -> "Ответ COROS превышает 4 МиБ."
-                    CorosProblem.PROTOCOL -> "Не удалось проверить формат ответа COROS."
+                    CorosProblem.PROTOCOL -> "Ошибка протокола COROS. При сбое обновления доступа повторите авторизацию."
                     CorosProblem.TOOL_UNAVAILABLE -> "COROS не предоставил совместимый инструмент чтения."
                     CorosProblem.STORAGE -> "Привязка недоступна. Отключите COROS и подключите снова."
                 }

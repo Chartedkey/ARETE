@@ -14,7 +14,7 @@ private fun uri(value: String): URI = try {
 
 private fun origin(url: URI) = trustedIssuer("https://${url.host}")
 
-private fun endpoint(issuer: String, url: String): String {
+internal fun endpoint(issuer: String, url: String): String {
     val parsed = uri(url)
     metadata(url.startsWith("$issuer/") && parsed.rawFragment == null && parsed.rawQuery == null &&
         parsed.rawPath.matches(Regex("/[a-zA-Z0-9_./-]+")) && parsed.normalize() == parsed)
@@ -56,7 +56,12 @@ private fun resourceMetadata(challenges: List<String>): String? {
     return result
 }
 
+enum class ResponseIssuerSupport { SUPPORTED, ABSENT, DISABLED }
+
 internal class Discovery(private val http: CorosTransport) {
+    @Volatile var responseIssuerSupport: ResponseIssuerSupport? = null
+        private set
+
     // Only the global gateway can select a region. Never forward a credential on a redirect.
     private fun checkedUrl(source: String, value: String): String {
         val target = origin(uri(value))
@@ -86,6 +91,7 @@ internal class Discovery(private val http: CorosTransport) {
     }
 
     suspend fun discover(pinned: String? = null): Metadata {
+        responseIssuerSupport = null
         val start = trustedIssuer(pinned ?: GATEWAY)
         val (route, probe) = fetch("$start/mcp", probe = true)
         val document = when (probe.status) {
@@ -122,6 +128,13 @@ internal class Discovery(private val http: CorosTransport) {
         if (issuer != start) return discover(issuer)
         metadata(resource == "$issuer/mcp" && issuer in servers)
 
+        // RFC 9207 §3. Report the advertisement independently of strict callback validation.
+        responseIssuerSupport = when (server.opt("authorization_response_iss_parameter_supported")) {
+            true -> ResponseIssuerSupport.SUPPORTED
+            false -> ResponseIssuerSupport.DISABLED
+            null -> ResponseIssuerSupport.ABSENT
+            else -> invalid()
+        }
         fun supports(field: String, value: String) {
             val values = server.optJSONArray(field) ?: invalid()
             metadata(value in values.strings())

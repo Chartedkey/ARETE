@@ -15,6 +15,7 @@ internal const val GATEWAY = "https://mcp.coros.com"
 private val issuers = setOf(GATEWAY, "https://mcpeu.coros.com", "https://mcpus.coros.com", "https://mcpcn.coros.com")
 internal const val SCOPES = "openid offline_access mcp.tools"
 internal const val CALLBACK = "http://127.0.0.1:43123/callback"
+private const val CLOCK_SKEW_SECONDS = 60L
 private const val FORM = "application/x-www-form-urlencoded"
 
 internal fun trustedIssuer(value: String): String {
@@ -72,16 +73,19 @@ internal class Pending(val client: Client, val state: String, val verifier: Stri
 }
 
 internal class Grant(val client: Client, val access: String, val refresh: String, val expires: Long,
-                     val subject: String, val needsConfirmation: Boolean = false) {
+                     val subject: String, val needsConfirmation: Boolean = false,
+                     val nonce: String? = null, val rotationPending: Boolean = false) {
     fun json() = JSONObject().put("client", client.json()).put("access", access).put("refresh", refresh)
         .put("expires", expires).put("subject", subject).put("confirm", needsConfirmation)
+        .put("nonce", nonce).put("rotating", rotationPending)
     companion object {
         fun read(row: JSONObject) = Grant(Client.read(row.getJSONObject("client")), row.string("access"),
-            row.string("refresh"), row.getLong("expires"), row.string("subject"), row.optBoolean("confirm"))
+            row.string("refresh"), row.getLong("expires"), row.string("subject"), row.optBoolean("confirm"),
+            row.opt("nonce") as? String, row.optBoolean("rotating"))
     }
 }
 
-enum class CorosSubjectSource { UNCONFIRMED, ID_TOKEN, USER_INFO }
+enum class CorosSubjectSource { UNCONFIRMED, ID_TOKEN, USER_INFO, EXISTING_GRANT }
 
 data class CorosIdentityStatus(val idTokenReceived: Boolean, val userInfoAdvertised: Boolean,
                                val confirmedBy: CorosSubjectSource = CorosSubjectSource.UNCONFIRMED)
@@ -90,8 +94,8 @@ internal class OAuth(private val http: CorosTransport, private val now: () -> Lo
     @Volatile var identity: CorosIdentityStatus? = null
         private set
 
-    private fun subject(row: JSONObject): String =
-        (row.opt("sub") as? String)?.takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
+    private fun subject(value: Any?): String =
+        (value as? String)?.takeIf { it.isNotBlank() && it.length <= 255 && it.all { char -> char.code in 32..126 } }
             ?: throw CorosFailure(CorosProblem.IDENTITY_UNCONFIRMED)
 
     suspend fun start(meta: Metadata, existing: Client?): Pair<Pending, String> {
@@ -116,7 +120,9 @@ internal class OAuth(private val http: CorosTransport, private val now: () -> Lo
                 uri.path.length > 1 && uri.rawFragment == null && uri.rawQuery == null, CorosProblem.REGISTRATION)
             return Client(meta.issuer, document, meta.resource)
         }
-        val register = meta.register ?: throw CorosFailure(CorosProblem.REGISTRATION)
+        // COROS login helper 32054cc1, register_client(). Never infer a route for another issuer.
+        val issuer = trustedIssuer(meta.issuer)
+        val register = endpoint(issuer, meta.register ?: "$issuer/connect/register")
         val body = JSONObject().put("client_name", "ARETE Research")
             .put("redirect_uris", JSONArray(listOf(meta.redirect)))
             .put("grant_types", JSONArray(listOf("authorization_code", "refresh_token")))
@@ -139,16 +145,18 @@ internal class OAuth(private val http: CorosTransport, private val now: () -> Lo
 
     suspend fun refresh(meta: Metadata, grant: Grant): Grant {
         grant.client.check(meta)
-        return tokens(meta, grant.client, mapOf("grant_type" to "refresh_token", "refresh_token" to grant.refresh), null, grant)
+        expect(!grant.needsConfirmation && !grant.rotationPending, CorosProblem.AUTH_REQUIRED)
+        return tokens(meta, grant.client, mapOf("grant_type" to "refresh_token", "refresh_token" to grant.refresh),
+            grant.nonce, grant)
     }
 
     suspend fun confirm(meta: Metadata, grant: Grant): Grant {
         grant.client.check(meta)
         val url = meta.userInfo ?: throw CorosFailure(CorosProblem.IDENTITY_UNCONFIRMED)
-        val subject = subject(json(http.send(Request(url, bearer = grant.access)).checked().body))
+        val subject = subject(json(http.send(Request(url, bearer = grant.access)).checked().body).opt("sub"))
         expect(subject == grant.subject, CorosProblem.ACCOUNT_MISMATCH)
         identity = CorosIdentityStatus(false, true, CorosSubjectSource.USER_INFO)
-        return Grant(grant.client, grant.access, grant.refresh, grant.expires, subject)
+        return Grant(grant.client, grant.access, grant.refresh, grant.expires, subject, nonce = grant.nonce)
     }
 
     private suspend fun tokens(meta: Metadata, client: Client, fields: Map<String, String>, nonce: String?, old: Grant?): Grant {
@@ -162,34 +170,58 @@ internal class OAuth(private val http: CorosTransport, private val now: () -> Lo
             expect("mcp.tools" in result.string("scope").split(' '), CorosProblem.PERMISSION)
         }
         val access = result.string("access_token")
-        val refresh = if (result.has("refresh_token")) result.string("refresh_token")
-            else old?.refresh ?: throw CorosFailure(CorosProblem.AUTH_REQUIRED)
+        val refresh = result.string("refresh_token")
+        expect(refresh != old?.refresh && refresh.all { it.code in 33..126 })
         val ttl = result.getLong("expires_in")
         expect(ttl in 1..31536000 && access.all { it.code in 33..126 })
         // A rotating refresh token can already be spent. Commit the new pair before a
         // separate UserInfo request, but keep it unusable by MCP until confirmed.
         if (old != null && !result.has("id_token") && meta.userInfo != null) {
-            return Grant(client, access, refresh, now() + ttl, old.subject, needsConfirmation = true)
+            return Grant(client, access, refresh, now() + ttl, old.subject, needsConfirmation = true, nonce = nonce)
         }
-        // Only ID tokens received directly from this issuer's TLS token endpoint (OIDC Code Flow §3.1.3.7).
-        val subject = when {
-            result.has("id_token") -> {
-                val parts = result.string("id_token").split('.')
-                expect(parts.size == 3 && parts.last().isNotBlank())
-                val header = json(Base64.getUrlDecoder().decode(parts[0]).decodeToString())
-                expect(header.string("alg") in setOf("RS256", "ES256", "PS256"))
-                val claims = json(Base64.getUrlDecoder().decode(parts[1]).decodeToString())
-                val audience = claims.optJSONArray("aud")?.strings() ?: listOf(claims.string("aud"))
-                expect(claims.string("iss") == meta.issuer && audience == listOf(client.id) &&
-                    (!claims.has("azp") || claims.string("azp") == client.id) && claims.getLong("exp") > now() &&
-                    (nonce == null || claims.optString("nonce") == nonce), CorosProblem.ACCOUNT_MISMATCH)
-                subject(claims)
+        val (owner, source) = when {
+            result.has("id_token") -> idTokenSubject(result.string("id_token"), client, nonce, old != null) to
+                CorosSubjectSource.ID_TOKEN
+            meta.userInfo != null -> {
+                val user = json(http.send(Request(meta.userInfo, bearer = access)).checked().body)
+                subject(user.opt("sub")) to CorosSubjectSource.USER_INFO
             }
-            meta.userInfo != null -> subject(json(http.send(Request(meta.userInfo, bearer = access)).checked().body))
+            // Only a previously verified grant can carry identity across a refresh.
+            old != null -> subject(old.subject) to CorosSubjectSource.EXISTING_GRANT
             else -> throw CorosFailure(CorosProblem.IDENTITY_UNCONFIRMED)
         }
-        expect(old == null || subject == old.subject, CorosProblem.ACCOUNT_MISMATCH)
-        identity = status.copy(confirmedBy = if (status.idTokenReceived) CorosSubjectSource.ID_TOKEN else CorosSubjectSource.USER_INFO)
-        return Grant(client, access, refresh, now() + ttl, subject)
+        expect(old == null || owner == old.subject, CorosProblem.ACCOUNT_MISMATCH)
+        identity = status.copy(confirmedBy = source)
+        return Grant(client, access, refresh, now() + ttl, owner, nonce = nonce)
+    }
+
+    // Only tokens received directly from the pinned TLS token endpoint (OIDC Core §3.1.3.7 and §12.2).
+    private fun idTokenSubject(token: String, client: Client, nonce: String?, refresh: Boolean): String {
+        val parts = token.split('.')
+        expect(parts.size == 3 && parts.all { it.isNotBlank() })
+        fun decode(part: String): JSONObject = try {
+            json(Base64.getUrlDecoder().decode(part).decodeToString(throwOnInvalidSequence = true))
+        } catch (_: IllegalArgumentException) {
+            throw CorosFailure(CorosProblem.PROTOCOL)
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            throw CorosFailure(CorosProblem.PROTOCOL)
+        }
+        expect(decode(parts[0]).string("alg") in setOf("RS256", "ES256", "PS256"))
+        val claims = decode(parts[1])
+        val audience = claims.opt("aud")
+        val soleAudience = if (audience is JSONArray && audience.length() == 1) audience.opt(0) else audience
+        expect(claims.opt("iss") == client.issuer && soleAudience == client.id &&
+            (!claims.has("azp") || claims.opt("azp") == client.id), CorosProblem.ACCOUNT_MISMATCH)
+        if (!refresh || claims.has("nonce")) {
+            expect(nonce != null && claims.opt("nonce") == nonce, CorosProblem.ACCOUNT_MISMATCH)
+        }
+        fun numericDate(name: String): Double = (claims.opt(name) as? Number)?.toDouble()?.takeIf { it.isFinite() }
+            ?: throw CorosFailure(CorosProblem.PROTOCOL)
+        val time = now()
+        val expires = numericDate("exp")
+        val issued = numericDate("iat")
+        expect(expires > time && issued >= 0 && issued <= time + CLOCK_SKEW_SECONDS && issued < expires,
+            CorosProblem.ACCOUNT_MISMATCH)
+        return subject(claims.opt("sub"))
     }
 }

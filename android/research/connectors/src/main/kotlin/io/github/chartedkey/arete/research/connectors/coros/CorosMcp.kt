@@ -55,7 +55,7 @@ internal fun sseResult(body: String, id: Int): JSONObject? =
     }.firstOrNull { it.opt("id") == id }
 
 internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
-    init { expect(!grant.needsConfirmation, CorosProblem.ACCOUNT_MISMATCH) }
+    init { expect(!grant.needsConfirmation && !grant.rotationPending, CorosProblem.ACCOUNT_MISMATCH) }
     private var session: String? = null
     private var version: String? = null
     private var sequence = 0

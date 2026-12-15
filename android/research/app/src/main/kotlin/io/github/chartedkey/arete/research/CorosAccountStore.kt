@@ -14,9 +14,11 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
 import org.json.JSONObject
 
 internal class CorosAccountStore(private val app: ResearchApplication) : CorosStore {
+    override val authorizationLock = Mutex()
     private val repo get() = app.repository
     private val pendingKey = "coros.pending.v1"
     private val activeKey = "coros.active.v1"

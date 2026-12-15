@@ -38,6 +38,9 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
     buildString {
         appendLine("ARETE Research ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ${Instant.now()}")
         appendLine("${FitTrainingDecoder().version} · Garmin/2 · Garmin Activity/1 · Google Health v4/1")
+        coros.responseIssuerSupport?.let {
+            appendLine("COROS OAuth · authorization_response_iss_parameter_supported=$it")
+        }
         coros.identityStatus?.let {
             appendLine("COROS OAuth · последний ответ в этом процессе · ID Token получен=${it.idTokenReceived}, " +
                 "UserInfo объявлен=${it.userInfoAdvertised}, подтверждение=${it.confirmedBy}")
