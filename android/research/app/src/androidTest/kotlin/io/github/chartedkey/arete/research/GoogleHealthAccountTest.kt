@@ -5,6 +5,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.chartedkey.arete.research.connectors.googlehealth.*
 import io.github.chartedkey.arete.research.core.*
+import io.github.chartedkey.arete.research.data.RoomResearchRepository
+import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -15,7 +17,9 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class GoogleHealthAccountTest {
     private val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as ResearchApplication
-    private val repo = app.repository
+    private val phase = InstrumentationRegistry.getArguments().getString("account_reboot")
+    // The seed can run against a published APK. Kotlin internal getters differ by build variant.
+    private val repo = if (phase == "seed") RoomResearchRepository.open(app) else app.repository
     private val player = FakeGoogle()
     private val account = Account("synthetic-one@example.invalid", "com.google")
     private val second = Account("synthetic-two@example.invalid", "com.google")
@@ -46,7 +50,8 @@ class GoogleHealthAccountTest {
     }
 
     private fun sync(session: GoogleHealthSession) =
-        GoogleHealthSync(repo, app.training, app.updateEngine, session, GoogleHealthApi(session), GoogleHealthAdapter())
+        GoogleHealthSync(repo, repo.training(File(app.noBackupFilesDir, "training-originals")),
+            app.updateEngine, session, GoogleHealthApi(session), GoogleHealthAdapter())
 
     private suspend fun connection(owner: AccountRef) =
         repo.connections().single { it.provider == GOOGLE_HEALTH && it.account == owner }
@@ -88,7 +93,6 @@ class GoogleHealthAccountTest {
     }
 
     @Test fun selectedAccountSurvivesProcessRestartAndReboot() {
-        val phase = InstrumentationRegistry.getArguments().getString("account_reboot")
         when (phase) {
             "seed" -> runBlocking { withTimeout(60_000) { clean(); select() } }
             "verify" -> runBlocking { try { withTimeout(60_000) { restore() } } finally { clean() } }
