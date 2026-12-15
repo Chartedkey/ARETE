@@ -33,7 +33,8 @@ import kotlin.coroutines.resumeWithException
 internal val googleHealthDataScopes = setOf(HealthScope.METRICS, HealthScope.SLEEP, HealthScope.ACTIVITY)
 
 internal enum class GoogleAccess {
-    NO_SELECTION, RESTORING, ACTIVE, CONSENT_REQUIRED, ACCOUNT_CHANGED, TEMPORARY_FAILURE, PLAY_SERVICES_UNAVAILABLE, STORAGE_ERROR,
+    NO_SELECTION, RESTORING, ACTIVE, DIAGNOSTIC, CONSENT_REQUIRED, ACCOUNT_CHANGED,
+    TEMPORARY_FAILURE, PLAY_SERVICES_UNAVAILABLE, STORAGE_ERROR,
 }
 
 internal class GoogleAuthorization(val account: Account, val scopes: Set<HealthScope>, val expected: GoogleHealthAccount? = null) {
@@ -102,7 +103,7 @@ internal class GoogleHealthSession(
     fun activate(owner: AccountRef, grant: HealthGrant, binding: GoogleHealthAccount?) {
         check(if (grant.diagnostic) binding == null else binding?.owner == owner)
         active = Session(owner, grant, binding)
-        status.value = GoogleAccess.ACTIVE
+        status.value = if (grant.diagnostic) GoogleAccess.DIAGNOSTIC else GoogleAccess.ACTIVE
     }
 
     fun report(result: GoogleAccess): GoogleAccess {
@@ -140,13 +141,18 @@ internal class GoogleHealthSession(
         return try {
             val renewed = withTimeoutOrNull(25_000) {
                 if (rejected != null) google.clear(rejected)
-                val grant = google.silent(binding.account, binding.scopes)
-                if (grant == null || !grant.scopes.containsAll(binding.scopes)) {
-                    report(GoogleAccess.CONSENT_REQUIRED)
-                    return@withTimeoutOrNull null
+                val first = requestGrant(binding) ?: return@withTimeoutOrNull null
+                try {
+                    verifyOwner(binding, first)
+                    first
+                } catch (failure: HealthFailure) {
+                    if (failure.status != 401 || rejected != null) throw failure
+                    // A cached token can already be invalid when the process starts.
+                    google.clear(first)
+                    val retry = requestGrant(binding) ?: return@withTimeoutOrNull null
+                    verifyOwner(binding, retry)
+                    retry
                 }
-                if (grant.diagnostic || resolveOwner(grant) != binding.owner) throw GoogleOwnerMismatch()
-                grant
             }
             if (renewed == null) {
                 if (access.value != GoogleAccess.CONSENT_REQUIRED) report(GoogleAccess.TEMPORARY_FAILURE)
@@ -175,6 +181,19 @@ internal class GoogleHealthSession(
             if (rejected != null) throw HealthFailure(503, reason = HealthReason.NETWORK)
             null
         }
+    }
+
+    private suspend fun requestGrant(binding: GoogleHealthAccount): HealthGrant? {
+        val grant = google.silent(binding.account, binding.scopes)
+        if (grant == null || !grant.scopes.containsAll(binding.scopes)) {
+            report(GoogleAccess.CONSENT_REQUIRED)
+            return null
+        }
+        return grant
+    }
+
+    private suspend fun verifyOwner(binding: GoogleHealthAccount, grant: HealthGrant) {
+        if (grant.diagnostic || resolveOwner(grant) != binding.owner) throw GoogleOwnerMismatch()
     }
 
     fun requireConsent() {

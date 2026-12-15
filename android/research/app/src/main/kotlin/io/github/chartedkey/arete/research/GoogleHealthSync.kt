@@ -72,7 +72,7 @@ internal class GoogleHealthSync(
 
     /** Can also be called by a worker. No UI, provider data fetch or scheduling is triggered here. */
     suspend fun restoreAccess(): GoogleAccess = mutex.withLock {
-        if (session.owner != null) return@withLock GoogleAccess.ACTIVE
+        if (session.owner != null) return@withLock session.access.value
         val binding = try {
             savedAccount()
         } catch (cancelled: CancellationException) {

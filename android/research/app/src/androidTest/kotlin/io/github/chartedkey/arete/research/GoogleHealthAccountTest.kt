@@ -37,9 +37,10 @@ class GoogleHealthAccountTest {
         override suspend fun revoke(binding: GoogleHealthAccount) { revoked += binding.account }
     }
 
-    private fun session() = GoogleHealthSession(app, player) {
-        when (it) {
-            another, diagnostic -> other
+    private fun session(rejectCached: Boolean = false) = GoogleHealthSession(app, player) {
+        when {
+            rejectCached && it === old -> throw HealthFailure(401)
+            it === another || it === diagnostic -> other
             else -> owner
         }
     }
@@ -138,6 +139,18 @@ class GoogleHealthAccountTest {
         assertNull(session.current())
         assertEquals(GoogleAccess.ACCOUNT_CHANGED, session.access.value)
         assertEquals(before, repo.setting(key))
+
+        // A restart can also receive a cached token that the identity endpoint rejects.
+        val restarted = session(rejectCached = true)
+        val offered = ArrayDeque(listOf(old, fresh))
+        player.issue = { requested, _ ->
+            assertEquals(account, requested)
+            offered.removeFirst()
+        }
+        assertEquals(GoogleAccess.ACTIVE, sync(restarted).restoreAccess())
+        assertSame(fresh, restarted.current())
+        assertEquals(listOf(old, fresh, old), player.cleared)
+        assertTrue(offered.isEmpty())
     }
 
     @Test fun changingAccountsReusesOnlyMatchingHistoryAndDisconnectForgetsSelection() = fixture {
@@ -173,6 +186,7 @@ class GoogleHealthAccountTest {
         val live = session()
         sync(live).connect(diagnostic)
         assertTrue(live.diagnostic)
+        assertEquals(GoogleAccess.DIAGNOSTIC, sync(live).restoreAccess())
         assertEquals(GoogleAccess.NO_SELECTION, sync(session()).restoreAccess())
         select()
         val before = repo.setting(key)
