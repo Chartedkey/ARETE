@@ -12,7 +12,7 @@ sealed interface SourceFailure {
 }
 
 sealed interface PageResult {
-    data class Received(val page: ResearchPage) : PageResult
+    data class Received(val page: ResearchPage, val httpStatus: Int? = null) : PageResult
     data class Failed(val failure: SourceFailure) : PageResult
 }
 

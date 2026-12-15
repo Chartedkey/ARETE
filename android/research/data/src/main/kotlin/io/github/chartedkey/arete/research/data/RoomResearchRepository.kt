@@ -26,6 +26,7 @@ class RoomResearchRepository internal constructor(
     private val clock: Clock = Clock.systemUTC(),
 ) : ResearchRepository {
     private val rows = database.rows()
+    val reports = ResearchReads(database, originals)
 
     override suspend fun register(connection: Connection, source: Source, devices: List<Device>, metrics: List<MetricDefinition>) {
         require(source.connectionId == connection.id && devices.all { it.connectionId == connection.id })
@@ -252,7 +253,8 @@ class RoomResearchRepository internal constructor(
         rows.history(latestOnly).map { historyItem(it) }
     }
 
-    suspend fun latestMeasurement(source: SourceId): Instant? = rows.latestMeasurement(source.value)?.let(Instant::ofEpochMilli)
+    suspend fun latestMeasurement(source: SourceId): Instant? =
+        rows.latestMeasurementStarts(source.value).maxOfOrNull(Instant::parse)
 
     suspend fun recentHistory(): List<HistoryItem> = database.withTransaction {
         rows.recentHistory().map { historyItem(it) }

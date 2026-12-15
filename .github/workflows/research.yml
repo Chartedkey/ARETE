@@ -73,7 +73,28 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx arete-ci
           "$ANDROID_HOME/emulator/emulator" -avd arete-ci -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect > "$RUNNER_TEMP/arete-emulator.log" 2>&1 &
           emulator_pid=$!
-          trap 'status=$?; if test "$status" != 0; then tail -80 "$RUNNER_TEMP/arete-emulator.log"; fi; kill "$emulator_pid" 2>/dev/null || true' EXIT
+          phase="build candidate APKs"
+          finish() {
+            local status=$?
+            if test "$status" != 0; then
+              echo "::error::Android 15 check failed during $phase"
+              tail -80 "$RUNNER_TEMP/arete-emulator.log"
+            fi
+            kill "$emulator_pid" 2>/dev/null || true
+          }
+          trap finish EXIT
+          require_tests() {
+            local log_file="$1" expected="$2"
+            if grep -F "$expected" "$log_file"; then
+              echo "::notice::$phase · $expected"
+            else
+              # Only display synthetic test names and source locations in the check annotations.
+              while IFS= read -r line; do
+                echo "::error::$phase · $line"
+              done < <(grep -E '^[0-9]+\) [[:alnum:]_]+\(io\.github\.chartedkey\.arete\.[[:alnum:]_.]+\)|^[[:space:]]+at io\.github\.chartedkey\.arete\..*\.kt:[0-9]+\)' "$log_file" | head -15)
+              return 1
+            fi
+          }
           mkdir -p "$HOME/.android"
           if ! test -f "$HOME/.android/debug.keystore"; then
             keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -keypass android \
@@ -81,7 +102,8 @@ jobs:
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
           ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
-            -PresearchVersionName=0.3.1 -PresearchVersionCode=9
+            -PresearchVersionName=0.3.2 -PresearchVersionCode=10
+          phase="emulator boot"
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
             if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
@@ -92,16 +114,34 @@ jobs:
           adb shell wm dismiss-keyguard
           adb shell wm size 720x1280
           adb shell wm density 240
-          public_apk="$RUNNER_TEMP/ARETE-Research-0.3.0.apk"
+          phase="verify and install 0.3.1 baseline"
+          public_apk="$RUNNER_TEMP/ARETE-Research-0.3.1.apk"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
-            -o "$public_apk" https://github.com/Chartedkey/ARETE/releases/download/research-test-v0.3.0/ARETE-Research-0.3.0.apk
-          printf '%s  %s\n' d6b9563138ff19ec4dc5a6112907c7c5ab0126efced00941a79a64cc6fce0e81 "$public_apk" | sha256sum --check
+            -o "$public_apk" https://github.com/Chartedkey/ARETE/releases/download/research-test-v0.3.1/ARETE-Research-0.3.1.apk
+          printf '%s  %s\n' f0ea740cefecbd5142ab029f81be5db6088cb51236a9968e89544b5bf7619bad "$public_apk" | sha256sum --check
           apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           "$apksigner" verify --print-certs "$public_apk" > "$RUNNER_TEMP/arete-public-cert.txt"
           grep -Fx 'Signer #1 certificate SHA-256 digest: ba1cbe653b8981f032c4cc1efe0cc1701274fb52c9599b592dad39e8f3a23eea' \
             "$RUNNER_TEMP/arete-public-cert.txt"
           "$apksigner" sign --ks "$RESEARCH_INTERNAL_DEBUG_KEYSTORE" --ks-key-alias androiddebugkey --ks-pass pass:android \
             --out "$RUNNER_TEMP/arete-upgrade-baseline.apk" "$public_apk"
+          adb install "$RUNNER_TEMP/arete-upgrade-baseline.apk"
+          # Isolate the provider upgrade fixture from the existing UI smoke test.
+          adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          check_history() {
+            phase="provider history $1"
+            adb shell am instrument -w -e upgrade "$1" -e class io.github.chartedkey.arete.research.UpgradeExportTest \
+              io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
+              tee "$RUNNER_TEMP/arete-upgrade-$1.log"
+            require_tests "$RUNNER_TEMP/arete-upgrade-$1.log" 'OK (1 test)'
+          }
+          check_history seed
+          phase="install 0.3.2 update"
+          adb install -r app/build/outputs/apk/debug/app-debug.apk
+          check_history verify
+          phase="verify updates and history in app UI"
+          adb uninstall io.github.chartedkey.arete.research.test
+          adb uninstall io.github.chartedkey.arete.research
           adb install "$RUNNER_TEMP/arete-upgrade-baseline.apk"
           python3 tools/android-training-smoke.py seed
           adb install -r app/build/outputs/apk/debug/app-debug.apk
@@ -113,19 +153,23 @@ jobs:
           adb shell uiautomator dump /sdcard/arete-view.xml
           adb exec-out cat /sdcard/arete-view.xml > "$RUNNER_TEMP/arete-view.xml"
           grep -Fq 'Обновление приложения' "$RUNNER_TEMP/arete-view.xml"
+          phase="data instrumentation"
           adb install -r data/build/outputs/apk/androidTest/debug/data-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.data.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-data-tests.log"
-          grep -F 'OK (15 tests)' "$RUNNER_TEMP/arete-data-tests.log"
+          require_tests "$RUNNER_TEMP/arete-data-tests.log" 'OK (15 tests)'
+          phase="app instrumentation"
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
-          grep -F 'OK (8 tests)' "$RUNNER_TEMP/arete-app-tests.log"
+          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (10 tests)'
+          phase="update instrumentation"
           adb install -r update/build/outputs/apk/androidTest/debug/update-debug-androidTest.apk
           adb shell am instrument -w -e class io.github.chartedkey.arete.research.update.AndroidUpdateTest,io.github.chartedkey.arete.research.update.UpdateOfferTest \
             io.github.chartedkey.arete.research.update.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-update-tests.log"
-          grep -F 'OK (5 tests)' "$RUNNER_TEMP/arete-update-tests.log"
+          require_tests "$RUNNER_TEMP/arete-update-tests.log" 'OK (5 tests)'
+          phase="capture synthetic UI"
           python3 tools/android-training-smoke.py capture "$RUNNER_TEMP/arete-training-screens"
       - name: Save synthetic training screens
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
