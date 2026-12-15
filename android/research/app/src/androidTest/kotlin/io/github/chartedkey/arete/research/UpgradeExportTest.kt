@@ -18,7 +18,7 @@ class UpgradeExportTest {
     private val time = Instant.parse("2025-03-05T05:30:01.123456789Z")
     private val marker = "synthetic-private-marker"
 
-    // Only APIs present in the signed 0.3.3 baseline may be called during this phase.
+    // Only APIs present in the signed 0.3.4 baseline may be called during this phase.
     private suspend fun seed(repo: RoomResearchRepository, source: SourceId, id: ConnectionId, google: Boolean) {
         val provider = if (google) GOOGLE_HEALTH else GARMIN_PROVIDER
         val metric = MetricDefinition(MetricId(if (google) "google-health.heart-rate.beatsPerMinute" else "garmin.heart_rate"),
