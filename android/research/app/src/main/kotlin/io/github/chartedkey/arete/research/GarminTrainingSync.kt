@@ -44,17 +44,27 @@ internal class GarminTrainingSync(
                 var pages = 0
                 while (!checkpoint.complete && pages < PAGE_BUDGET) {
                     progress("Получение списка · ${checkpoint.offset}")
-                    val result = garmin.trainingPage(connection, first, last, checkpoint.offset)
-                    val page = when (result) {
-                        is GarminTrainingResult.Data -> result.value
-                        is GarminTrainingResult.Interrupted -> throw GarminFailure(result.failure)
-                        is GarminTrainingResult.Unavailable -> {
-                            return@exclusive "Список тренировок · ${trainingStatus(result.status)}. Позиция сохранена."
-                        }
-                        GarminTrainingResult.NotModified -> throw GarminFailure(SourceFailure.Transport)
+                    val requestPage = SyncPage(first, last, checkpoint.offset / GARMIN_ACTIVITY_PAGE_SIZE + 1)
+                    suspend fun record(state: SyncResult, page: SyncPage = requestPage) {
+                        updater.rememberEvent(research, source, SyncEvent(state, trainingList = true, page = page))
                     }
-                    // Do not advance on a server that ignored pagination. Existing records stay readable.
-                    checkpoint = updater.coordinatedWrite { training.savePage(checkpoint, page, GARMIN_ACTIVITY_PAGE_SIZE) }
+                    try {
+                        val page = when (val result = garmin.trainingPage(connection, first, last, checkpoint.offset)) {
+                            is GarminTrainingResult.Data -> result.value
+                            is GarminTrainingResult.Interrupted -> throw GarminFailure(result.failure)
+                            is GarminTrainingResult.Unavailable -> {
+                                record(SyncResult.GAPS)
+                                return@exclusive "Список тренировок · ${trainingStatus(result.status)}. Позиция сохранена."
+                            }
+                            GarminTrainingResult.NotModified -> throw GarminFailure(SourceFailure.Transport)
+                        }
+                        // Do not advance on a server that ignored pagination. Existing records stay readable.
+                        checkpoint = updater.coordinatedWrite { training.savePage(checkpoint, page, GARMIN_ACTIVITY_PAGE_SIZE) }
+                        record(SyncResult.PAGE_SAVED, requestPage.copy(received = page.size, processed = page.size, rejected = 0))
+                    } catch (failure: Exception) {
+                        record(failure.result())
+                        throw failure
+                    }
                     pages++
                 }
                 val pending = training.work(source, first, last).filter { it.enrichedGeneration != checkpoint.generation }

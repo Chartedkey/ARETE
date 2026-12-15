@@ -253,7 +253,8 @@ class RoomResearchRepository internal constructor(
         rows.history(latestOnly).map { historyItem(it) }
     }
 
-    suspend fun latestMeasurement(source: SourceId): Instant? = rows.latestMeasurement(source.value)?.let(Instant::ofEpochMilli)
+    suspend fun latestMeasurement(source: SourceId): Instant? =
+        rows.latestMeasurementStarts(source.value).maxOfOrNull(Instant::parse)
 
     suspend fun recentHistory(): List<HistoryItem> = database.withTransaction {
         rows.recentHistory().map { historyItem(it) }

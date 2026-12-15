@@ -176,12 +176,17 @@ internal class GarminSync(
         val initial = position.index
         check(initial in requests.indices)
         var partial = repository.setting(key(id, "partial")) == "true"
+        val resourcePages = requests.subList(0, initial).groupingBy { it.endpoint }.eachCount().toMutableMap()
         for (pageIndex in initial until minOf(initial + REQUESTS_PER_RUN, requests.size)) {
             val request = requests[pageIndex]
+            val number = (resourcePages[request.endpoint] ?: 0) + 1
+            resourcePages[request.endpoint] = number
+            val requestPage = SyncPage(request.first, request.last, number)
             progress(GarminProgress(request.last, pageIndex.toLong(), requests.size.toLong()))
             val before = adapter.requestCount(id)
             var committed = false
             var cancelled = false
+            var httpStatus: Int? = null
             try {
                 when (val result = fetchPage(connection, request, LocalDate.now())) {
                     is PageResult.Failed -> {
@@ -195,6 +200,7 @@ internal class GarminSync(
                         throw GarminFailure(result.failure)
                     }
                     is PageResult.Received -> {
+                        httpStatus = result.httpStatus
                         val page = result.page
                         val error = page.dailyCoverage.any { it.status == Availability.ERROR || it.status == Availability.DENIED }
                         partial = partial || error
@@ -205,8 +211,9 @@ internal class GarminSync(
                             processed = stats.processed + count, errors = stats.errors + if (error) 1 else 0,
                             empty = stats.empty + page.dailyCoverage.count { it.status == Availability.EMPTY && !it.provisional },
                             provisional = stats.provisional + page.dailyCoverage.count { it.provisional })
-                        if (error) updater.rememberEvent(repository, sourceId, SyncEvent(SyncResult.GAPS,
-                            endpoint = request.endpoint, status = result.httpStatus))
+                        val event = SyncEvent(if (error) SyncResult.GAPS else SyncResult.PAGE_SAVED,
+                            endpoint = request.endpoint, status = httpStatus, page = if (error) requestPage else
+                                requestPage.copy(received = count, processed = count, rejected = 0))
                         val settings = buildMap {
                             put(statsKey(sourceId), stats.json().toString())
                             put(key(id, "partial"), partial.toString())
@@ -219,7 +226,7 @@ internal class GarminSync(
                             // Persist a received page and its checkpoint together, even if cancellation arrives here.
                             withContext(NonCancellable) {
                                 checkpoint = repository.savePageWithSettings(sourceId, checkpoint, page.copy(nextCursor = next),
-                                    settings, requests = attempts).accepted()
+                                    settings + repository.appendEvent(sourceId, event), requests = attempts).accepted()
                                 committed = true
                             }
                         }
@@ -227,8 +234,10 @@ internal class GarminSync(
                             else "Синхронизация завершена."
                     }
                 }
-            } catch (failure: CancellationException) {
-                cancelled = true
+            } catch (failure: Exception) {
+                cancelled = failure is CancellationException
+                if (!committed) updater.rememberEvent(repository, sourceId, SyncEvent(failure.result(),
+                    endpoint = request.endpoint, status = httpStatus, page = requestPage))
                 throw failure
             } finally {
                 if (!committed) withContext(NonCancellable) {

@@ -47,6 +47,7 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
             append(diagnosticSource(sourceAlias(connection, i + 1), connection.state, repo.checkpoint(id),
                 repo.syncTotals(id), repo.setting(statsKey(id))?.let { SyncStats.read(org.json.JSONArray(it)) },
                 journal(repo.setting(journalKey(id)))))
+            repo.latestMeasurement(id)?.let { appendLine("Последнее измерение с подтверждённым временем · $it") }
             if (source.synthetic) continue
             if (connection.provider == GOOGLE_HEALTH) {
                 appendLine(when {
@@ -66,10 +67,11 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
                 appendLine("Тренировки ${it.first}…${it.last} · позиция ${it.offset} · список завершён ${it.complete} · обработка завершена ${it.settled}")
                 it.retryAt?.let { until -> appendLine("Повтор тренировок после $until") }
             }
-            appendLine("Покрытие · границы и число дней по статусу")
+            appendLine("Покрытие · непрерывные интервалы по статусу")
             for (row in repo.reports.coverage(id)) {
                 if (row.metric !in known) continue
-                append("${row.metric.value} ${row.first}…${row.last} ${row.status} ×${row.days}")
+                val dates = if (row.first == row.last) row.first.toString() else "${row.first}…${row.last}"
+                append("${row.metric.value} $dates ${row.status}")
                 appendLine(if (row.provisional) " · предварительно" else "")
             }
         }

@@ -125,7 +125,7 @@ class GarminAdapter internal constructor(
     override suspend fun read(connection: Connection, cursor: String?): PageResult {
         val position = GarminCursor.decode(cursor) ?: return PageResult.Failed(SourceFailure.InvalidCursor)
         return fetch(connection, GarminRequest(position.endpoint, position.date, position.date), position.end, legacyPath = true).let {
-            if (it is PageResult.Received) PageResult.Received(it.page.copy(nextCursor = position.next()?.encode())) else it
+            if (it is PageResult.Received) it.copy(page = it.page.copy(nextCursor = position.next()?.encode())) else it
         }
     }
 
@@ -148,10 +148,14 @@ class GarminAdapter internal constructor(
                 200 -> {
                     val body = response.body?.takeUnless(String::isBlank)?.let { JSONTokener(it).nextValue() }
                     if (body == null || body == JSONObject.NULL || body is JSONObject || body is JSONArray) {
-                        PageResult.Received(normalizeGarminResponse(request, body, asOf, response.sensitiveValues, legacyPath))
+                        PageResult.Received(normalizeGarminResponse(request, body, asOf, response.sensitiveValues, legacyPath),
+                            httpStatus = response.status)
                     } else status(Availability.ERROR)
                 }
-                204 -> PageResult.Received(normalizeGarminResponse(request, null, asOf, legacyPath = legacyPath, httpStatus = 204))
+                204 -> PageResult.Received(
+                    normalizeGarminResponse(request, null, asOf, legacyPath = legacyPath, httpStatus = 204),
+                    httpStatus = response.status,
+                )
                 403 -> status(Availability.DENIED)
                 429 -> PageResult.Failed(SourceFailure.RateLimited(response.retryAt?.epochSecond))
                 501 -> status(Availability.UNSUPPORTED)

@@ -156,8 +156,13 @@ internal interface ResearchDao {
         ORDER BY fact.startMillis DESC""")
     suspend fun recentHistory(): List<MeasurementRow>
 
-    @Query("SELECT MAX(startMillis) FROM measurement_revisions WHERE sourceId = :source AND startOffset IS NOT NULL")
-    suspend fun latestMeasurement(source: String): Long?
+    @Query("""
+        SELECT start FROM measurement_revisions
+        WHERE sourceId = :source AND startOffset IS NOT NULL AND startMillis = (
+            SELECT MAX(startMillis) FROM measurement_revisions WHERE sourceId = :source AND startOffset IS NOT NULL
+        )
+    """)
+    suspend fun latestMeasurementStarts(source: String): List<String>
 
     @Query("""SELECT fact.* FROM measurement_revisions fact
         WHERE fact.sourceId = :source AND fact.startMillis >= :start AND fact.startMillis < :end

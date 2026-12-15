@@ -13,7 +13,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReportsTest {
-    private val point = ExportPoint("synthetic", 7, "google-health.heart-rate.beatsPerMinute", "bpm",
+    private val point = ExportPoint("synthetic", 7, true, "google-health.heart-rate.beatsPerMinute", "bpm",
         "2025-03-05T00:00:00.123456789Z", null, "+05:45", null, "2025-03-05", "automatic",
         "app,with\"quote", null, OriginAttribution(platform = "FITBIT"), null,
         "2025-03-05T00:00:00.123456789Z", 1.2345678901234567, 0, null, null)
@@ -23,7 +23,7 @@ class ReportsTest {
         val csv = Csv(writer)
         csv.measurement("A", point, "1|2", false)
         val line = writer.toString()
-        assertTrue(line.startsWith("A,synthetic,7,google-health.heart-rate.beatsPerMinute,bpm,1.2345678901234567,2025-03-05T00:00:00.123456789Z,"))
+        assertTrue(line.startsWith("A,synthetic,7,true,google-health.heart-rate.beatsPerMinute,bpm,1.2345678901234567,2025-03-05T00:00:00.123456789Z,"))
         assertTrue(line.contains(",+05:45,,2025-03-05,,0,automatic,\"app,with\"\"quote\","))
         assertTrue(line.endsWith(",1|2,\r\n"))
         val civil = point.copy(metric = "google-health.daily-resting-heart-rate.beatsPerMinute",
@@ -94,6 +94,23 @@ class ReportsTest {
         assertFalse(text.contains(secret))
         assertFalse(text.contains("1234.56789"))
         assertTrue(journal(JSONArray().put(rows.getJSONObject(0).put("reason", secret)).toString()).isEmpty())
+    }
+
+    @Test fun pageMetadataRoundTripsAndSuccessfulPagesKeepRecentProblems() {
+        val date = LocalDate.parse("2025-03-05")
+        val problem = SyncEvent(SyncResult.GAPS, resource = HealthResource.HEART, reason = HealthReason.INVALID_RECORDS,
+            page = SyncPage(date, date.plusDays(2), 3, 10, 7, 3))
+        val json = problem.json()
+        assertEquals(problem, SyncEvent.read(JSONObject(json.toString())))
+        val legacy = JSONObject(json.toString()).apply { remove("page") }
+        assertNull(SyncEvent.read(legacy).page)
+
+        val saved = SyncEvent(SyncResult.PAGE_SAVED, resource = HealthResource.HEART)
+        var history = listOf(problem)
+        repeat(40) { history = keepRecentEvents(history + saved) }
+        assertEquals(24, history.size)
+        assertEquals(problem, history.first())
+        assertTrue(history.drop(1).all { it == saved })
     }
 
     @Test fun relatedSeriesKeepOverlappingWorkoutsAndExclusiveEnd() {

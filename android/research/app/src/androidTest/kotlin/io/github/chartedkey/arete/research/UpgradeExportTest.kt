@@ -32,8 +32,19 @@ class UpgradeExportTest {
         val settings = if (!google) emptyMap() else mapOf(
             "${source.value}.plan" to """{"first":"2025-03-05","last":"2025-03-05","mode":"FULL","id":"fixture","windows":[["HEART","2025-03-05","2025-03-06"]]}""",
             "${source.value}.position" to """{"i":0,"p":1,"token":"$marker","seen":[],"partial":false,"restarted":false,"hasGaps":false}""")
-        assertTrue(repo.savePageWithSettings(source, null, ResearchPage(listOf(fact), emptyList(), emptyMap(),
-            if (google) "fixture/0/1/false" else "garmin2/1"), settings) is WriteOutcome.Accepted)
+        fun revision(number: Long, day: LocalDate, at: Instant) = fact.copy(revision = number,
+            interval = fact.interval.copy(start = at, localDate = day), samples = listOf(Sample(at, 67.123456789)))
+        val latestTime = time.plusSeconds(86_400).plusNanos(100)
+        val revisions = listOf(fact, revision(2, date, time.plusNanos(1)), revision(3, date.plusDays(1), latestTime))
+        val coverage = listOf(
+            DailyCoverage(date, metric.id, Availability.AVAILABLE),
+            DailyCoverage(date.plusDays(1), metric.id, Availability.AVAILABLE),
+            DailyCoverage(date.plusDays(3), metric.id, Availability.AVAILABLE),
+            DailyCoverage(date.plusDays(4), metric.id, Availability.AVAILABLE, provisional = true),
+            DailyCoverage(date.plusDays(5), metric.id, Availability.ERROR),
+        )
+        assertTrue(repo.savePageWithSettings(source, null, ResearchPage(revisions, emptyList(), emptyMap(),
+            if (google) "fixture/0/1/false" else "garmin2/1", dailyCoverage = coverage), settings) is WriteOutcome.Accepted)
         repo.disconnect(id)
     }
 
@@ -57,9 +68,21 @@ class UpgradeExportTest {
         val report = app.diagnosticReport()
         assertFalse(report.contains(marker))
         assertFalse(report.contains("67.123456789"))
+        val latest = time.plusSeconds(86_400).plusNanos(100)
+        assertTrue(report.lineSequence().count { it == "Последнее измерение с подтверждённым временем · $latest" } >= 2)
         for ((source, name) in sources) {
             assertFalse(report.contains(source.value))
-            val fact = repo.measurementRevisions(source, marker).single().measurement
+            val history = repo.measurementRevisions(source, marker).map { it.measurement }
+            assertEquals(listOf(1L, 2L, 3L), history.map { it.revision }.sorted())
+            val fact = history.single { it.revision == 1L }
+            val coverage = report.lineSequence().filter { it.startsWith("${fact.metricId.value} ") }.toSet()
+            assertEquals(setOf(
+                "${fact.metricId.value} $date…${date.plusDays(1)} AVAILABLE",
+                "${fact.metricId.value} ${date.plusDays(3)} AVAILABLE",
+                "${fact.metricId.value} ${date.plusDays(4)} AVAILABLE · предварительно",
+                "${fact.metricId.value} ${date.plusDays(5)} ERROR",
+            ), coverage)
+            assertEquals(latest, repo.latestMeasurement(source))
             assertEquals(time, fact.samples.single().time)
             assertEquals(67.123456789, fact.samples.single().value!!, 0.0)
             if (name == "google-health") {
@@ -71,15 +94,30 @@ class UpgradeExportTest {
                     app.googleSync.pendingPlan(ConnectionId(source.value.substringAfter('.'))))
             } else assertEquals("garmin2/1", repo.checkpoint(source)?.nextCursor)
         }
-        val bytes = ByteArrayOutputStream()
         val selection = ExportSelection(date, date, sources, setOf(MetricId("garmin.heart_rate"),
             MetricId("google-health.heart-rate.beatsPerMinute")), emptyList())
+        assertCsv(app, repo, selection, 4)
+        assertCsv(app, repo, selection.copy(last = date.plusDays(1)), 6)
+    }
+
+    private suspend fun assertCsv(app: ResearchApplication, repo: RoomResearchRepository, selection: ExportSelection,
+                                  expectedRows: Int) {
+        val bytes = ByteArrayOutputStream()
         ResearchArchive(repo.reports, app.training).write(selection, bytes)
         ZipInputStream(bytes.toByteArray().inputStream()).use {
             assertEquals("measurements.csv", it.nextEntry.name)
             val lines = it.readBytes().decodeToString().lines().filter(String::isNotEmpty)
-            assertEquals(3, lines.size)
-            assertTrue(lines.drop(1).all { line -> line.contains(time.toString()) && line.contains("+05:45") })
+            assertEquals(expectedRows + 1, lines.size)
+            val columns = lines.first().split(',')
+            val current = columns.indexOf("current")
+            val revision = columns.indexOf("revision")
+            assertTrue(current >= 0)
+            for (line in lines.drop(1)) {
+                val row = line.split(',')
+                assertEquals((row[revision] == "3").toString(), row[current])
+                assertTrue(line.contains("+05:45"))
+                if (row[revision] == "1") assertTrue(line.contains(time.toString()))
+            }
             assertEquals("README.txt", it.nextEntry.name)
             assertEquals("manifest.json", it.nextEntry.name)
             assertNull(it.nextEntry)

@@ -105,7 +105,7 @@ internal fun ExportPoint.observedTime(): String? = when {
 }
 
 internal fun Csv.measurement(source: String, point: ExportPoint, related: String, api: Boolean) = with(point) {
-    row(source, record, revision, metric, unit, value, observedTime(), start, end, startOffset, endOffset,
+    row(source, record, revision, current, metric, unit, value, observedTime(), start, end, startOffset, endOffset,
         date, zone, ordinal, method, app, sensor, device, attribution?.platform, attribution?.manufacturer,
         attribution?.model, attribution?.recordingMethod, attribution?.family, attribution?.classification,
         related, digest.takeIf { api })
@@ -173,7 +173,7 @@ internal class ResearchArchive(private val reads: ResearchReads, private val tra
             }
         }
         if (s.metrics.isNotEmpty()) archive.csv("measurements.csv") {
-            row("source", "record", "revision", "metric", "unit", "value", "utc", "interval_start_index_utc",
+            row("source", "record", "revision", "current", "metric", "unit", "value", "utc", "interval_start_index_utc",
                 "end_exclusive_utc", "start_offset", "end_offset", "local_date", "zone", "ordinal", "method",
                 "app", "sensor", "device", "platform", "manufacturer", "model", "recording_method", "family",
                 "classification", "overlapping_workouts", "api_sha256")
@@ -216,7 +216,9 @@ internal class ResearchArchive(private val reads: ResearchReads, private val tra
 private const val FORMAT = """ARETE Research 1 · CSV UTF-8, запятая, CRLF, кавычки RFC 4180. Импортируйте как текст.
 Пусто = неизвестно. Время ISO 8601 UTC, смещения только из источника. Даты включительно по календарю
 записи (без даты — UTC). Для тренировок отбор по дате начала, включены целые документы всех ревизий.
-measurements.csv: скаляр или отсчёт ряда; source + record + revision + ordinal. interval_start_index_utc
+measurements.csv: скаляр или отсчёт ряда; source + record + revision + ordinal.
+current — последняя ревизия записи по всей базе, включая ревизии за пределами выбранного периода.
+interval_start_index_utc
 может быть технической полуночью календарных суток. start_offset/end_offset относятся к границам интервала.
 training.csv: workout + origin + part + revision. summary, point, segment/* или unavailable.
 PROVIDER_SUMMARY и PROVIDER_DETAIL — API, ORIGINAL — декодированный FIT. current — актуальная ревизия.

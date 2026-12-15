@@ -9,7 +9,7 @@ import kotlinx.coroutines.*
 import org.json.JSONObject
 
 data class ExportPoint(
-    val record: String, val revision: Long, val metric: String, val unit: String,
+    val record: String, val revision: Long, val current: Boolean, val metric: String, val unit: String,
     val start: String, val end: String?, val startOffset: String?, val endOffset: String?,
     val date: String?, val method: String, val app: String?, val sensor: String?,
     val attribution: OriginAttribution?, val digest: String?, val sample: String?, val value: Double?,
@@ -17,7 +17,7 @@ data class ExportPoint(
 )
 
 data class CoverageRange(val metric: MetricId, val status: Availability, val provisional: Boolean,
-                         val first: LocalDate, val last: LocalDate, val days: Int)
+                         val first: LocalDate, val last: LocalDate)
 
 /** Read-only projections. Never materialize the full measurement history or issue one query per sample. */
 class ResearchReads internal constructor(private val db: ResearchDatabase, private val files: OriginalFiles) {
@@ -31,7 +31,11 @@ class ResearchReads internal constructor(private val db: ResearchDatabase, priva
         val query = SimpleSQLiteQuery("""
             SELECT m.recordId,m.revision,m.metricId,m.unit,m.start,m.endExclusive,m.startOffset,m.endOffset,
                    m.localDate,m.method,m.originApp,m.sensor,m.attribution,m.digest,s.time,
-                   CASE WHEN s.ordinal IS NULL THEN m.value ELSE s.value END,s.ordinal,m.zone,m.device
+                   CASE WHEN s.ordinal IS NULL THEN m.value ELSE s.value END,s.ordinal,m.zone,m.device,
+                   NOT EXISTS (
+                       SELECT 1 FROM measurement_revisions newer
+                       WHERE newer.sourceId=m.sourceId AND newer.recordId=m.recordId AND newer.revision>m.revision
+                   )
             FROM measurement_revisions m LEFT JOIN series_samples s USING(sourceId,recordId,revision)
             WHERE m.sourceId=? AND (m.localDate BETWEEN ? AND ? OR
                 (m.localDate IS NULL AND m.startMillis >= ? AND m.startMillis < ?))
@@ -41,7 +45,7 @@ class ResearchReads internal constructor(private val db: ResearchDatabase, priva
             while (row.moveToNext()) {
                 ensureActive()
                 if (MetricId(row.getString(2)) !in metrics) continue
-                consume(ExportPoint(row.getString(0), row.getLong(1), row.getString(2), row.getString(3),
+                consume(ExportPoint(row.getString(0), row.getLong(1), row.getInt(19) != 0, row.getString(2), row.getString(3),
                     row.getString(4), row.getString(5), row.getString(6), row.getString(7), row.getString(8),
                     row.getString(9), row.getString(10), row.getString(11),
                     row.getString(12)?.let { JSONObject(it).toAttribution() }, row.getString(13), row.getString(14),
@@ -62,13 +66,27 @@ class ResearchReads internal constructor(private val db: ResearchDatabase, priva
     }
 
     suspend fun coverage(source: SourceId) = withContext(Dispatchers.IO) {
-        val sql = """SELECT metricId,status,provisional,min(date),max(date),count(*) FROM daily_coverage
-            WHERE sourceId=? GROUP BY metricId,status,provisional ORDER BY metricId,status,provisional"""
+        val sql = """SELECT metricId,status,provisional,date FROM daily_coverage
+            WHERE sourceId=? ORDER BY metricId,date"""
         db.openHelper.readableDatabase.query(SimpleSQLiteQuery(sql, arrayOf(source.value))).use { row ->
             buildList {
-                while (row.moveToNext()) add(CoverageRange(MetricId(row.getString(0)),
-                    Availability.valueOf(row.getString(1)), row.getInt(2) != 0,
-                    LocalDate.parse(row.getString(3)), LocalDate.parse(row.getString(4)), row.getInt(5)))
+                var range: CoverageRange? = null
+                while (row.moveToNext()) {
+                    ensureActive()
+                    val metric = MetricId(row.getString(0))
+                    val status = Availability.valueOf(row.getString(1))
+                    val provisional = row.getInt(2) != 0
+                    val day = LocalDate.parse(row.getString(3))
+                    val previous = range
+                    range = if (previous != null && previous.metric == metric && previous.status == status &&
+                        previous.provisional == provisional && day == previous.last.plusDays(1)) {
+                        previous.copy(last = day)
+                    } else {
+                        if (previous != null) add(previous)
+                        CoverageRange(metric, status, provisional, day, day)
+                    }
+                }
+                range?.let(::add)
             }
         }
     }
