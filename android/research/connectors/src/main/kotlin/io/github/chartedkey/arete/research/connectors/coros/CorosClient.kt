@@ -3,6 +3,7 @@ package io.github.chartedkey.arete.research.connectors.coros
 import io.github.chartedkey.arete.research.core.AccountRef
 import io.github.chartedkey.arete.research.core.ConnectionId
 import java.time.Instant
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -33,10 +34,26 @@ class CorosClient internal constructor(
     private val discovery = Discovery(http)
     private val oauth = OAuth(http, now, document)
 
+    // Keep parsing off the main thread. Parser errors can include server data or a
+    // callback URI, so only expose our finite error categories to callers.
+    private suspend fun <T> serialized(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        lock.withLock {
+            try {
+                block()
+            } catch (_: org.json.JSONException) {
+                throw CorosFailure(CorosProblem.PROTOCOL)
+            } catch (_: java.net.URISyntaxException) {
+                throw CorosFailure(CorosProblem.METADATA)
+            } catch (_: IllegalArgumentException) {
+                throw CorosFailure(CorosProblem.PROTOCOL)
+            }
+        }
+    }
+
     private suspend fun Grant.owner() = store.owner(client.issuer, subject)
     private suspend fun stored() = store.active()?.let { Grant.read(json(it)) }
 
-    suspend fun start(switchAccount: Boolean): String = lock.withLock {
+    suspend fun start(switchAccount: Boolean): String = serialized {
         val current = stored()
         val expected = current?.takeUnless { switchAccount }
         val meta = discovery.discover(expected?.client?.issuer)
@@ -47,7 +64,7 @@ class CorosClient internal constructor(
         url
     }
 
-    suspend fun finish(callback: String): CorosConnection = lock.withLock {
+    suspend fun finish(callback: String): CorosConnection = serialized {
         val row = store.pending()?.let(::json) ?: throw CorosFailure(CorosProblem.CALLBACK)
         val pending = Pending.read(row)
         val code = try {
@@ -68,8 +85,8 @@ class CorosClient internal constructor(
         inspect(id)
     }
 
-    suspend fun restore(): CorosConnection? = lock.withLock {
-        val grant = stored() ?: return@withLock null
+    suspend fun restore(): CorosConnection? = serialized {
+        val grant = stored() ?: return@serialized null
         inspect(store.verify(grant.owner()))
     }
 
@@ -79,7 +96,7 @@ class CorosClient internal constructor(
         CorosConnection(id, issuer, tools, models)
     }
 
-    override suspend fun read(connection: ConnectionId, tool: String, arguments: JSONObject): JSONObject = lock.withLock {
+    override suspend fun read(connection: ConnectionId, tool: String, arguments: JSONObject): JSONObject = serialized {
         expect(tool in readable, CorosProblem.TOOL_UNAVAILABLE)
         withAccess(connection) { mcp, _, _ -> mcp.call(tool, arguments) }
     }
@@ -131,5 +148,5 @@ class CorosClient internal constructor(
         }
     }
 
-    suspend fun disconnect() = lock.withLock { store.disconnect() }
+    suspend fun disconnect() = serialized { store.disconnect() }
 }

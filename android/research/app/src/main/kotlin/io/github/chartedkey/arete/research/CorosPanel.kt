@@ -85,6 +85,7 @@ internal class CorosController(
 
     fun restore() = operation {
         snapshot()
+        tools = emptySet()
         if (linked) app.coros.restore()?.let(::connected) ?: "Требуется авторизация COROS." else null
     }
 

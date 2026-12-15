@@ -201,6 +201,9 @@ internal class OAuth(private val http: CorosTransport, private val now: () -> Lo
         if (response.status == 400) throw CorosFailure(CorosProblem.AUTH_REQUIRED)
         val result = json(response.checked().body)
         expect(result.optString("token_type", "Bearer").equals("Bearer", true))
+        if (result.has("scope")) {
+            expect("mcp.tools" in result.string("scope").split(' '), CorosProblem.PERMISSION)
+        }
         val access = result.string("access_token")
         val refresh = if (result.has("refresh_token")) result.string("refresh_token")
             else old?.refresh ?: throw CorosFailure(CorosProblem.AUTH_REQUIRED)

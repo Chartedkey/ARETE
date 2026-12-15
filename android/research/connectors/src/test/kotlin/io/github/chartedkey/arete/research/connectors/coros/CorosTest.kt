@@ -235,4 +235,65 @@ class CorosTest {
         fails(CorosProblem.RESPONSE_SIZE) { readResponse(events.byteInputStream(), 2, events.length - 1) }
         fails(CorosProblem.RESPONSE_SIZE) { readResponse(events.byteInputStream(), null, 4) }
     }
+
+    @Test fun idTokenRequiresIssuerAudienceExpiryAndLoginNonce() = runBlocking {
+        val flow = start()
+        val claims = JSONObject().put("sub", subject).put("aud", flow.client.id).put("exp", now + 600)
+            .put("iss", eu).put("nonce", flow.nonce)
+        fun encode(text: String) = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(text.encodeToByteArray())
+        val tokenEndpoint = CorosTransport { request ->
+            assertEquals("$eu/token", request.url)
+            val header = encode("""{"alg":"RS256"}""")
+            val token = "$header.${encode(claims.toString())}.fixture"
+            Reply(200, """{"id_token":"$token","access_token":"fixture-a","refresh_token":"fixture-r","expires_in":600}""")
+        }
+        val oauth = OAuth(tokenEndpoint, { now })
+        val meta = Discovery(http).discover(eu)
+        assertEquals(subject, oauth.exchange(meta, flow, "ok").subject)
+        for ((field, invalid) in mapOf("iss" to us, "aud" to "another-client", "exp" to now, "nonce" to "replayed")) {
+            val expected = claims.get(field)
+            claims.put(field, invalid)
+            fails(CorosProblem.ACCOUNT_MISMATCH) { oauth.exchange(meta, flow, "ok") }
+            claims.put(field, expected)
+        }
+    }
+
+    @Test fun cancellingRestoreReleasesLockAndPreservesGrant() = runBlocking {
+        connect()
+        val started = CompletableDeferred<Unit>()
+        var stall = true
+        val client = CorosClient(store, CorosTransport { request ->
+            if (stall) {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+            http.send(request)
+        }, { now })
+        val saved = store.row
+        withTimeout(5_000) {
+            val operation = launch { client.restore() }
+            started.await()
+            operation.cancelAndJoin()
+            assertEquals(saved, store.row)
+            stall = false
+            assertNotNull(client.restore())
+        }
+    }
+
+    @Test fun untrustedMetadataRedirectAndParserDiagnosticsAreContained() = runBlocking {
+        val marker = "synthetic-private-value"
+        val redirected = CorosTransport { Reply(302, location = "https://example.invalid/.well-known/openid-configuration") }
+        fails(CorosProblem.METADATA) { CorosClient(store, redirected, { now }).start(true) }
+        val broken = CorosTransport { request ->
+            if (request.url == "$eu/token") Reply(200,
+                """{"access_token":"fixture","refresh_token":"fixture","expires_in":"$marker"}""") else http.send(request)
+        }
+        val flow = start()
+        val failure = runCatching {
+            CorosClient(store, broken, { now }).finish("${flow.redirect}?code=x&state=${flow.state}")
+        }.exceptionOrNull()
+        assertEquals(CorosProblem.PROTOCOL, (failure as CorosFailure).problem)
+        assertFalse(marker in failure.stackTraceToString())
+        assertNull(store.row)
+    }
 }
