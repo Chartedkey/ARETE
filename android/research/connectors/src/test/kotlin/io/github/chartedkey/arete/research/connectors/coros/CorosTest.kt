@@ -107,6 +107,7 @@ class CorosTest {
         var flow: String? = null
         var selected: AccountRef? = null
         var authRequired = false
+        var snapshot: List<String?>? = null
         override suspend fun owner(issuer: String, subject: String) = AccountRef("$issuer/$subject")
         override suspend fun active() = row
         override suspend fun pending() = flow
@@ -120,7 +121,10 @@ class CorosTest {
             selected = owner
             return verify(owner)
         }
-        override suspend fun devices(connection: ConnectionId, models: List<String?>) { check(connection.value == selected?.value) }
+        override suspend fun devices(connection: ConnectionId, models: List<String?>) {
+            check(connection.value == selected?.value)
+            snapshot = models
+        }
         override suspend fun requireAuthorization() { authRequired = true }
         override suspend fun disconnect() { row = null; flow = null; selected = null }
     }
@@ -223,8 +227,7 @@ class CorosTest {
     @Test fun protocolFailuresAfterBindingPreserveAccessAndIdentifyOnlySafeStage() = runBlocking {
         val marker = "synthetic-private-marker"
         for ((stage, method) in mapOf(CorosMcpStage.INITIALIZE to "initialize",
-            CorosMcpStage.TOOLS_LIST to "tools/list", CorosMcpStage.TOOL_CALL to "tools/call",
-            CorosMcpStage.DEVICE_FORMAT to "tools/call")) {
+            CorosMcpStage.TOOLS_LIST to "tools/list", CorosMcpStage.TOOL_CALL to "tools/call")) {
             store.disconnect()
             requests.clear()
             var broken = true
@@ -235,8 +238,7 @@ class CorosTest {
                 when (stage) {
                     CorosMcpStage.INITIALIZE -> Reply(400, marker)
                     CorosMcpStage.TOOLS_LIST -> Reply(200, """{"jsonrpc":"2.0","id":$id,"result":{"tools":"$marker"}}""")
-                    CorosMcpStage.TOOL_CALL -> Reply(200, """{"jsonrpc":"2.0","id":$id,"result":{"isError":true}}""")
-                    else -> Reply(200, """{"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"$marker"}]}}""")
+                    else -> Reply(200, """{"jsonrpc":"2.0","id":$id,"result":{"isError":true}}""")
                 }
             }
             val session = CorosClient(store, transport, { now })
@@ -259,6 +261,43 @@ class CorosTest {
             assertNull(session.lastMcpFailure)
             assertEquals(1, requests.count { it.url == "$eu/token" })
         }
+    }
+
+    @Test fun unknownDeviceFormatKeepsAccessToolsAndSnapshotUntilExplicitEmptyList() = runBlocking {
+        val marker = "synthetic-private-marker"
+        var response = """{"content":[{"type":"text","text":"$marker"}]}"""
+        val session = CorosClient(store, CorosTransport { req ->
+            if (req.bearer != null && req.url == "$eu/mcp" && json(req.body!!).string("method") == "tools/call") {
+                Reply(200, """{"jsonrpc":"2.0","id":${req.responseId},"result":$response}""")
+            } else http.send(req)
+        }, { now })
+        val flow = start()
+        val first = session.finish("${flow.redirect}?code=fixture&state=${flow.state}")
+        assertNull(first.models)
+        assertTrue("queryDevices" in first.tools)
+        assertNull(store.snapshot)
+        val saved = checkNotNull(store.row)
+        val warning = CorosMcpFailure(CorosMcpStage.DEVICE_FORMAT, 200, CorosProblem.PROTOCOL, DeviceFormat.TEXT)
+        assertEquals(warning, session.lastMcpFailure)
+        assertEquals(first.id, session.restore()?.id)
+        assertEquals(warning, session.lastMcpFailure)
+        response = """{"structuredContent":{"deviceName":"Synthetic watch"}}"""
+        assertEquals(listOf("Synthetic watch"), session.restore()?.models)
+        assertNull(session.lastMcpFailure)
+        response = """{"structuredContent":{"$marker":"$marker"}}"""
+        assertNull(checkNotNull(session.restore()).models)
+        assertEquals(listOf("Synthetic watch"), store.snapshot)
+        assertEquals(DeviceFormat.STRUCTURED, session.lastMcpFailure?.deviceFormat)
+        for (secret in listOf(marker, subject, flow.state, eu, "access-0", "renew-0", "Synthetic watch")) {
+            assertFalse(secret in session.lastMcpFailure.toString())
+        }
+        response = """{"structuredContent":{"devices":[]}}"""
+        assertTrue(checkNotNull(session.restore()?.models).isEmpty())
+        assertEquals(emptyList<String>(), store.snapshot)
+        assertNull(session.lastMcpFailure)
+        assertFalse(store.authRequired)
+        assertEquals(saved, store.row)
+        assertEquals(1, requests.count { it.url == "$eu/token" })
     }
 
     @Test fun offlineRestartRotationAndOneRetryOnly() = runBlocking {

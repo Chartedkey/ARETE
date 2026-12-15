@@ -46,7 +46,8 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
                 "UserInfo объявлен=${it.userInfoAdvertised}, подтверждение=${it.confirmedBy}")
         }
         coros.lastMcpFailure?.let {
-            appendLine("COROS MCP · этап=${it.stage} · HTTP=${it.httpStatus ?: "—"} · ошибка=${it.problem}")
+            val format = it.deviceFormat?.let { value -> " · формат=$value" }.orEmpty()
+            appendLine("COROS MCP · этап=${it.stage} · HTTP=${it.httpStatus ?: "—"} · ошибка=${it.problem}$format")
         }
         appendLine("Google Play Services · ${googleSession.available}")
         appendLine("Garmin: счётчики записей относятся к нормализованным измерениям. Google Health: к записям API.")

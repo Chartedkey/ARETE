@@ -25,7 +25,8 @@ interface CorosStore {
     suspend fun disconnect()
 }
 
-class CorosConnection(val id: ConnectionId, val issuer: String, val tools: Set<String>, val models: List<String?>)
+/** Null means the device list could not be interpreted. Only an explicit empty list clears a snapshot. */
+class CorosConnection(val id: ConnectionId, val issuer: String, val tools: Set<String>, val models: List<String?>?)
 
 class CorosClient internal constructor(
     private val store: CorosStore, private val http: CorosTransport, private val now: () -> Long, document: String? = null,
@@ -111,9 +112,13 @@ class CorosClient internal constructor(
     }
 
     private suspend fun inspect(id: ConnectionId) = withAccess(id) { mcp, issuer, tools ->
-        val models = mcp.devices()
-        store.devices(id, models)
-        CorosConnection(id, issuer, tools, models)
+        val devices = mcp.devices()
+        if (devices.models != null) {
+            store.devices(id, devices.models)
+        } else {
+            lastMcpFailure = mcp.failure(CorosProblem.PROTOCOL).copy(deviceFormat = devices.format)
+        }
+        CorosConnection(id, issuer, tools, devices.models)
     }
 
     override suspend fun read(connection: ConnectionId, tool: String, arguments: JSONObject): JSONObject = serialized {
