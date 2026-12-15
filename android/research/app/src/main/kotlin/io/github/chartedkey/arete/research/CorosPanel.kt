@@ -62,7 +62,13 @@ internal class CorosController(
                     CorosProblem.RATE_LIMIT -> "Лимит запросов COROS." + (failure.retryAfter?.let { " Повтор через $it с." } ?: "")
                     CorosProblem.SERVER -> "Сервис COROS временно недоступен."
                     CorosProblem.RESPONSE_SIZE -> "Ответ COROS превышает 4 МиБ."
-                    CorosProblem.PROTOCOL -> "Ошибка протокола COROS. При сбое обновления доступа повторите авторизацию."
+                    CorosProblem.PROTOCOL -> when (app.coros.lastMcpFailure?.stage) {
+                        CorosMcpStage.INITIALIZE, CorosMcpStage.INITIALIZED -> "Не удалось начать сеанс COROS MCP."
+                        CorosMcpStage.TOOLS_LIST -> "Не удалось получить список инструментов COROS MCP."
+                        CorosMcpStage.TOOL_CALL -> "COROS MCP вернул ошибку при запросе устройств."
+                        CorosMcpStage.DEVICE_FORMAT -> "Не удалось распознать формат списка устройств COROS."
+                        null -> "Не удалось проверить ответ COROS при авторизации или обновлении доступа."
+                    }
                     CorosProblem.TOOL_UNAVAILABLE -> "COROS не предоставил совместимый инструмент чтения."
                     CorosProblem.STORAGE -> "Привязка недоступна. Отключите COROS и подключите снова."
                 }

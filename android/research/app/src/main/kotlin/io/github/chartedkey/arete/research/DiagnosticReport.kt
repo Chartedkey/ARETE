@@ -45,6 +45,9 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
             appendLine("COROS OAuth · последний ответ в этом процессе · ID Token получен=${it.idTokenReceived}, " +
                 "UserInfo объявлен=${it.userInfoAdvertised}, подтверждение=${it.confirmedBy}")
         }
+        coros.lastMcpFailure?.let {
+            appendLine("COROS MCP · этап=${it.stage} · HTTP=${it.httpStatus ?: "—"} · ошибка=${it.problem}")
+        }
         appendLine("Google Play Services · ${googleSession.available}")
         appendLine("Garmin: счётчики записей относятся к нормализованным измерениям. Google Health: к записям API.")
         appendLine("EMPTY — нет измерений, PARTIAL — неполно, ERROR — ошибка загрузки, DENIED — отказ доступа.")

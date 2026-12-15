@@ -54,8 +54,16 @@ internal fun sseResult(body: String, id: Int): JSONObject? =
         if (data.isBlank()) null else json(data)
     }.firstOrNull { it.opt("id") == id }
 
+enum class CorosMcpStage { INITIALIZE, INITIALIZED, TOOLS_LIST, TOOL_CALL, DEVICE_FORMAT }
+
+data class CorosMcpFailure(val stage: CorosMcpStage, val httpStatus: Int?, val problem: CorosProblem)
+
 internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
     init { expect(!grant.needsConfirmation && !grant.rotationPending, CorosProblem.ACCOUNT_MISMATCH) }
+    private var stage = CorosMcpStage.INITIALIZE
+    private var httpStatus: Int? = null
+    fun failure(problem: CorosProblem) = CorosMcpFailure(stage, httpStatus, problem)
+
     private var session: String? = null
     private var version: String? = null
     private var sequence = 0
@@ -65,8 +73,11 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
     private suspend fun rpc(method: String, params: JSONObject, notify: Boolean = false): JSONObject {
         val body = JSONObject().put("jsonrpc", "2.0").put("method", method).put("params", params)
         if (!notify) body.put("id", ++sequence)
+        httpStatus = null
         val reply = http.send(Request(url, body.toString(), bearer = grant.access, protocol = version,
-            session = session, responseId = sequence.takeUnless { notify })).checked()
+            session = session, responseId = sequence.takeUnless { notify }))
+        httpStatus = reply.status.takeIf { it in 100..599 }
+        reply.checked()
         reply.session?.let {
             expect(it.length in 1..512 && it.all { char -> char.code in 33..126 })
             if (method == "initialize") session = it else expect(it == session)
@@ -84,7 +95,12 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
             .put("capabilities", JSONObject()).put("clientInfo", JSONObject().put("name", "ARETE Research").put("version", "0.4.1")))
         version = init.string("protocolVersion")
         expect(version in setOf("2025-03-26", "2025-06-18", "2025-11-25"))
-        rpc("notifications/initialized", JSONObject(), notify = true)
+        // COROS's stateless login helper goes directly from initialize to tools/list.
+        if (session != null) {
+            stage = CorosMcpStage.INITIALIZED
+            rpc("notifications/initialized", JSONObject(), notify = true)
+        }
+        stage = CorosMcpStage.TOOLS_LIST
         val seen = mutableSetOf<String>()
         var cursor: String? = null
         repeat(32) {
@@ -108,11 +124,19 @@ internal class Mcp(private val http: CorosTransport, private val grant: Grant) {
     }
 
     suspend fun call(name: String, arguments: JSONObject): JSONObject {
+        stage = CorosMcpStage.TOOL_CALL
+        httpStatus = null
         val schema = tools[name] ?: throw CorosFailure(CorosProblem.TOOL_UNAVAILABLE)
         expect(name in readable && valid(schema, arguments), CorosProblem.TOOL_UNAVAILABLE)
         val result = rpc("tools/call", JSONObject().put("name", name).put("arguments", arguments))
         expect(!result.optBoolean("isError"))
         return result
+    }
+
+    suspend fun devices(): List<String?> {
+        val result = call("queryDevices", JSONObject())
+        stage = CorosMcpStage.DEVICE_FORMAT
+        return deviceModels(result)
     }
 
     suspend fun close() {
