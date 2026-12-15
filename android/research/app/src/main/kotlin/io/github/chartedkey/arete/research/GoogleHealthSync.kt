@@ -61,27 +61,101 @@ internal class GoogleHealthSync(
         fun setting(id: ConnectionId, name: String) = "google-health.${id.value}.$name"
     }
 
-    suspend fun connect(owner: AccountRef) = mutex.withLock {
-        val existing = repo.connections().firstOrNull { it.provider == GOOGLE_HEALTH && it.account == owner }
-        updater.coordinatedWrite {
-            for (other in repo.connections().filter { it.provider == GOOGLE_HEALTH && it.account != owner }) {
-                if (other.state == ConnectionState.CONNECTED) repo.disconnect(other.id)
+    private val accountStore = GoogleHealthAccountStore()
+
+    private suspend fun savedAccount() = accountStore.open(repo.setting(GoogleHealthAccountStore.SETTING))
+
+    private suspend fun GoogleHealthAccount.connection() = repo.connections().singleOrNull {
+        it.id == connection && it.provider == GOOGLE_HEALTH && it.account == owner &&
+            it.state != ConnectionState.DISCONNECTED
+    }
+
+    /** Can also be called by a worker. No UI, provider data fetch or scheduling is triggered here. */
+    suspend fun restoreAccess(): GoogleAccess = mutex.withLock {
+        if (session.owner != null) return@withLock session.access.value
+        val binding = try {
+            savedAccount()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return@withLock session.report(GoogleAccess.STORAGE_ERROR)
+        } ?: return@withLock session.report(GoogleAccess.NO_SELECTION)
+
+        if (binding.connection() == null) return@withLock session.report(GoogleAccess.NO_SELECTION)
+        try {
+            session.restore(binding) {
+                updater.coordinatedWrite { repo.setConnectionState(binding.connection, ConnectionState.CONNECTED) }
             }
-            if (existing != null) {
-                repo.setConnectionState(existing.id, ConnectionState.CONNECTED)
-            } else {
-                val id = ConnectionId(UUID.randomUUID().toString())
-                val ordinal = repo.connections().count { it.provider == GOOGLE_HEALTH } + 1
-                val label = "Google Health · $ordinal"
-                repo.register(Connection(id, GOOGLE_HEALTH, owner, label, ConnectionState.CONNECTED),
-                    Source(source(id), id, label, false), emptyList(), adapter.descriptor.metrics)
-            }
+        } catch (cancelled: CancellationException) {
+            session.report(GoogleAccess.TEMPORARY_FAILURE)
+            throw cancelled
+        } catch (_: Exception) {
+            session.report(GoogleAccess.TEMPORARY_FAILURE)
         }
     }
 
+    suspend fun savedAuthorization(settings: Boolean): GoogleAuthorization? = mutex.withLock {
+        val binding = savedAccount()?.takeIf { it.connection() != null } ?: return@withLock null
+        GoogleAuthorization(binding.account, binding.scopes + if (settings) setOf(HealthScope.SETTINGS) else emptySet(), binding)
+    }
+
+    suspend fun connect(grant: HealthGrant, request: GoogleAuthorization? = null) = mutex.withLock {
+        check(grant.diagnostic == (request == null))
+        val owner = session.verify(grant)
+        val all = repo.connections().filter { it.provider == GOOGLE_HEALTH }
+        val existing = if (request?.expected != null) {
+            val expected = request.expected
+            val saved = savedAccount()
+            if (owner != expected.owner || saved?.connection != expected.connection ||
+                saved.owner != expected.owner || saved.account != expected.account) throw GoogleOwnerMismatch()
+            expected.connection() ?: throw GoogleOwnerMismatch()
+        } else {
+            val matching = all.filter { it.account == owner }
+            check(matching.size <= 1)
+            matching.singleOrNull()
+        }
+
+        val id = existing?.id ?: ConnectionId(UUID.randomUUID().toString())
+        val binding = request?.let { GoogleHealthAccount(it.account, owner, id, grant.scopes) }
+        val encrypted = binding?.let { accountStore.seal(it) }
+        updater.coordinatedWrite {
+            repo.connectionTransaction {
+                if (existing == null) {
+                    val label = "Google Health · ${all.size + 1}"
+                    repo.register(Connection(id, GOOGLE_HEALTH, owner, label, ConnectionState.CONNECTED),
+                        Source(source(id), id, label, false), emptyList(), adapter.descriptor.metrics)
+                } else repo.setConnectionState(id, ConnectionState.CONNECTED)
+                if (encrypted != null) {
+                    for (other in all.filter { it.id != id && it.state != ConnectionState.DISCONNECTED }) {
+                        repo.disconnect(other.id)
+                    }
+                    repo.putSetting(GoogleHealthAccountStore.SETTING, encrypted)
+                }
+            }
+        }
+        session.activate(owner, grant, binding)
+    }
+
     suspend fun disconnect(connection: Connection, revoke: Boolean) = mutex.withLock {
-        if (revoke) session.revoke(connection.account) else session.clear(connection.account)
-        updater.coordinatedWrite { repo.disconnect(connection.id) }
+        require(connection.provider == GOOGLE_HEALTH)
+        val binding = try {
+            savedAccount()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (revoke) throw HealthFailure(409)
+            null
+        }
+        val matches = binding?.connection == connection.id && binding.owner == connection.account
+        if (revoke) session.revoke(binding?.takeIf { matches } ?: throw HealthFailure(409))
+        updater.coordinatedWrite {
+            repo.connectionTransaction {
+                repo.disconnect(connection.id)
+                if (matches) repo.putSetting(GoogleHealthAccountStore.SETTING, "")
+            }
+        }
+        session.clear(connection.account)
+        if (matches && session.owner == null) session.report(GoogleAccess.NO_SELECTION)
     }
 
     suspend fun pendingPlan(id: ConnectionId): HealthPeriod? {
@@ -95,6 +169,10 @@ internal class GoogleHealthSync(
     suspend fun collect(connection: Connection, period: HealthPeriod,
                         progress: (String) -> Unit): String = mutex.withLock {
         require(connection.provider == GOOGLE_HEALTH && connection.account != null && connection.account == activeOwner())
+        check(repo.connections().any {
+            it.id == connection.id && it.provider == GOOGLE_HEALTH && it.account == connection.account &&
+                it.state == ConnectionState.CONNECTED
+        })
         val source = source(connection.id)
         val attempt = HealthAttempt(period, Instant.now())
         var attached = false
@@ -218,6 +296,7 @@ internal class GoogleHealthSync(
                     http = if (failure.http.status == null && failure.http.responseBytes == null) diagnostic.http else failure.http))
                 val status = when (failure.status) {
                     401 -> {
+                        session.requireConsent()
                         updater.coordinatedWrite { repo.setConnectionState(id, ConnectionState.AUTH_REQUIRED) }
                         throw failure
                     }
@@ -321,7 +400,12 @@ internal class GoogleHealthSync(
         val devices = mutableListOf<HealthDeviceDiagnostic>()
         var token: String? = null
         repeat(10) {
-            val page = api.pairedDevices(token)
+            val page = try {
+                api.pairedDevices(token)
+            } catch (failure: HealthFailure) {
+                if (failure.status == 401) session.requireConsent()
+                throw failure
+            }
             val next = page.optString("nextPageToken").takeIf(String::isNotBlank)
             devices += parseHealthDevices(page)
             if (next == null) return@withLock devices
