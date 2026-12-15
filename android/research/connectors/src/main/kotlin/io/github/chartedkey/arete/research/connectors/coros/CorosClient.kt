@@ -33,6 +33,7 @@ class CorosClient internal constructor(
     private val lock = Mutex()
     private val discovery = Discovery(http)
     private val oauth = OAuth(http, now, document)
+    val identityStatus: CorosIdentityStatus? get() = oauth.identity
 
     // Keep parsing off the main thread. Parser errors can include server data or a
     // callback URI, so only expose our finite error categories to callers.
@@ -53,7 +54,19 @@ class CorosClient internal constructor(
     private suspend fun Grant.owner() = store.owner(client.issuer, subject)
     private suspend fun stored() = store.active()?.let { Grant.read(json(it)) }
 
-    suspend fun start(switchAccount: Boolean): String = serialized {
+    suspend fun authorize(switchAccount: Boolean, browse: suspend (String) -> Unit): CorosConnection = serialized {
+        try {
+            val (pending, url) = begin(switchAccount)
+            val callback = CorosLoopback(now).receive(pending) { browse(url) }
+            complete(callback)
+        } finally {
+            withContext(NonCancellable) { store.savePending(null) }
+        }
+    }
+
+    internal suspend fun start(switchAccount: Boolean): String = serialized { begin(switchAccount).second }
+
+    private suspend fun begin(switchAccount: Boolean): Pair<Pending, String> {
         val current = stored()
         val expected = current?.takeUnless { switchAccount }
         val meta = discovery.discover(expected?.client?.issuer)
@@ -61,10 +74,12 @@ class CorosClient internal constructor(
         val (pending, url) = oauth.start(meta, previous)
         val row = pending.json().put("expected", expected?.owner()?.value)
         store.savePending(row.toString())
-        url
+        return pending to url
     }
 
-    suspend fun finish(callback: String): CorosConnection = serialized {
+    internal suspend fun finish(callback: String): CorosConnection = serialized { complete(callback) }
+
+    private suspend fun complete(callback: String): CorosConnection {
         val row = store.pending()?.let(::json) ?: throw CorosFailure(CorosProblem.CALLBACK)
         val pending = Pending.read(row)
         val code = try {
@@ -82,7 +97,7 @@ class CorosClient internal constructor(
             store.verify(owner)
         }
         val id = store.bind(owner, grant.json().toString())
-        inspect(id)
+        return inspect(id)
     }
 
     suspend fun restore(): CorosConnection? = serialized {
@@ -141,7 +156,8 @@ class CorosClient internal constructor(
                 refreshed = true
             }
         } catch (failure: CorosFailure) {
-            if (failure.problem == CorosProblem.AUTH_REQUIRED || failure.problem == CorosProblem.ACCOUNT_MISMATCH) {
+            if (failure.problem in setOf(CorosProblem.AUTH_REQUIRED, CorosProblem.ACCOUNT_MISMATCH,
+                    CorosProblem.IDENTITY_UNCONFIRMED)) {
                 store.requireAuthorization()
             }
             throw failure

@@ -50,6 +50,9 @@ internal class CorosController(
                     CorosProblem.NETWORK -> "Нет связи с COROS. Повторите проверку позже."
                     CorosProblem.METADATA -> "Не удалось проверить параметры OAuth и регион COROS."
                     CorosProblem.REGISTRATION -> "COROS не подтвердил регистрацию публичного клиента."
+                    CorosProblem.LOOPBACK_UNAVAILABLE -> "Локальный порт 43123 занят или недоступен. Повторите вход позже."
+                    CorosProblem.CALLBACK_TIMEOUT -> "Время ожидания COROS истекло. Начните вход заново."
+                    CorosProblem.IDENTITY_UNCONFIRMED -> "COROS не подтвердил постоянный идентификатор аккаунта. Привязка остановлена."
                     CorosProblem.CALLBACK -> "Ответ авторизации недействителен или устарел."
                     CorosProblem.CONSENT_DENIED -> "Авторизация COROS отменена."
                     CorosProblem.AUTH_REQUIRED -> "Требуется повторная авторизация COROS."
@@ -90,13 +93,10 @@ internal class CorosController(
     }
 
     fun connect(switch: Boolean, browse: (String) -> Unit) = operation {
-        browse(app.coros.start(switch))
-        "Завершите авторизацию в браузере."
-    }
-
-    fun callback(url: String) = operation {
         tools = emptySet()
-        connected(app.coros.finish(url))
+        connected(app.coros.authorize(switch) { url ->
+            withContext(Dispatchers.Main.immediate) { browse(url) }
+        })
     }
 
     fun disconnect() = operation {

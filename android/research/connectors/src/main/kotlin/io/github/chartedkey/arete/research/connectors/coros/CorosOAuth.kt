@@ -13,20 +13,13 @@ import org.json.JSONObject
 val COROS = ProviderId("coros")
 internal const val GATEWAY = "https://mcp.coros.com"
 private val issuers = setOf(GATEWAY, "https://mcpeu.coros.com", "https://mcpus.coros.com", "https://mcpcn.coros.com")
-private const val SCOPES = "openid offline_access mcp.tools"
-private const val CALLBACK = "io.github.chartedkey.arete.research:/coros/"
+internal const val SCOPES = "openid offline_access mcp.tools"
+internal const val CALLBACK = "http://127.0.0.1:43123/callback"
 private const val FORM = "application/x-www-form-urlencoded"
 
 internal fun trustedIssuer(value: String): String {
     expect(value in issuers, CorosProblem.METADATA)
     return value
-}
-
-private fun endpoint(issuer: String, url: String): String {
-    val uri = URI(url)
-    expect(url.startsWith("$issuer/") && uri.rawFragment == null && uri.rawQuery == null &&
-        uri.rawPath.matches(Regex("/[a-zA-Z0-9_./-]+")) && uri.normalize() == uri, CorosProblem.METADATA)
-    return url
 }
 
 private fun encode(value: String) = URLEncoder.encode(value, "UTF-8")
@@ -39,75 +32,20 @@ internal fun JSONArray.strings() = (0 until length()).map { getString(it) }
 
 internal class Metadata(val issuer: String, val authorize: String, val token: String, val register: String?,
                         val userInfo: String?, val cimd: Boolean, val resource: String) {
-    val redirect = CALLBACK + URI(issuer).host
+    val redirect = CALLBACK
 }
 
-internal class Discovery(private val http: CorosTransport) {
-    // Redirects are allowed only for unauthenticated metadata, on the documented COROS hosts.
-    private suspend fun get(url: String): JSONObject? {
-        var next = url
-        repeat(4) {
-            val reply = http.send(Request(next))
-            when (reply.status) {
-                404, 405 -> return null
-                301, 302, 303, 307, 308 -> {
-                    val location = URI(next).resolve(reply.location ?: throw CorosFailure(CorosProblem.METADATA))
-                    val origin = trustedIssuer("https://${location.host}")
-                    next = endpoint(origin, location.toString())
-                    expect(location.path.startsWith("/.well-known/"), CorosProblem.METADATA)
-                }
-                else -> return json(reply.checked().body)
-            }
-        }
-        throw CorosFailure(CorosProblem.METADATA)
-    }
-
-    suspend fun discover(pinned: String? = null): Metadata {
-        val start = trustedIssuer(pinned ?: GATEWAY)
-        val protected = get("$start/.well-known/oauth-protected-resource/mcp")
-            ?: get("$start/.well-known/oauth-protected-resource")
-        val resource = protected?.string("resource")
-        if (resource != null) expect(resource in issuers.map { "$it/mcp" }, CorosProblem.METADATA)
-        val servers = protected?.optJSONArray("authorization_servers")?.strings().orEmpty()
-        servers.forEach(::trustedIssuer)
-        val origin = pinned ?: servers.firstOrNull() ?: start
-        val server = get("$origin/.well-known/oauth-authorization-server")
-            ?: get("$origin/.well-known/openid-configuration") ?: throw CorosFailure(CorosProblem.METADATA)
-        val issuer = trustedIssuer(server.string("issuer"))
-        expect((pinned == null || pinned == issuer) && (origin == GATEWAY || issuer == origin) &&
-            (servers.isEmpty() || issuer in servers || GATEWAY in servers) &&
-            (resource == null || resource == "$issuer/mcp" || resource == "$GATEWAY/mcp"), CorosProblem.METADATA)
-        // Gateway discovery selects a region. Confirm its own resource before issuing credentials.
-        if (issuer != start) return discover(issuer)
-        expect(resource == null || resource == "$issuer/mcp", CorosProblem.METADATA)
-        fun supports(field: String, value: String) {
-            server.optJSONArray(field)?.let { expect(value in it.strings(), CorosProblem.METADATA) }
-        }
-        supports("response_types_supported", "code")
-        supports("grant_types_supported", "authorization_code")
-        supports("grant_types_supported", "refresh_token")
-        supports("code_challenge_methods_supported", "S256")
-        supports("token_endpoint_auth_methods_supported", "none")
-        SCOPES.split(' ').forEach { supports("scopes_supported", it) }
-        fun optional(field: String) = if (server.has(field)) endpoint(issuer, server.string(field)) else null
-        return Metadata(issuer, endpoint(issuer, server.string("authorization_endpoint")),
-            endpoint(issuer, server.string("token_endpoint")), optional("registration_endpoint"),
-            optional("userinfo_endpoint"), server.optBoolean("client_id_metadata_document_supported"),
-            resource ?: "$issuer/mcp")
-    }
-}
-
-internal class Client(val issuer: String, val id: String, val resource: String) {
+internal class Client(val issuer: String, val id: String, val resource: String, val redirect: String? = CALLBACK) {
     init { expect(resource == "${trustedIssuer(issuer)}/mcp", CorosProblem.METADATA) }
     fun check(meta: Metadata) = expect(meta.issuer == issuer && meta.resource == resource, CorosProblem.METADATA)
-    fun json() = JSONObject().put("issuer", issuer).put("id", id).put("resource", resource)
+    fun json() = JSONObject().put("issuer", issuer).put("id", id).put("resource", resource).put("redirect", redirect)
     companion object {
-        fun read(row: JSONObject) = Client(trustedIssuer(row.string("issuer")), row.string("id"), row.string("resource"))
+        fun read(row: JSONObject) = Client(trustedIssuer(row.string("issuer")), row.string("id"), row.string("resource"), row.opt("redirect") as? String)
     }
 }
 
 internal class Pending(val client: Client, val state: String, val verifier: String, val nonce: String, val expires: Long) {
-    val redirect = CALLBACK + URI(client.issuer).host
+    val redirect = CALLBACK
     fun json() = JSONObject().put("client", client.json()).put("state", state).put("verifier", verifier)
         .put("nonce", nonce).put("expires", expires)
 
@@ -122,7 +60,7 @@ internal class Pending(val client: Client, val state: String, val verifier: Stri
             expect('=' in item && key !in fields, CorosProblem.CALLBACK)
             fields[key] = URLDecoder.decode(item.substringAfter('='), "UTF-8")
         }
-        expect(fields["state"] == state && (fields["iss"] ?: client.issuer) == client.issuer, CorosProblem.CALLBACK)
+        expect(fields["state"] == state && fields["iss"] == client.issuer, CorosProblem.CALLBACK)
         if ("error" in fields) throw CorosFailure(CorosProblem.CONSENT_DENIED)
         return fields["code"]?.takeIf { it.isNotBlank() } ?: throw CorosFailure(CorosProblem.CALLBACK)
     }
@@ -143,9 +81,25 @@ internal class Grant(val client: Client, val access: String, val refresh: String
     }
 }
 
+enum class CorosSubjectSource { UNCONFIRMED, ID_TOKEN, USER_INFO }
+
+data class CorosIdentityStatus(val idTokenReceived: Boolean, val userInfoAdvertised: Boolean,
+                               val confirmedBy: CorosSubjectSource = CorosSubjectSource.UNCONFIRMED)
+
 internal class OAuth(private val http: CorosTransport, private val now: () -> Long, private val document: String? = null) {
+    @Volatile var identity: CorosIdentityStatus? = null
+        private set
+
+    private fun subject(row: JSONObject): String =
+        (row.opt("sub") as? String)?.takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
+            ?: throw CorosFailure(CorosProblem.IDENTITY_UNCONFIRMED)
+
     suspend fun start(meta: Metadata, existing: Client?): Pair<Pending, String> {
-        val client = existing ?: register(meta)
+        val client = when {
+            meta.cimd && document != null -> register(meta)
+            existing?.redirect == CALLBACK -> existing
+            else -> register(meta)
+        }
         client.check(meta)
         val pending = Pending(client, randomValue(), randomValue(), randomValue(), now() + 600)
         val query = form(mapOf("response_type" to "code", "client_id" to client.id, "redirect_uri" to meta.redirect,
@@ -190,16 +144,19 @@ internal class OAuth(private val http: CorosTransport, private val now: () -> Lo
 
     suspend fun confirm(meta: Metadata, grant: Grant): Grant {
         grant.client.check(meta)
-        val url = meta.userInfo ?: throw CorosFailure(CorosProblem.ACCOUNT_MISMATCH)
-        val subject = json(http.send(Request(url, bearer = grant.access)).checked().body).string("sub")
+        val url = meta.userInfo ?: throw CorosFailure(CorosProblem.IDENTITY_UNCONFIRMED)
+        val subject = subject(json(http.send(Request(url, bearer = grant.access)).checked().body))
         expect(subject == grant.subject, CorosProblem.ACCOUNT_MISMATCH)
+        identity = CorosIdentityStatus(false, true, CorosSubjectSource.USER_INFO)
         return Grant(grant.client, grant.access, grant.refresh, grant.expires, subject)
     }
 
     private suspend fun tokens(meta: Metadata, client: Client, fields: Map<String, String>, nonce: String?, old: Grant?): Grant {
-        val response = http.send(Request(meta.token, form(fields + ("client_id" to client.id)), FORM))
+        val response = http.send(Request(meta.token, form(fields + mapOf("client_id" to client.id, "resource" to meta.resource)), FORM))
         if (response.status == 400) throw CorosFailure(CorosProblem.AUTH_REQUIRED)
         val result = json(response.checked().body)
+        val status = CorosIdentityStatus(result.has("id_token"), meta.userInfo != null)
+        identity = status
         expect(result.optString("token_type", "Bearer").equals("Bearer", true))
         if (result.has("scope")) {
             expect("mcp.tools" in result.string("scope").split(' '), CorosProblem.PERMISSION)
@@ -226,13 +183,13 @@ internal class OAuth(private val http: CorosTransport, private val now: () -> Lo
                 expect(claims.string("iss") == meta.issuer && audience == listOf(client.id) &&
                     (!claims.has("azp") || claims.string("azp") == client.id) && claims.getLong("exp") > now() &&
                     (nonce == null || claims.optString("nonce") == nonce), CorosProblem.ACCOUNT_MISMATCH)
-                claims.string("sub")
+                subject(claims)
             }
-            meta.userInfo != null -> json(http.send(Request(meta.userInfo, bearer = access)).checked().body).string("sub")
-            old != null -> old.subject // Refresh is bound to the previously verified OIDC grant.
-            else -> throw CorosFailure(CorosProblem.ACCOUNT_MISMATCH)
+            meta.userInfo != null -> subject(json(http.send(Request(meta.userInfo, bearer = access)).checked().body))
+            else -> throw CorosFailure(CorosProblem.IDENTITY_UNCONFIRMED)
         }
         expect(old == null || subject == old.subject, CorosProblem.ACCOUNT_MISMATCH)
+        identity = status.copy(confirmedBy = if (status.idTokenReceived) CorosSubjectSource.ID_TOKEN else CorosSubjectSource.USER_INFO)
         return Grant(client, access, refresh, now() + ttl, subject)
     }
 }

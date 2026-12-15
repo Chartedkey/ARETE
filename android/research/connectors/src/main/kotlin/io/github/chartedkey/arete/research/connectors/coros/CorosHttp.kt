@@ -14,7 +14,7 @@ import org.json.JSONObject
 
 enum class CorosProblem {
     NETWORK, METADATA, REGISTRATION, CONSENT_DENIED, CALLBACK, AUTH_REQUIRED, ACCOUNT_MISMATCH,
-    PERMISSION, RATE_LIMIT, SERVER, RESPONSE_SIZE, PROTOCOL, TOOL_UNAVAILABLE, STORAGE
+    LOOPBACK_UNAVAILABLE, CALLBACK_TIMEOUT, IDENTITY_UNCONFIRMED, PERMISSION, RATE_LIMIT, SERVER, RESPONSE_SIZE, PROTOCOL, TOOL_UNAVAILABLE, STORAGE
 }
 
 class CorosFailure(val problem: CorosProblem, val retryAfter: String? = null) : Exception(problem.name)
@@ -35,12 +35,12 @@ internal fun json(text: String): JSONObject = try {
 internal class Request(
     val url: String, val body: String? = null, val contentType: String = "application/json",
     val bearer: String? = null, val protocol: String? = null, val session: String? = null,
-    val responseId: Int? = null, val method: String = if (body == null) "GET" else "POST",
+    val responseId: Int? = null, val probe: Boolean = false, val method: String = if (body == null) "GET" else "POST",
 )
 
 internal class Reply(
     val status: Int, val body: String = "", val session: String? = null, val sse: Boolean = false,
-    val location: String? = null, val retryAfter: String? = null,
+    val location: String? = null, val retryAfter: String? = null, val challenges: List<String> = emptyList(),
 ) {
     fun checked(): Reply {
         if (status in 200..299) return this
@@ -89,7 +89,7 @@ internal object CorosHttps : CorosTransport {
         http.connectTimeout = 10_000
         http.readTimeout = 20_000
         http.requestMethod = request.method
-        http.setRequestProperty("Accept", if (request.url.endsWith("/mcp")) "application/json, text/event-stream" else "application/json")
+        http.setRequestProperty("Accept", if (request.probe || request.bearer != null && request.url.endsWith("/mcp")) "application/json, text/event-stream" else "application/json")
         request.bearer?.let { http.setRequestProperty("Authorization", "Bearer $it") }
         request.protocol?.let { http.setRequestProperty("MCP-Protocol-Version", it) }
         request.session?.let { http.setRequestProperty("Mcp-Session-Id", it) }
@@ -104,10 +104,11 @@ internal object CorosHttps : CorosTransport {
         val sse = http.contentType?.substringBefore(';')?.trim() == "text/event-stream"
         val stream = if (status >= 400) http.errorStream else http.inputStream
         val text = stream?.use {
-            if (status !in 200..299) "" else readResponse(it, if (sse) request.responseId else null)
+            if (status !in 200..299 || request.probe) "" else readResponse(it, if (sse) request.responseId else null)
         }.orEmpty()
         return Reply(status, text, http.getHeaderField("Mcp-Session-Id"), sse,
-            http.getHeaderField("Location"), http.getHeaderField("Retry-After"))
+            http.getHeaderField("Location"), http.getHeaderField("Retry-After"),
+            http.headerFields.filterKeys { it.equals("WWW-Authenticate", ignoreCase = true) }.values.flatten())
     }
 }
 

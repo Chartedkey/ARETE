@@ -61,7 +61,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleCoros(intent)
         enableEdgeToEdge()
         showUpdates = savedInstanceState?.getBoolean("showUpdates") ?: (intent.action == OPEN_RESEARCH_UPDATES)
         setContent {
@@ -87,15 +86,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleCoros(intent)
         if (intent.action == OPEN_RESEARCH_UPDATES) showUpdates = true
-    }
-
-    private fun handleCoros(incoming: Intent) {
-        if (incoming.action != Intent.ACTION_VIEW || incoming.data?.scheme != packageName) return
-        val callback = incoming.dataString ?: return
-        incoming.data = null
-        model.coros.callback(callback)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
