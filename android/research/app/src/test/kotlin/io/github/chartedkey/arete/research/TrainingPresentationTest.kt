@@ -5,11 +5,26 @@ import io.github.chartedkey.arete.research.connectors.garmin.FitDownloadStage
 import io.github.chartedkey.arete.research.connectors.garmin.FitMediaType
 import io.github.chartedkey.arete.research.core.TrainingMethod
 import io.github.chartedkey.arete.research.core.TrainingValue
+import io.github.chartedkey.arete.research.core.ProviderId
+import io.github.chartedkey.arete.research.core.TrainingOrigin
+import io.github.chartedkey.arete.research.connectors.coros.COROS
+import io.github.chartedkey.arete.research.connectors.googlehealth.GOOGLE_HEALTH
+import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Test
 
 class TrainingPresentationTest {
+    @Test fun providerSummaryAndFitSectionsFollowTheTrainingSource() {
+        assertTrue(hasFitSection(ProviderId("fixture")))
+        assertTrue(hasFitSection(GARMIN_PROVIDER))
+        assertFalse(hasFitSection(COROS))
+        assertFalse(hasFitSection(GOOGLE_HEALTH))
+        assertEquals("Сводка COROS", trainingOriginLabel(TrainingOrigin.PROVIDER_SUMMARY, COROS))
+        assertEquals("Сводка Google Health", trainingOriginLabel(TrainingOrigin.PROVIDER_SUMMARY, GOOGLE_HEALTH))
+        assertEquals("Сводка Garmin Connect", trainingOriginLabel(TrainingOrigin.PROVIDER_SUMMARY, GARMIN_PROVIDER))
+    }
+
     @Test fun roundsDisplayWithoutChangingTrainingValue() {
         val speed = TrainingValue("speed", 3.456789, "m/s", TrainingMethod.RECORDED)
         assertEquals("3,46 м/с", trainingValue(speed, Locale.forLanguageTag("ru-RU")))
