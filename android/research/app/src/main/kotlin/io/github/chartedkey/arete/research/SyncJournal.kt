@@ -51,11 +51,12 @@ internal data class SyncEvent(
     val bytes: Long? = null, val resource: HealthResource? = null, val stage: HealthSyncStage? = null,
     val reason: HealthReason? = null, val fit: FitDownloadStage? = null, val endpoint: GarminEndpoint? = null,
     val stats: SyncStats? = null, val page: SyncPage? = null, val trainingList: Boolean = false,
+    val attempt: HealthAttempt? = null,
 ) {
     fun json() = JSONObject().put("state", state.name).put("at", time.toString()).put("http", status)
         .put("bytes", bytes).put("resource", resource?.name).put("stage", stage?.name)
         .put("reason", reason?.name).put("fit", fit?.name).put("endpoint", endpoint?.name).put("counts", stats?.json())
-        .put("page", page?.json()).put("trainingList", trainingList)
+        .put("page", page?.json()).put("trainingList", trainingList).put("attempt", attempt?.json())
 
     fun text() = listOfNotNull(time, state, resource?.path, endpoint, "Список тренировок Garmin".takeIf { trainingList }, stage?.label, reason, fit,
         status?.let { "HTTP $it" }, bytes?.let { "байт $it" }, page?.text(), stats?.text()).joinToString(" · ")
@@ -68,7 +69,8 @@ internal data class SyncEvent(
             (row.opt("reason") as? String)?.let(HealthReason::valueOf),
             (row.opt("fit") as? String)?.let(FitDownloadStage::valueOf),
             (row.opt("endpoint") as? String)?.let(GarminEndpoint::valueOf),
-            row.optJSONArray("counts")?.let(SyncStats::read), row.optJSONObject("page")?.let(SyncPage::read), row.optBoolean("trainingList"))
+            row.optJSONArray("counts")?.let(SyncStats::read), row.optJSONObject("page")?.let(SyncPage::read), row.optBoolean("trainingList"),
+            row.optJSONObject("attempt")?.let(HealthAttempt::read))
     }
 }
 

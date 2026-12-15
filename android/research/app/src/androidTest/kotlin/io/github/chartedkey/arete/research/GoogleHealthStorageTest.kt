@@ -102,7 +102,7 @@ class GoogleHealthStorageTest {
                         if (page < budget + 2) response.put("nextPageToken", token(page))
                         HealthPageResponse(response, HealthHttpInfo(200, 300))
                     }, activeOwner = { account })
-                sync.collect(connection, day, day, HealthSyncMode.FULL) {}
+                sync.collect(connection, HealthPeriod(day, day, HealthSyncMode.FULL)) {}
                 assertEquals(budget + 2, requests)
                 assertEquals(Checkpoint(seeded.checkpoint.page + requests, null), repo.checkpoint(source))
                 assertNull(HealthPosition.decode(JSONObject(repo.setting(positionKey)!!)).token)
