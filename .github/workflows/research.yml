@@ -81,7 +81,7 @@ jobs:
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
           ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
-            -PresearchVersionName=0.3.0 -PresearchVersionCode=8
+            -PresearchVersionName=0.3.1 -PresearchVersionCode=9
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
             if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
@@ -92,10 +92,10 @@ jobs:
           adb shell wm dismiss-keyguard
           adb shell wm size 720x1280
           adb shell wm density 240
-          public_apk="$RUNNER_TEMP/ARETE-Research-0.2.4.apk"
+          public_apk="$RUNNER_TEMP/ARETE-Research-0.3.0.apk"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
-            -o "$public_apk" https://github.com/Chartedkey/ARETE/releases/download/research-test-v0.2.4/ARETE-Research-0.2.4.apk
-          printf '%s  %s\n' 5324b911a92a5fa2a20f2f75b5f6ce157f8de3023fe4038587bf128a1bd1b326 "$public_apk" | sha256sum --check
+            -o "$public_apk" https://github.com/Chartedkey/ARETE/releases/download/research-test-v0.3.0/ARETE-Research-0.3.0.apk
+          printf '%s  %s\n' d6b9563138ff19ec4dc5a6112907c7c5ab0126efced00941a79a64cc6fce0e81 "$public_apk" | sha256sum --check
           apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           "$apksigner" verify --print-certs "$public_apk" > "$RUNNER_TEMP/arete-public-cert.txt"
           grep -Fx 'Signer #1 certificate SHA-256 digest: ba1cbe653b8981f032c4cc1efe0cc1701274fb52c9599b592dad39e8f3a23eea' \
@@ -120,7 +120,7 @@ jobs:
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
-          grep -F 'OK (7 tests)' "$RUNNER_TEMP/arete-app-tests.log"
+          grep -F 'OK (8 tests)' "$RUNNER_TEMP/arete-app-tests.log"
           adb install -r update/build/outputs/apk/androidTest/debug/update-debug-androidTest.apk
           adb shell am instrument -w -e class io.github.chartedkey.arete.research.update.AndroidUpdateTest,io.github.chartedkey.arete.research.update.UpdateOfferTest \
             io.github.chartedkey.arete.research.update.test/androidx.test.runner.AndroidJUnitRunner |

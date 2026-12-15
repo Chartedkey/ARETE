@@ -92,12 +92,28 @@ data class HealthWindow(val resource: HealthResource, val first: LocalDate, val 
 }
 
 internal class HealthRequest(val path: String, val query: Map<String, String> = emptyMap(), val body: JSONObject? = null)
-internal class HealthResponse(val status: Int, val json: JSONObject? = null, val retryAt: Instant? = null)
+data class HealthHttpInfo(val status: Int? = null, val responseBytes: Int? = null, val declaredSize: Boolean = false)
+
+enum class HealthReason {
+    HTTP_STATUS, AUTH_REQUIRED, SCOPE_DENIED, NETWORK, BODY_READ, BODY_LIMIT, INVALID_UTF8, INVALID_JSON,
+    INVALID_PAGE, INVALID_RECORDS, INVALID_CURSOR, PAGINATION_LIMIT, STORAGE_REJECTED, STORAGE_FAILURE, UNEXPECTED, CANCELLED
+}
+
+internal class HealthResponse(val status: Int, val json: JSONObject? = null, val retryAt: Instant? = null,
+                              val http: HealthHttpInfo = HealthHttpInfo(status))
+
 internal fun interface HealthTransport {
     suspend fun send(request: HealthRequest, bearer: String): HealthResponse
 }
 
-class HealthFailure(val status: Int, val retryAt: Instant? = null) : IOException("Google Health request failed ($status)")
+class HealthFailure(
+    val status: Int,
+    val retryAt: Instant? = null,
+    val reason: HealthReason = HealthReason.HTTP_STATUS,
+    val http: HealthHttpInfo = HealthHttpInfo(),
+) : IOException("Google Health request failed ($status, $reason)")
+
+class HealthPageResponse(val json: JSONObject, val http: HealthHttpInfo)
 
 internal class HealthHttpsTransport : HealthTransport {
     override suspend fun send(request: HealthRequest, bearer: String): HealthResponse = runInterruptible(Dispatchers.IO) {
@@ -123,21 +139,43 @@ internal class HealthHttpsTransport : HealthTransport {
                 connection.outputStream.use { out -> out.write(bytes) }
             }
             val status = connection.responseCode
-            val result = if (status == 200) connection.inputStream.use { input ->
-                val data = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    if (data.size() + count > 4 * 1024 * 1024) throw HealthFailure(413)
-                    data.write(buffer, 0, count)
-                }
-                val text = data.toByteArray().decodeToString(throwOnInvalidSequence = true)
-                JSONObject(text.ifBlank { "{}" }.replace(bearer, "[redacted]"))
-            } else null
             val retry = connection.getHeaderField("Retry-After")?.let(::healthRetryAfter)
-            HealthResponse(status, result, retry)
+            if (status != 200) {
+                val size = connection.getHeaderField("Content-Length")?.toIntOrNull()?.takeIf { it >= 0 }
+                return@runInterruptible HealthResponse(status, retryAt = retry, http = HealthHttpInfo(status, size, declaredSize = size != null))
+            }
+
+            val data = ByteArrayOutputStream()
+            try {
+                connection.inputStream.use { input ->
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (data.size() + count > 4 * 1024 * 1024) {
+                            throw HealthFailure(413, reason = HealthReason.BODY_LIMIT, http = HealthHttpInfo(status, data.size() + count))
+                        }
+                        data.write(buffer, 0, count)
+                    }
+                }
+            } catch (failure: HealthFailure) {
+                throw failure
+            } catch (_: IOException) {
+                throw HealthFailure(503, reason = HealthReason.BODY_READ, http = HealthHttpInfo(status, data.size()))
+            }
+            val info = HealthHttpInfo(status, data.size())
+            val text = try {
+                data.toByteArray().decodeToString(throwOnInvalidSequence = true)
+            } catch (_: java.nio.charset.CharacterCodingException) {
+                throw HealthFailure(422, reason = HealthReason.INVALID_UTF8, http = info)
+            }
+            val result = try {
+                JSONObject(text.ifBlank { "{}" }.replace(bearer, "[redacted]"))
+            } catch (_: org.json.JSONException) {
+                throw HealthFailure(422, reason = HealthReason.INVALID_JSON, http = info)
+            }
+            HealthResponse(status, result, retry, info)
         } finally {
             connection.disconnect()
         }
@@ -161,45 +199,47 @@ class GoogleHealthApi internal constructor(
         return id
     }
 
-    suspend fun page(window: HealthWindow, cursor: String?): JSONObject = read(window.request(cursor), window.resource.scope)
+    suspend fun page(window: HealthWindow, cursor: String?): HealthPageResponse = read(window.request(cursor), window.resource.scope)
+        .let { HealthPageResponse(checked(it), it.http) }
 
     suspend fun pairedDevices(cursor: String?): JSONObject {
         require(cursor == null || cursor.length in 1..8192)
         val query = mapOf("pageSize" to "50") + cursor?.let { mapOf("pageToken" to it) }.orEmpty()
-        return read(HealthRequest("pairedDevices", query), HealthScope.SETTINGS)
+        return checked(read(HealthRequest("pairedDevices", query), HealthScope.SETTINGS))
     }
 
-    private suspend fun read(request: HealthRequest, scope: HealthScope): JSONObject {
+    private suspend fun read(request: HealthRequest, scope: HealthScope): HealthResponse {
         var refreshed = false
-        var grant = credentials.current() ?: throw HealthFailure(401)
+        var grant = credentials.current() ?: throw HealthFailure(401, reason = HealthReason.AUTH_REQUIRED)
         repeat(3) { attempt ->
-            if (!grant.diagnostic && scope !in grant.scopes) throw HealthFailure(403)
+            if (!grant.diagnostic && scope !in grant.scopes) throw HealthFailure(403, reason = HealthReason.SCOPE_DENIED)
+            var transportFailure: HealthFailure? = null
             val response = try {
                 transport.send(request, grant.bearer)
             } catch (failure: HealthFailure) {
-                throw failure
-            } catch (_: org.json.JSONException) {
-                throw HealthFailure(422)
-            } catch (_: java.nio.charset.CharacterCodingException) {
-                throw HealthFailure(422)
+                if (failure.status !in 500..599) throw failure
+                transportFailure = failure
+                HealthResponse(failure.status, retryAt = failure.retryAt, http = failure.http)
             } catch (_: IOException) {
-                HealthResponse(503)
+                transportFailure = HealthFailure(503, reason = HealthReason.NETWORK)
+                HealthResponse(503, http = HealthHttpInfo())
             }
             if (response.status == 401 && !refreshed && attempt < 2) {
                 refreshed = true
-                grant = credentials.refresh(grant) ?: throw HealthFailure(401)
+                grant = credentials.refresh(grant) ?: throw HealthFailure(401, reason = HealthReason.AUTH_REQUIRED, http = response.http)
             } else if (response.status in 500..599 && attempt < 2) {
                 val now = Instant.now()
                 val retryAt = response.retryAt
-                if (retryAt != null && retryAt > now.plusSeconds(8)) throw HealthFailure(response.status, retryAt)
+                if (retryAt != null && retryAt > now.plusSeconds(8)) throw HealthFailure(response.status, retryAt, http = response.http)
                 val delayMillis = retryAt?.takeIf { it > now }?.let { java.time.Duration.between(now, it).toMillis() } ?: 0L
                 pause(maxOf(350L shl attempt, delayMillis))
-            } else return checked(response)
+            } else return response.also { transportFailure?.let { throw it } }
         }
-        throw HealthFailure(503)
+        throw HealthFailure(503, reason = HealthReason.NETWORK)
     }
 
     private fun checked(response: HealthResponse): JSONObject =
         response.json?.takeIf { response.status == 200 && !it.has("error") }
-            ?: throw HealthFailure(if (response.status == 200) 422 else response.status, response.retryAt)
+            ?: throw HealthFailure(if (response.status == 200) 422 else response.status, response.retryAt,
+                if (response.status == 200) HealthReason.INVALID_PAGE else HealthReason.HTTP_STATUS, response.http)
 }

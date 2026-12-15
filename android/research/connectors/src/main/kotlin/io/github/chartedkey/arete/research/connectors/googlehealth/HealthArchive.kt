@@ -29,9 +29,10 @@ internal fun healthHash(value: String): String {
     }
 }
 
-internal fun archiveObject(type: String, input: JSONObject, namespace: String): JSONObject {
+internal fun archiveObject(type: String, input: JSONObject, namespace: String, invalidField: () -> Unit = {}): JSONObject {
     fun clean(value: Any?, rule: Any): Any? {
-        return when (rule) {
+        if (value == null || value == JSONObject.NULL) return null
+        val cleaned = when (rule) {
             is JSONArray -> (value as? JSONArray)?.let { array -> JSONArray().apply {
                 for (i in 0 until array.length()) clean(array.opt(i), rule.get(0))?.let(::put)
             } }
@@ -40,7 +41,7 @@ internal fun archiveObject(type: String, input: JSONObject, namespace: String): 
                 (0 until allowed.length()).any { allowed.optString(it) == tag }
             }
             is String -> when {
-                rule.startsWith("@") -> (value as? JSONObject)?.let { archiveObject(rule.drop(1), it, namespace) }
+                rule.startsWith("@") -> (value as? JSONObject)?.let { archiveObject(rule.drop(1), it, namespace, invalidField) }
                 rule == "opaque" -> (value as? String)?.takeIf(resourceName::matches)?.let { healthHash("$namespace/$it") }
                 rule == "number" || rule == "integer" -> when (value) {
                     is Number -> value.takeIf { it.toDouble().isFinite() }
@@ -57,6 +58,9 @@ internal fun archiveObject(type: String, input: JSONObject, namespace: String): 
             }
             else -> null
         }
+        // Untrusted free text and identifiers may be removed by policy, independently of record validity.
+        if (cleaned == null && rule !in setOf("opaque", "app", "device")) invalidField()
+        return cleaned
     }
     val shape = schemas.getJSONObject(type)
     return JSONObject().apply {
@@ -74,7 +78,12 @@ internal fun JSONObject.number(key: String): Double? = when (val value = opt(key
 internal fun JSONObject.objects(key: String): List<JSONObject> = optJSONArray(key)?.let { array ->
     (0 until array.length()).mapNotNull(array::optJSONObject)
 }.orEmpty()
-internal fun JSONObject.instant(key: String) = text(key)?.let { runCatching { Instant.parse(it) }.getOrNull() }
+private val firstHealthInstant = Instant.parse("0001-01-01T00:00:00Z")
+private val lastHealthInstant = Instant.parse("9999-12-31T23:59:59.999999999Z")
+
+internal fun JSONObject.instant(key: String) = text(key)?.let {
+    runCatching { Instant.parse(it) }.getOrNull()?.takeIf { value -> value in firstHealthInstant..lastHealthInstant }
+}
 
 data class HealthDeviceDiagnostic(
     val version: String?,

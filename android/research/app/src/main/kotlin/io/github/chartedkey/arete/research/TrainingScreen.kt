@@ -341,7 +341,10 @@ private fun GoogleTrainingRelated(key: TrainingKey, document: TrainingDocument, 
                     val value = entry.measurement
                     val origin = value.provenance.attribution
                     val amount = value.value ?: value.samples.singleOrNull()?.value
-                    Text("${utcTime(value.interval.start)} UTC · ${formatMeasurement(amount, value.unit)}")
+                    val display = if (amount != null && value.metricId.value == "google-health.distance.millimeters") {
+                        trainingValue(TrainingValue("distance", amount, value.unit.value, TrainingMethod.RECORDED))
+                    } else formatMeasurement(amount, value.unit)
+                    Text("${utcTime(value.interval.start)} UTC · $display")
                     Text(listOfNotNull(origin?.platform, origin?.model, origin?.recordingMethod).joinToString(" · ")
                         .ifEmpty { "Происхождение неизвестно" }, style = MaterialTheme.typography.bodySmall)
                 }
@@ -463,6 +466,15 @@ private fun TrainingValueText(value: TrainingValue) {
 }
 
 internal fun trainingValue(value: TrainingValue, locale: Locale = Locale.getDefault()): String {
+    if (value.metric == "distance" && value.unit == "m") {
+        val number = NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = 3 }
+        return "${number.format(value.value / 1000.0)} км"
+    }
+    if (value.unit == "s/km") {
+        if (value.value < 0 || value.value >= Long.MAX_VALUE.toDouble()) return "—"
+        val seconds = value.value.roundToLong()
+        return "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')} мин:сек/км"
+    }
     if (value.unit == "s") {
         val seconds = value.value.roundToLong()
         return "${seconds / 3600} ч ${seconds / 60 % 60} мин ${seconds % 60} с"
@@ -522,12 +534,15 @@ internal fun fitDiagnosticText(value: FitDownloadDiagnostic): String {
     }
 }
 
-private fun trainingMetric(id: String): String = metricLabels[id] ?: id
+internal fun trainingMetric(id: String): String = metricLabels[id] ?: id
 private val metricLabels = mapOf(
     "duration" to "Длительность", "elapsed_time" to "Общее время", "moving_time" to "Время движения",
     "distance" to "Дистанция", "heart_rate" to "Пульс", "heart_rate_avg" to "Средний пульс",
     "heart_rate_max" to "Максимальный пульс", "energy" to "Калории", "speed" to "Скорость",
     "speed_avg" to "Средняя скорость", "speed_max" to "Максимальная скорость",
+    "pace_avg" to "Средний темп", "steps" to "Шаги", "active_zone_minutes" to "Минуты активных зон",
+    "google_zone_light" to "Лёгкая зона", "google_zone_moderate" to "Умеренная зона",
+    "google_zone_vigorous" to "Интенсивная зона", "google_zone_peak" to "Пиковая зона",
     "cadence" to "Каденс", "cadence_fraction" to "Дробная часть каденса", "power" to "Мощность",
     "power_avg" to "Средняя мощность", "power_max" to "Максимальная мощность", "altitude" to "Высота",
     "ascent" to "Набор высоты", "descent" to "Сброс высоты", "latitude" to "Широта", "longitude" to "Долгота",

@@ -151,5 +151,93 @@ class GoogleHealthTest {
         assertEquals(until.plusSeconds(60), healthRetryAfter("60", until))
     }
 
+    @Test fun activeMinutesUsesRegisteredMetricsAndSkipsBrokenRecordsWithoutLosingTheirPage() {
+        val raw = JSONObject("""
+          {"nextPageToken":"continue","dataPoints":[
+            {"activeMinutes":{"interval":{"startTime":"2025-03-05T09:00:00Z","endTime":"2025-03-05T09:01:00Z"},
+              "activeMinutesByActivityLevel":[{"activityLevel":"LIGHT","activeMinutes":"3"},
+                {"activityLevel":"MODERATE","activeMinutes":"4"},{"activityLevel":"VIGOROUS","activeMinutes":"5"},
+                {"activityLevel":"FUTURE_LEVEL","activeMinutes":"6"}]}},
+            {"activeMinutes":{"interval":{"startTime":"2025-03-05T09:10:00Z","endTime":"2025-03-05T09:09:00Z"}}},
+            false
+          ]}
+        """)
+        val page = adapter.normalize(window(HealthResource.ACTIVE_MINUTES), raw, "fixture")
+        assertEquals(3, page.count)
+        assertEquals(2, page.malformed)
+        assertEquals(1, page.partialRecords)
+        assertEquals("continue", page.nextToken)
+        assertEquals(listOf(3.0, 4.0, 5.0), page.page.measurements.map { it.samples.single().value })
+        assertEquals(listOf("LIGHTLY_ACTIVE", "MODERATELY_ACTIVE", "VERY_ACTIVE"),
+            page.page.measurements.map { it.metricId.value.substringAfterLast('.') })
+        assertTrue(page.page.measurements.all { measurement -> adapter.descriptor.metrics.any { it.id == measurement.metricId } })
+        assertTrue(page.page.originals.single().bytes.decodeToString().contains("\"LIGHT\""))
+    }
+
+    @Test fun badFieldsAndAnOverflowingPaceDoNotAbortValidTrainingOrExposeAsComplete() {
+        val raw = JSONObject("""
+          {"dataPoints":[
+            {"exercise":{"exerciseType":"TREADMILL","interval":{"startTime":"2025-03-05T09:00:00Z","endTime":"2025-03-05T09:01:00Z"},
+              "metricsSummary":{"averagePaceSecondsPerMeter":1e308,"steps":"125","distanceMillimeters":"unexpected"},
+              "exerciseEvents":[{"exerciseEventType":"PAUSE","eventTime":"bad"}]}},
+            {"exercise":{"exerciseType":"RUNNING","interval":{"startTime":"2025-03-05T10:00:00Z","endTime":"2025-03-05T10:01:00Z"},
+              "metricsSummary":{"averagePaceSecondsPerMeter":0.32}}}
+          ]}
+        """)
+        val page = adapter.normalize(window(HealthResource.EXERCISE), raw, "fixture")
+        assertEquals(2, page.count)
+        assertEquals(0, page.malformed)
+        assertEquals(1, page.partialRecords)
+        assertEquals(2, page.exercises.size)
+        assertFalse(page.exercises.first().data.values.any { it.metric == "pace_avg" })
+        assertEquals(125.0, page.exercises.first().data.values.single { it.metric == "steps" }.value, 0.0)
+        assertEquals(320.0, page.exercises.last().data.values.single { it.metric == "pace_avg" }.value, 0.0)
+    }
+
+    @Test fun validDateDoesNotMakeAnUnrepresentableSampleTimestampWritable() {
+        val raw = JSONObject("""
+          {"dataPoints":[
+            {"heartRate":{"sampleTime":{"physicalTime":"+999999999-01-01T00:00:00Z",
+              "civilTime":{"date":{"year":2025,"month":3,"day":5}}},"beatsPerMinute":"100"}},
+            {"heartRate":{"sampleTime":{"physicalTime":"2025-03-05T09:00:00Z"},"beatsPerMinute":"91"}}
+          ]}
+        """)
+        val page = adapter.normalize(window(HealthResource.HEART), raw, "fixture")
+        assertEquals(2, page.count)
+        assertEquals(1, page.malformed)
+        assertEquals(91.0, checkNotNull(page.page.measurements.single().samples.single().value), 0.0)
+    }
+
+    @Test fun malformedCursorDoesNotDiscardValidRecordsOnItsPage() {
+        val raw = JSONObject("""
+          {"nextPageToken":{"unknown":"value"},"dataPoints":[
+            {"heartRate":{"sampleTime":{"physicalTime":"2025-03-05T09:00:00Z"},"beatsPerMinute":"91"}}
+          ]}
+        """)
+        val page = adapter.normalize(window(HealthResource.HEART), raw, "fixture")
+        assertTrue(page.invalidCursor)
+        assertNull(page.nextToken)
+        assertEquals(1, page.page.measurements.size)
+        assertFalse(page.page.originals.single().bytes.decodeToString().contains("nextPageToken"))
+    }
+
+    @Test fun pageMetadataSeparatesHttpStatusFromTheParsingError() = runBlocking {
+        val grant = HealthGrant("synthetic-token", setOf(HealthScope.METRICS))
+        val credentials = object : HealthCredentials {
+            override fun current() = grant
+            override suspend fun refresh(rejected: HealthGrant) = null
+        }
+        val http = HealthHttpInfo(200, 156)
+        val api = GoogleHealthApi(credentials, HealthTransport { _, _ ->
+            throw HealthFailure(422, reason = HealthReason.INVALID_JSON, http = http)
+        }, {})
+        val failure = runCatching { api.page(window(HealthResource.HEART), null) }.exceptionOrNull() as HealthFailure
+        assertEquals(422, failure.status)
+        assertEquals(200, failure.http.status)
+        assertEquals(156, failure.http.responseBytes)
+        assertEquals(HealthReason.INVALID_JSON, failure.reason)
+        assertFalse(failure.toString().contains(grant.bearer))
+    }
+
     private fun window(resource: HealthResource) = HealthWindow(resource, date, date.plusDays(1))
 }
