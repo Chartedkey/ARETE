@@ -17,7 +17,7 @@ private val headerName = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 /** Accept a single validated browser response within the original PKCE lifetime. */
 internal class CorosLoopback(private val now: () -> Long) {
-    private val redirect = URI(CALLBACK)
+    private val loopback = URI(LOOPBACK)
     private val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
 
     suspend fun receive(pending: Pending, openBrowser: suspend () -> Unit): String {
@@ -28,7 +28,7 @@ internal class CorosLoopback(private val now: () -> Long) {
                 ServerSocketChannel.open().use { listener ->
                     listener.configureBlocking(false)
                     listener.socket().reuseAddress = true
-                    listener.socket().bind(InetSocketAddress(address, redirect.port), MAX_INVALID_CONNECTIONS)
+                    listener.socket().bind(InetSocketAddress(address, loopback.port), MAX_INVALID_CONNECTIONS)
                     openBrowser()
                     repeat(MAX_INVALID_CONNECTIONS) {
                         var peer = listener.accept()
@@ -56,7 +56,7 @@ internal class CorosLoopback(private val now: () -> Long) {
             expect(socket.socket().inetAddress == address, CorosProblem.CALLBACK)
             val target = withTimeoutOrNull(READ_TIMEOUT_MS) { request(socket) }
                 ?: throw CorosFailure(CorosProblem.CALLBACK)
-            val url = "http://${redirect.rawAuthority}$target"
+            val url = "$LOOPBACK$target"
             val time = now()
             expect(time < pending.expires, CorosProblem.CALLBACK_TIMEOUT)
             pending.code(url, time)
@@ -99,14 +99,14 @@ internal class CorosLoopback(private val now: () -> Long) {
         val lines = headers.split("\r\n")
         val parts = lines.first().split(' ')
         expect(parts.size == 3 && parts.first() == "GET" && parts.last() == "HTTP/1.1" &&
-            parts[1].substringBefore('?') == redirect.rawPath, CorosProblem.CALLBACK)
+            parts[1].startsWith("/"), CorosProblem.CALLBACK)
         var hostSeen = false
         for (line in lines.drop(1)) {
             val name = line.substringBefore(':')
             expect(':' in line && headerName.matches(name) && '\r' !in line && '\n' !in line, CorosProblem.CALLBACK)
             when (name.lowercase()) {
                 "host" -> {
-                    expect(!hostSeen && line.substringAfter(':').trim() == redirect.rawAuthority, CorosProblem.CALLBACK)
+                    expect(!hostSeen && line.substringAfter(':').trim() == loopback.rawAuthority, CorosProblem.CALLBACK)
                     hostSeen = true
                 }
                 "transfer-encoding" -> throw CorosFailure(CorosProblem.CALLBACK)

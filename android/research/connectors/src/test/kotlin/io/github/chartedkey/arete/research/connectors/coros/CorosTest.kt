@@ -13,6 +13,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CorosTest {
+    private val euCallback = "http://127.0.0.1:43123/callback/eu"
     private val eu = "https://mcpeu.coros.com"
     private val us = "https://mcpus.coros.com"
     private val device = """{"name":"queryDevices","inputSchema":{"type":"object","properties":{}}}"""
@@ -317,15 +318,15 @@ class CorosTest {
     @Test fun exactResourceInBothTokenGrantsAndLoopbackInRegistration() = runBlocking {
         val flow = start()
         val registration = json(requests.single { it.url == "$eu/register" }.body!!)
-        assertEquals(listOf(CALLBACK), registration.getJSONArray("redirect_uris").strings())
+        assertEquals(listOf(euCallback), registration.getJSONArray("redirect_uris").strings())
         assertFalse(registration.has("client_secret"))
-        client().finish("$CALLBACK?state=${flow.state}&iss=$eu&code=ok")
+        client().finish("$euCallback?state=${flow.state}&iss=$eu&code=ok")
         now += 121
         client().restore()
         assertTrue(requests.any { !it.probe && it.url == "$eu/.well-known/oauth-protected-resource/mcp" })
         val forms = requests.filter { it.url == "$eu/token" }.map { it.body!! }
         assertEquals(listOf("authorization_code", "refresh_token"), forms.map { field(it, "grant_type") })
-        assertEquals(CALLBACK, field(forms.first(), "redirect_uri"))
+        assertEquals(euCallback, field(forms.first(), "redirect_uri"))
         for (form in forms) {
             assertEquals("$eu/mcp", field(form, "resource"))
             assertFalse(form.contains("client_secret"))
@@ -430,7 +431,7 @@ class CorosTest {
                 val body = json(req.body!!)
                 assertEquals("POST", req.method)
                 assertEquals("none", body.string("token_endpoint_auth_method"))
-                assertEquals(listOf(CALLBACK), body.getJSONArray("redirect_uris").strings())
+                assertEquals(listOf(euCallback), body.getJSONArray("redirect_uris").strings())
                 assertEquals(listOf("authorization_code", "refresh_token"), body.getJSONArray("grant_types").strings())
                 assertFalse(body.has("client_secret"))
                 Reply(201, """{"client_id":"public-test"}""")
@@ -444,7 +445,7 @@ class CorosTest {
         val foreign = "https://not-coros.invalid"
         server.put("registration_endpoint", "$foreign/register")
         fails(CorosProblem.METADATA) { CorosClient(store, transport, { now }).start(true) }
-        val untrusted = Metadata(foreign, "$foreign/login", "$foreign/token", null, null, false, "$foreign/mcp")
+        val untrusted = Metadata(foreign, "$foreign/login", "$foreign/token", null, null, false, "$foreign/mcp", ResponseIssuerSupport.ABSENT)
         fails(CorosProblem.METADATA) { OAuth(transport, { now }).start(untrusted, null) }
         assertEquals(1, posts)
     }
@@ -453,7 +454,7 @@ class CorosTest {
         val instance = client()
         suspend fun authorize() {
             val pending = start()
-            instance.finish("$CALLBACK?iss=$eu&state=${pending.state}&code=private-fixture")
+            instance.finish("$euCallback?iss=$eu&state=${pending.state}&code=private-fixture")
         }
         server.remove("userinfo_endpoint")
         fails(CorosProblem.IDENTITY_UNCONFIRMED) { authorize() }
@@ -467,7 +468,7 @@ class CorosTest {
         subject = "synthetic-subject"
         authorize()
         assertEquals(CorosIdentityStatus(false, true, CorosSubjectSource.USER_INFO), instance.identityStatus)
-        for (marker in listOf(subject, eu, "access-0", "renew-0", "private-fixture", CALLBACK)) {
+        for (marker in listOf(subject, eu, "access-0", "renew-0", "private-fixture", euCallback)) {
             assertFalse(instance.identityStatus.toString().contains(marker))
         }
     }
@@ -490,16 +491,16 @@ class CorosTest {
         lateinit var socket: Socket
         val result = client().authorize(true) { url ->
             val params = url.substringAfter('?')
-            assertEquals(CALLBACK, field(params, "redirect_uri"))
+            assertEquals(euCallback, field(params, "redirect_uri"))
             assertEquals("$eu/mcp", field(params, "resource"))
-            socket = send("/callback?state=${field(params, "state")}&iss=$eu&code=synthetic-private-code")
+            socket = send("/callback/eu?state=${field(params, "state")}&iss=$eu&code=synthetic-private-code")
         }
         val response = socket.use { it.getInputStream().bufferedReader().readText() }
         assertTrue(response.startsWith("HTTP/1.1 200"))
         assertFalse(response.contains("synthetic-private-code"))
         assertEquals(eu, result.issuer)
         assertNull(store.flow)
-        assertTrue(runCatching { send("/callback?code=again").close() }.isFailure)
+        assertTrue(runCatching { send("/callback/eu?code=again").close() }.isFailure)
         assertEquals(1, requests.count { it.url == "$eu/token" })
         assertReleased()
     }
@@ -532,13 +533,13 @@ class CorosTest {
         val text = it.getInputStream().bufferedReader().readText()
         assertTrue(text.startsWith("HTTP/1.1 $status "))
         assertTrue("Cache-Control: no-store" in text)
-        for (secret in listOf(state, "synthetic-private-code", eu, "/callback?")) {
+        for (secret in listOf(state, "synthetic-private-code", eu, "/callback/eu?")) {
             assertFalse(secret in text)
         }
         text
     }
 
-    private fun validTarget(state: String) = "/callback?state=$state&iss=$eu&code=synthetic-private-code"
+    private fun validTarget(state: String) = "/callback/eu?state=$state&iss=$eu&code=synthetic-private-code"
 
     private fun retryAfter(invalid: (String) -> Socket) = runBlocking {
         exerciseListener { state ->
@@ -549,18 +550,22 @@ class CorosTest {
     }
 
     @Test fun wrongHostThenValidCallback() = retryAfter { send(validTarget(it), "other.invalid") }
-    @Test fun wrongPathThenValidCallback() = retryAfter { send(validTarget(it).replace("/callback?", "/callback/?")) }
+    @Test fun wrongPathThenValidCallback() = retryAfter { send(validTarget(it).replace("/callback/eu?", "/callback/eu/?")) }
     @Test fun wrongStateThenValidCallback() = retryAfter { send(validTarget("wrong")) }
     @Test fun wrongIssuerThenValidCallback() = retryAfter { send(validTarget(it).replace(eu, us)) }
-    @Test fun missingIssuerThenValidCallback() = retryAfter { send(validTarget(it).replace("&iss=$eu", "")) }
+    @Test fun advertisedIssuerIsRequiredThenValidCallback() {
+        server.put("authorization_response_iss_parameter_supported", true)
+        retryAfter { send(validTarget(it).replace("&iss=$eu", "")) }
+    }
     @Test fun wrongMethodThenValidCallback() = retryAfter { send(validTarget(it), method = "POST") }
     @Test fun malformedHttpThenValidCallback() = retryAfter {
         raw("GET ${validTarget(it)} HTTP/1.1\r\nHost: 127.0.0.1:43123\r\nnot-a-header\r\n\r\n")
     }
 
     @Test fun invalidErrorResponsesDoNotCancelAuthorization() = runBlocking {
+        server.put("authorization_response_iss_parameter_supported", true)
         exerciseListener { state ->
-            val denied = "/callback?state=$state&iss=$eu&error=access_denied"
+            val denied = "/callback/eu?state=$state&iss=$eu&error=access_denied"
             for (invalid in listOf(denied.replace(state, "wrong"), denied.replace(eu, us),
                 denied.replace("&iss=$eu", ""), "$denied&code=synthetic-private-code",
                 "$denied&state=$state", denied.replace("access_denied", "unknown"))) {
@@ -575,8 +580,8 @@ class CorosTest {
         val previous = store.row
         requests.clear()
         exerciseListener(CorosProblem.CONSENT_DENIED) { state ->
-            send("/callback?state=wrong&iss=$eu&error=access_denied").response(400, state)
-            val text = send("/callback?state=$state&iss=$eu&error=access_denied").response(200, state)
+            send("/callback/eu?state=wrong&iss=$eu&error=access_denied").response(400, state)
+            val text = send("/callback/eu?state=$state&iss=$eu&error=access_denied").response(200, state)
             assertTrue(text.contains("отменена"))
         }
         assertTrue(previous == store.row)
@@ -597,14 +602,14 @@ class CorosTest {
 
     @Test fun interruptedConnectionThenValidCallback() = runBlocking {
         exerciseListener { state ->
-            raw("GET /callback HTTP/1.1\r\n").close()
+            raw("GET /callback/eu HTTP/1.1\r\n").close()
             send(validTarget(state)).response(200, state)
         }
     }
 
     @Test fun slowConnectionTimesOutThenValidCallback() = runBlocking {
         exerciseListener { state ->
-            raw("GET /callback HTTP/1.1\r\n").apply { soTimeout = 5_000 }.response(400, state)
+            raw("GET /callback/eu HTTP/1.1\r\n").apply { soTimeout = 5_000 }.response(400, state)
             send(validTarget(state)).response(200, state)
         }
     }
@@ -624,7 +629,7 @@ class CorosTest {
         val task = launch { client().authorize(true) { opened.complete(Unit) } }
         withTimeout(5000) { opened.await() }
         send("/wrong").response(400, "wrong-state")
-        raw("GET /callback HTTP/1.1\r\n").use { socket ->
+        raw("GET /callback/eu HTTP/1.1\r\n").use { socket ->
             delay(100)
             task.cancelAndJoin()
             assertEquals(-1, socket.getInputStream().read())
@@ -646,13 +651,13 @@ class CorosTest {
         val invalid = send("/wrong")
         testScheduler.advanceTimeBy(1_000)
         invalid.response(400, "private-state")
-        raw("GET /callback HTTP/1.1\r\n").use { peer ->
+        raw("GET /callback/eu HTTP/1.1\r\n").use { peer ->
             listener.await()
             assertEquals(600_000L, testScheduler.currentTime)
             assertEquals(-1, peer.getInputStream().read())
         }
         assertReleased()
-        fails(CorosProblem.CALLBACK) { pending.code("$CALLBACK?state=state&iss=$eu&code=ok", pending.expires) }
+        fails(CorosProblem.CALLBACK) { pending.code("$euCallback?state=state&iss=$eu&code=ok", pending.expires) }
     }
 
     private fun idToken(claims: JSONObject): String {
@@ -803,7 +808,7 @@ class CorosTest {
         assertEquals(1, refreshes)
     }
 
-    @Test fun issuerAdvertisementDoesNotRelaxStrictCallbackAndDoesNotExposeSecrets() = runBlocking {
+    @Test fun issuerAdvertisementControlsMissingIssAndDoesNotExposeSecrets() = runBlocking {
         val field = "authorization_response_iss_parameter_supported"
         for ((flag, expected) in listOf(null to ResponseIssuerSupport.ABSENT, false to ResponseIssuerSupport.DISABLED,
             true to ResponseIssuerSupport.SUPPORTED)) {
@@ -812,14 +817,110 @@ class CorosTest {
             instance.start(true)
             assertEquals(expected, instance.responseIssuerSupport)
             val pending = Pending.read(json(store.flow!!))
-            val callback = "$CALLBACK?state=${pending.state}&code=synthetic-private"
-            fails(CorosProblem.CALLBACK) { instance.finish(callback) }
-            instance.finish("$callback&iss=$eu")
+            val callback = "$euCallback?state=${pending.state}&code=synthetic-private"
+            fails(CorosProblem.CALLBACK) { instance.finish("$callback&iss=$us") }
+            if (flag == true) {
+                fails(CorosProblem.CALLBACK) { client().finish(callback) }
+                instance.finish("$callback&iss=$eu")
+            } else {
+                instance.finish(callback)
+            }
             val diagnostics = "${instance.identityStatus} ${instance.responseIssuerSupport}"
             for (secret in listOf(eu, subject, pending.nonce, pending.verifier, pending.state, "access-0",
                 "renew-0", "synthetic-private")) assertFalse(secret in diagnostics)
         }
         server.put(field, "false")
         fails(CorosProblem.METADATA) { start() }
+    }
+
+    @Test fun missingIssOnRegionalLoopbackOnlyAcceptsExactPendingRequest() = runBlocking {
+        exerciseListener { state ->
+            val params = "?code=synthetic-private-code&state=$state"
+            for (path in listOf("/callback", "/callback/us", "/callback/global", "/callback/%65u")) {
+                send(path + params).response(400, state)
+            }
+            send("/callback/eu$params&iss=").response(400, state)
+            send("/callback/eu$params&iss=$us").response(400, state)
+            send("/callback/eu?code=synthetic-private-code&state=wrong").response(400, state)
+            send("/callback/eu$params").response(200, state)
+        }
+        val body = requests.single { it.url == "$eu/token" }.body!!
+        assertEquals(euCallback, field(body, "redirect_uri"))
+        assertEquals("$eu/mcp", field(body, "resource"))
+        assertEquals(AccountRef("$eu/$subject"), store.selected)
+    }
+
+    @Test fun denialWithoutIssIsBoundToStateAndRegion() = runBlocking {
+        exerciseListener(CorosProblem.CONSENT_DENIED) { state ->
+            send("/callback/us?error=access_denied&state=$state").response(400, state)
+            send("/callback/eu?error=access_denied&state=wrong").response(400, state)
+            send("/callback/eu?error=access_denied&state=$state").response(200, state)
+        }
+    }
+
+    @Test fun eachIssuerRegistersOneDistinctRedirectAndRejectsAllOthers() = runBlocking {
+        val regions = mapOf(GATEWAY to "global", eu to "eu", us to "us", "https://mcpcn.coros.com" to "cn")
+        for ((issuer, region) in regions) {
+            val expected = "http://127.0.0.1:43123/callback/$region"
+            val transport = CorosTransport { request ->
+                assertEquals("$issuer/register", request.url)
+                val uris = json(request.body!!).getJSONArray("redirect_uris")
+                assertEquals(listOf(expected), uris.strings())
+                Reply(201, JSONObject().put("client_id", "fixture").put("redirect_uris", uris).toString())
+            }
+            val meta = Metadata(issuer, "$issuer/login", "$issuer/token", "$issuer/register",
+                null, false, "$issuer/mcp", ResponseIssuerSupport.ABSENT)
+            val (pending, url) = OAuth(transport, { now }).start(meta, null)
+            assertEquals(expected, field(url.substringAfter('?'), "redirect_uri"))
+            val restored = Pending.read(json(pending.json().toString()))
+            for (other in regions.values) {
+                val callback = "$LOOPBACK/callback/$other?code=test&state=${pending.state}"
+                if (region == other) assertEquals("test", restored.code(callback, now))
+                else fails(CorosProblem.CALLBACK) { restored.code(callback, now) }
+            }
+        }
+    }
+
+    @Test fun ambiguousRegistrationAndSharedCimdCannotEnableIssuerOmission() = runBlocking {
+        for (uris in listOf("null", "1", "[]", """["$LOOPBACK/callback/us"]""",
+            """["$euCallback","$LOOPBACK/callback/us"]""")) {
+            val bad = CorosTransport { req ->
+                if (req.url == "$eu/register") Reply(201, """{"client_id":"test","redirect_uris":$uris}""")
+                else http.send(req)
+            }
+            fails(CorosProblem.REGISTRATION) { CorosClient(store, bad, { now }).start(true) }
+            assertNull(store.flow)
+        }
+        server.put("client_id_metadata_document_supported", true)
+        val cimd = CorosClient(store, http, { now }, "https://fixture.invalid/doc.json")
+        val params = cimd.start(true).substringAfter('?')
+        assertEquals(euCallback, field(params, "redirect_uri"))
+        val callback = "$euCallback?state=${field(params, "state")}&code=test"
+        fails(CorosProblem.CALLBACK) { cimd.finish(callback) }
+        assertEquals(eu, cimd.finish("$callback&iss=$eu").issuer)
+    }
+
+    @Test fun upgradeKeepsOldGrantUntilRegionalReauthorizationSucceeds() = runBlocking {
+        val previous = connect()
+        val grant = json(store.row!!)
+        grant.getJSONObject("client").apply {
+            put("redirect", "$LOOPBACK/callback")
+            remove("regionalDcr")
+        }
+        store.row = grant.toString()
+        requests.clear()
+        now += 121
+        assertEquals(previous.id, client().restore()!!.id)
+        assertFalse(requests.any { it.url == "$eu/register" })
+        val refreshed = store.row
+        val flow = start()
+        assertEquals(1, requests.count { it.url == "$eu/register" })
+        val params = "?state=${flow.state}&code=test"
+        fails(CorosProblem.CALLBACK) { client().finish("$LOOPBACK/callback$params&iss=$eu") }
+        assertEquals(refreshed, store.row)
+        assertEquals(previous.id, client().finish("$euCallback$params").id)
+        fails(CorosProblem.CALLBACK) { client().finish("$euCallback$params") }
+        start()
+        assertEquals(1, requests.count { it.url == "$eu/register" })
     }
 }

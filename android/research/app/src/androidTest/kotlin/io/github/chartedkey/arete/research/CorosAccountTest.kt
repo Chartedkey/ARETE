@@ -3,6 +3,7 @@ package io.github.chartedkey.arete.research
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.chartedkey.arete.research.connectors.coros.*
 import io.github.chartedkey.arete.research.core.*
+import io.github.chartedkey.arete.research.data.RoomResearchRepository
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -10,7 +11,9 @@ import org.junit.Test
 
 class CorosAccountTest {
     private val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as ResearchApplication
-    private val repo = app.repository
+    private val phase = InstrumentationRegistry.getArguments().getString("account_reboot")
+    // The seed can run against a published APK. Kotlin internal getters differ by build variant.
+    private val repo = if (phase == "seed") RoomResearchRepository.open(app) else app.repository
     private val issuer = "https://mcpeu.coros.com"
     private val subject = "synthetic-coros-subject"
     private val grant = """{"access":"synthetic-access","refresh":"synthetic-refresh","subject":"$subject","issuer":"$issuer","nonce":"synthetic-coros-nonce","confirm":true}"""
@@ -63,7 +66,6 @@ class CorosAccountTest {
 
     @Test fun encryptedBindingSurvivesRestart() = runBlocking {
         withTimeout(60_000) {
-            val phase = InstrumentationRegistry.getArguments().getString("account_reboot")
             if (phase != "verify") seed()
             if (phase != "seed") verify()
         }

@@ -128,13 +128,14 @@ internal class Discovery(private val http: CorosTransport) {
         if (issuer != start) return discover(issuer)
         metadata(resource == "$issuer/mcp" && issuer in servers)
 
-        // RFC 9207 §3. Report the advertisement independently of strict callback validation.
-        responseIssuerSupport = when (server.opt("authorization_response_iss_parameter_supported")) {
+        // RFC 9207 §3. Pin the advertised requirement for this authorization.
+        val support = when (server.opt("authorization_response_iss_parameter_supported")) {
             true -> ResponseIssuerSupport.SUPPORTED
             false -> ResponseIssuerSupport.DISABLED
             null -> ResponseIssuerSupport.ABSENT
             else -> invalid()
         }
+        responseIssuerSupport = support
         fun supports(field: String, value: String) {
             val values = server.optJSONArray(field) ?: invalid()
             metadata(value in values.strings())
@@ -150,6 +151,6 @@ internal class Discovery(private val http: CorosTransport) {
         fun optional(field: String) = if (server.has(field)) endpoint(issuer, server.string(field)) else null
         return Metadata(issuer, endpoint(issuer, server.string("authorization_endpoint")),
             endpoint(issuer, server.string("token_endpoint")), optional("registration_endpoint"),
-            optional("userinfo_endpoint"), server.optBoolean("client_id_metadata_document_supported"), resource)
+            optional("userinfo_endpoint"), server.optBoolean("client_id_metadata_document_supported"), resource, support)
     }
 }
