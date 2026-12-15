@@ -1,0 +1,142 @@
+package io.github.chartedkey.arete.research
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import io.github.chartedkey.arete.research.connectors.coros.*
+import io.github.chartedkey.arete.research.core.ConnectionState
+import kotlinx.coroutines.*
+
+internal class CorosController(
+    private val app: ResearchApplication, private val scope: CoroutineScope, private val refresh: suspend () -> Unit,
+) {
+    private var job: Job? = null
+    var busy by mutableStateOf(false)
+        private set
+    var linked by mutableStateOf(false)
+        private set
+    var message by mutableStateOf<String?>(null)
+        private set
+    var models by mutableStateOf<List<String?>?>(null)
+        private set
+    var tools by mutableStateOf(emptySet<String>())
+        private set
+
+    private suspend fun snapshot() {
+        val selected = app.repository.connections().singleOrNull {
+            it.provider == COROS && it.state != ConnectionState.DISCONNECTED
+        }
+        linked = selected != null
+        models = null
+        if (selected != null) models = app.corosStore.models(selected.id)
+    }
+
+    private fun operation(action: suspend () -> String?) {
+        val previous = job
+        val wasLinked = linked
+        busy = true
+        job = scope.launch {
+            try {
+                previous?.join()
+                busy = true
+                message = action()
+            } catch (cancelled: CancellationException) {
+                message = "Запрос COROS остановлен."
+                throw cancelled
+            } catch (failure: CorosFailure) {
+                message = when (failure.problem) {
+                    CorosProblem.NETWORK -> "Нет связи с COROS. Повторите проверку позже."
+                    CorosProblem.METADATA -> "Не удалось проверить параметры OAuth и регион COROS."
+                    CorosProblem.REGISTRATION -> "COROS не подтвердил регистрацию публичного клиента."
+                    CorosProblem.CALLBACK -> "Ответ авторизации недействителен или устарел."
+                    CorosProblem.CONSENT_DENIED -> "Авторизация COROS отменена."
+                    CorosProblem.AUTH_REQUIRED -> "Требуется повторная авторизация COROS."
+                    CorosProblem.ACCOUNT_MISMATCH -> "Владелец COROS не подтверждён. Проверьте аккаунт."
+                    CorosProblem.PERMISSION -> "COROS отклонил доступ."
+                    CorosProblem.RATE_LIMIT -> "Лимит запросов COROS." + (failure.retryAfter?.let { " Повтор через $it с." } ?: "")
+                    CorosProblem.SERVER -> "Сервис COROS временно недоступен."
+                    CorosProblem.RESPONSE_SIZE -> "Ответ COROS превышает 4 МиБ."
+                    CorosProblem.PROTOCOL -> "Не удалось проверить формат ответа COROS."
+                    CorosProblem.TOOL_UNAVAILABLE -> "COROS не предоставил совместимый инструмент чтения."
+                    CorosProblem.STORAGE -> "Привязка недоступна. Отключите COROS и подключите снова."
+                }
+            } catch (_: Exception) {
+                message = "Не удалось завершить операцию COROS."
+            } finally {
+                withContext(NonCancellable) {
+                    try {
+                        snapshot()
+                        if (wasLinked || linked) refresh()
+                    } catch (_: Exception) {
+                        message = "Не удалось прочитать локальную привязку COROS."
+                    }
+                    busy = false
+                }
+            }
+        }
+    }
+
+    private fun connected(info: CorosConnection): String {
+        tools = info.tools
+        return "Подключено · ${info.issuer}"
+    }
+
+    fun restore() = operation {
+        snapshot()
+        if (linked) app.coros.restore()?.let(::connected) ?: "Требуется авторизация COROS." else null
+    }
+
+    fun connect(switch: Boolean, browse: (String) -> Unit) = operation {
+        browse(app.coros.start(switch))
+        "Завершите авторизацию в браузере."
+    }
+
+    fun callback(url: String) = operation {
+        tools = emptySet()
+        connected(app.coros.finish(url))
+    }
+
+    fun disconnect() = operation {
+        app.coros.disconnect()
+        tools = emptySet()
+        "COROS отключён. История сохранена."
+    }
+
+    fun stop() = job?.cancel()
+}
+
+@Composable
+internal fun CorosPanel(controller: CorosController, otherBusy: Boolean) {
+    val context = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    fun connect(switch: Boolean) = controller.connect(switch) { url ->
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+    }
+    Panel {
+        Text("COROS MCP", style = MaterialTheme.typography.titleMedium)
+        if (controller.busy) {
+            Text("Проверка подключения COROS…")
+            TextButton(onClick = { controller.stop() }) { Text("Остановить") }
+        } else {
+            controller.message?.let { Text(it) }
+            if (controller.linked) {
+                controller.models?.let { models ->
+                    if (models.isEmpty()) Text("Нет привязанных устройств")
+                    models.forEach { Text(it ?: "Модель не указана") }
+                }
+                if (controller.tools.isNotEmpty()) {
+                    TextButton(onClick = { expanded = !expanded }) { Text("Инструменты чтения · ${controller.tools.size}") }
+                    if (expanded) Text(controller.tools.sorted().joinToString("\n"))
+                }
+                TextButton(enabled = !otherBusy, onClick = controller::restore) { Text("Проверить подключение") }
+                TextButton(enabled = !otherBusy, onClick = { connect(false) }) { Text("Повторная авторизация") }
+                TextButton(enabled = !otherBusy, onClick = { connect(true) }) { Text("Сменить аккаунт") }
+                TextButton(enabled = !otherBusy, onClick = controller::disconnect) { Text("Отключить COROS") }
+            } else {
+                OutlinedButton(enabled = !otherBusy, onClick = { connect(true) }) { Text("Подключить COROS") }
+            }
+        }
+    }
+}

@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 internal fun sourceAlias(connection: Connection, ordinal: Int): String = when (connection.provider) {
+    io.github.chartedkey.arete.research.connectors.coros.COROS -> "COROS #$ordinal"
     GOOGLE_HEALTH -> "Google Health #$ordinal"
     GARMIN_PROVIDER -> "Garmin #$ordinal"
     else -> "Демо #$ordinal"

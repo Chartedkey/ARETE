@@ -1,0 +1,135 @@
+package io.github.chartedkey.arete.research.connectors.coros
+
+import io.github.chartedkey.arete.research.core.AccountRef
+import io.github.chartedkey.arete.research.core.ConnectionId
+import java.time.Instant
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/** Implemented by the Android encrypted store. A grant and its Room connection change together. */
+interface CorosStore {
+    suspend fun pending(): String?
+    suspend fun savePending(encoded: String?)
+    suspend fun active(): String?
+    suspend fun owner(issuer: String, subject: String): AccountRef
+    suspend fun bind(owner: AccountRef, grant: String): ConnectionId
+    suspend fun verify(owner: AccountRef): ConnectionId
+    suspend fun devices(connection: ConnectionId, models: List<String?>)
+    suspend fun requireAuthorization()
+    suspend fun disconnect()
+}
+
+class CorosConnection(val id: ConnectionId, val issuer: String, val tools: Set<String>, val models: List<String?>)
+
+class CorosClient internal constructor(
+    private val store: CorosStore, private val http: CorosTransport, private val now: () -> Long, document: String? = null,
+) : CorosReader {
+    constructor(store: CorosStore, document: String? = null) : this(store, CorosHttps, { Instant.now().epochSecond }, document)
+
+    private val lock = Mutex()
+    private val discovery = Discovery(http)
+    private val oauth = OAuth(http, now, document)
+
+    private suspend fun Grant.owner() = store.owner(client.issuer, subject)
+    private suspend fun stored() = store.active()?.let { Grant.read(json(it)) }
+
+    suspend fun start(switchAccount: Boolean): String = lock.withLock {
+        val current = stored()
+        val expected = current?.takeUnless { switchAccount }
+        val meta = discovery.discover(expected?.client?.issuer)
+        val previous = current?.client?.takeIf { it.issuer == meta.issuer && it.resource == meta.resource }
+        val (pending, url) = oauth.start(meta, previous)
+        val row = pending.json().put("expected", expected?.owner()?.value)
+        store.savePending(row.toString())
+        url
+    }
+
+    suspend fun finish(callback: String): CorosConnection = lock.withLock {
+        val row = store.pending()?.let(::json) ?: throw CorosFailure(CorosProblem.CALLBACK)
+        val pending = Pending.read(row)
+        val code = try {
+            pending.code(callback, now())
+        } catch (failure: CorosFailure) {
+            if (failure.problem == CorosProblem.CONSENT_DENIED) store.savePending(null)
+            throw failure
+        }
+        val meta = discovery.discover(pending.client.issuer)
+        store.savePending(null)
+        val grant = oauth.exchange(meta, pending, code)
+        val owner = grant.owner()
+        if (row.has("expected")) {
+            expect(owner.value == row.string("expected"), CorosProblem.ACCOUNT_MISMATCH)
+            store.verify(owner)
+        }
+        val id = store.bind(owner, grant.json().toString())
+        inspect(id)
+    }
+
+    suspend fun restore(): CorosConnection? = lock.withLock {
+        val grant = stored() ?: return@withLock null
+        inspect(store.verify(grant.owner()))
+    }
+
+    private suspend fun inspect(id: ConnectionId) = withAccess(id) { mcp, issuer, tools ->
+        val models = deviceModels(mcp.call("queryDevices", JSONObject()))
+        store.devices(id, models)
+        CorosConnection(id, issuer, tools, models)
+    }
+
+    override suspend fun read(connection: ConnectionId, tool: String, arguments: JSONObject): JSONObject = lock.withLock {
+        expect(tool in readable, CorosProblem.TOOL_UNAVAILABLE)
+        withAccess(connection) { mcp, _, _ -> mcp.call(tool, arguments) }
+    }
+
+    private suspend fun rotate(grant: Grant): Grant {
+        val meta = discovery.discover(grant.client.issuer)
+        val renewed = persist(oauth.refresh(meta, grant))
+        return if (renewed.needsConfirmation) persist(oauth.confirm(meta, renewed)) else renewed
+    }
+
+    private suspend fun persist(renewed: Grant): Grant {
+        withContext(NonCancellable) {
+            val owner = renewed.owner()
+            store.verify(owner)
+            store.bind(owner, renewed.json().toString())
+        }
+        return renewed
+    }
+
+    private suspend fun <T> withAccess(id: ConnectionId, read: suspend (Mcp, String, Set<String>) -> T): T {
+        var grant = stored() ?: throw CorosFailure(CorosProblem.AUTH_REQUIRED)
+        expect(store.verify(grant.owner()) == id, CorosProblem.ACCOUNT_MISMATCH)
+        var refreshed = false
+        try {
+            if (grant.needsConfirmation) {
+                grant = persist(oauth.confirm(discovery.discover(grant.client.issuer), grant))
+            }
+            if (grant.expires <= now() + 60) {
+                grant = rotate(grant)
+                refreshed = true
+            }
+            while (true) {
+                val mcp = Mcp(http, grant)
+                try {
+                    return read(mcp, grant.client.issuer, mcp.discover())
+                } catch (failure: CorosFailure) {
+                    if (failure.problem != CorosProblem.AUTH_REQUIRED || refreshed) throw failure
+                } finally {
+                    mcp.close()
+                }
+                grant = rotate(grant)
+                refreshed = true
+            }
+        } catch (failure: CorosFailure) {
+            if (failure.problem == CorosProblem.AUTH_REQUIRED || failure.problem == CorosProblem.ACCOUNT_MISMATCH) {
+                store.requireAuthorization()
+            }
+            throw failure
+        }
+    }
+
+    suspend fun disconnect() = lock.withLock { store.disconnect() }
+}

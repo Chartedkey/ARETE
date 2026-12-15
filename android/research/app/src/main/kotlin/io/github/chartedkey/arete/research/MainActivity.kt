@@ -33,6 +33,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.chartedkey.arete.research.connectors.demoAdapters
+import io.github.chartedkey.arete.research.connectors.coros.*
 import io.github.chartedkey.arete.research.connectors.googlehealth.*
 import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
 import io.github.chartedkey.arete.research.connectors.garmin.GarminFailure
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleCoros(intent)
         enableEdgeToEdge()
         showUpdates = savedInstanceState?.getBoolean("showUpdates") ?: (intent.action == OPEN_RESEARCH_UPDATES)
         setContent {
@@ -85,7 +87,15 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleCoros(intent)
         if (intent.action == OPEN_RESEARCH_UPDATES) showUpdates = true
+    }
+
+    private fun handleCoros(incoming: Intent) {
+        if (incoming.action != Intent.ACTION_VIEW || incoming.data?.scheme != packageName) return
+        val callback = incoming.dataString ?: return
+        incoming.data = null
+        model.coros.callback(callback)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -340,11 +350,16 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         private set
     private var googleJob: Job? = null
 
+    val coros = CorosController(graph, viewModelScope) {
+        state = state.copy(connections = repository.connections(), catalog = repository.measurementCatalog())
+    }
+
     var googleAuthorization: GoogleAuthorization? by mutableStateOf(null)
 
     init {
         viewModelScope.launch { updater.start() }
         perform { graph.googleSync.restoreAccess() }
+        coros.restore()
     }
 
     fun retryGoogleAccess(force: Boolean = false) {
@@ -578,11 +593,12 @@ private fun ResearchApp(
                                             garminReplacement = connection; garminDialog = true
                                         }, { model.disconnectGarmin(connection) })
                                 }
+                                item { CorosPanel(model.coros, state.busy) }
                                 item {
                                     Text("Демонстрационные источники", style = MaterialTheme.typography.titleSmall)
                                     TextButton(onClick = { showAdapters = true }, enabled = !state.busy) { Text("Добавить демо-источник") }
                                 }
-                                items(state.connections.filter { it.provider != GARMIN_PROVIDER && it.provider != GOOGLE_HEALTH }, key = { it.id.value }) { connection ->
+                                items(state.connections.filter { it.provider != GARMIN_PROVIDER && it.provider != GOOGLE_HEALTH && it.provider != COROS }, key = { it.id.value }) { connection ->
                                     Panel {
                                         Text(connection.label, style = MaterialTheme.typography.titleMedium)
                                         if (connection.state == ConnectionState.CONNECTED) {
@@ -619,7 +635,7 @@ private fun ResearchApp(
                                 }
                                 Text("Версия ${update.installed.versionName} (${update.installed.versionCode})")
                                 OutlinedButton(onClick = { setShowUpdates(true) }) { Text("Обновление приложения") }
-                                if (state.connections.any { it.provider != GARMIN_PROVIDER }) {
+                                if (state.connections.any { it.provider != GARMIN_PROVIDER && it.provider != GOOGLE_HEALTH && it.provider != COROS }) {
                                     TextButton(onClick = { confirmDemoDeletion = true }, enabled = !state.busy) {
                                         Text("Удалить демонстрационные записи")
                                     }
