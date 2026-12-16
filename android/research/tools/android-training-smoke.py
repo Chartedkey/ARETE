@@ -104,6 +104,7 @@ def capture_dashboard(output):
     tap("Сравнение")
     find("7 ч 39 мин")
     (output / "comparison.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    find("Дней с данными · 7 из 7")
     tap("14 дн.")
     find("Дней с данными · 7 из 14")
     tap("Ночь и пульс")

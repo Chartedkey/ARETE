@@ -32,7 +32,9 @@ private val shortDay = DateTimeFormatter.ofPattern("dd.MM")
 @Composable
 internal fun <T> ComparisonLoad(vararg keys: Any?, load: suspend () -> T, content: @Composable (T) -> Unit) {
     var retry by remember { mutableIntStateOf(0) }
-    val result = key(*keys, retry) {
+    // A spread vararg in key(*keys, retry) compiles to a group keyed by retry alone.
+    // Key the entire state by the query so a new date range cannot reuse old columns.
+    val result = key(keys.toList(), retry) {
         produceState<Result<T>?>(null) {
             value = try { Result.success(load()) }
             catch (e: CancellationException) { throw e }
