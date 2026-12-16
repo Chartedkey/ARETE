@@ -115,6 +115,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         connectivity.registerDefaultNetworkCallback(networkCallback)
         model.retryGoogleAccess()
+        model.syncOnOpen()
     }
 
     override fun onStop() {
@@ -157,11 +158,45 @@ internal data class ScreenState(
     val appearance: Appearance = Appearance.SYSTEM,
     val busy: Boolean = true,
     val failed: Boolean = false,
+    val schedule: SyncSchedule = SyncSchedule(),
 )
 
 internal class ResearchScreenModel(application: Application) : AndroidViewModel(application) {
     private val graph = application as ResearchApplication
     private val repository = graph.repository
+    val auto = graph.automaticSync
+    var syncNotice by mutableStateOf<String?>(null)
+        private set
+
+    fun syncOnOpen() {
+        viewModelScope.launch {
+            try { auto.onOpen() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { syncNotice = "Не удалось проверить расписание" }
+        }
+    }
+
+    fun requestSync() {
+        perform {
+            auto.onOpen(force = true)
+            syncNotice = "Запрос поставлен в очередь Android"
+        }
+    }
+
+    fun saveSchedule(options: SyncSchedule) {
+        perform {
+            auto.configure(options)
+            syncNotice = if (options.connections.isEmpty()) "Автосбор остановлен" else "Расписание сохранено"
+        }
+    }
+
+    suspend fun lastSuccess(connection: Connection) = if (connection.provider == GARMIN_PROVIDER)
+        garminStatus[connection.id]?.lastSuccess
+    else repository.setting(GoogleHealthSync.setting(connection.id, "lastSuccess"))?.let(java.time.Instant::parse)
+
+    suspend fun dayCoverage(source: SourceId, date: LocalDate) = repository.dailyCoverage(source, date, date)
+    suspend fun compare(first: LocalDate, last: LocalDate) = repository.comparison(first, last, comparisonFields)
+
     val updater = graph.updateEngine
     private var downloadJob: Job? = null
     private val registry = AdapterRegistry(demoAdapters() + listOf(graph.garminAdapter, graph.googleAdapter))
@@ -249,7 +284,9 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         garminJob = perform {
             garminMessage = null
             try {
-                garminMessage = operation()
+                garminMessage = auto.manual(SyncQueue.GARMIN, operation)
+            } catch (_: SyncInProgress) {
+                garminMessage = "Идёт фоновый сбор. Дождитесь завершения или остановите его в настройках."
             } catch (_: GarminSyncBusy) {
                 garminMessage = "Уже выполняется операция Garmin."
             } catch (failure: GarminFailure) {
@@ -305,7 +342,9 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
             trainingMessage = null
             trainingProgress = "Подготовка"
             try {
-                trainingMessage = operation()
+                trainingMessage = auto.manual(SyncQueue.GARMIN, operation)
+            } catch (_: SyncInProgress) {
+                trainingMessage = "Идёт фоновый сбор. Дождитесь завершения или остановите его в настройках."
             } catch (_: GarminSyncBusy) {
                 trainingMessage = "Уже выполняется синхронизация Garmin."
             } catch (failure: GarminFailure) {
@@ -349,7 +388,24 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     init {
         viewModelScope.launch { updater.start() }
-        perform { graph.googleSync.restoreAccess() }
+        perform { if (googleSession.owner == null) graph.googleSync.restoreAccess() }
+        viewModelScope.launch {
+            var seen = auto.activity.value.revision
+            auto.activity.collect { activity ->
+                if (activity.revision != seen) {
+                    seen = activity.revision
+                    syncNotice = null
+                    if (!state.busy) {
+                        val connections = repository.connections()
+                        val latest = connections.filter { it.provider == GARMIN_PROVIDER }.associate { it.id to garmin.status(it.id) }
+                        if (!state.busy) {
+                            garminStatus = latest
+                            state = state.copy(connections = connections)
+                        }
+                    }
+                }
+            }
+        }
         coros.restore()
     }
 
@@ -413,7 +469,9 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
             googleProgress = "Подготовка Google Health"
             googleMessage = null
             try {
-                googleMessage = operation()
+                googleMessage = auto.manual(SyncQueue.FITBIT, operation)
+            } catch (_: SyncInProgress) {
+                googleMessage = "Идёт фоновый сбор. Дождитесь завершения или остановите его в настройках."
             } catch (cancelled: CancellationException) {
                 googleMessage = "Остановлено. Полученные страницы и позиция сохранены."
                 throw cancelled
@@ -443,7 +501,7 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         val appearance = repository.setting("appearance")
         garminStatus = connections.filter { it.provider == GARMIN_PROVIDER }.associate { it.id to garmin.status(it.id) }
         state = ScreenState(connections, repository.recentHistory(), repository.measurementCatalog(),
-            Appearance.entries.firstOrNull { it.name == appearance } ?: Appearance.SYSTEM, busy = false)
+            Appearance.entries.firstOrNull { it.name == appearance } ?: Appearance.SYSTEM, busy = false, schedule = auto.schedule())
     }
 
     private fun perform(operation: suspend () -> Unit): Job {
@@ -493,6 +551,9 @@ private fun ResearchApp(
     var showSummary by rememberSaveable { mutableStateOf(false) }
     var showTraining by rememberSaveable { mutableStateOf(false) }
     var showGoogleHealth by rememberSaveable { mutableStateOf(false) }
+    var manageSources by rememberSaveable { mutableStateOf(false) }
+    val sources = state.connections.filter { it.autoSupported }
+    val active = sources.any { it.state != ConnectionState.DISCONNECTED }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
     var garminDialog by remember { mutableStateOf(false) }
     var garminReplacement by remember { mutableStateOf<Connection?>(null) }
@@ -561,17 +622,28 @@ private fun ResearchApp(
                     when (tab) {
                         Tab.OVERVIEW -> {
                             item {
-                                OutlinedButton(onClick = { showSummary = !showSummary }) {
-                                    Text(if (summary) "К источникам" else "Суточная сводка")
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = { showSummary = !showSummary }, modifier = Modifier.weight(1f)) {
+                                        Text(if (summary) "К обзору" else "Суточная сводка")
+                                    }
+                                    if (!summary) OutlinedButton(onClick = { showTraining = true }, modifier = Modifier.weight(1f)) {
+                                        Text("Тренировки")
+                                    }
                                 }
-                                if (!summary) {
-                                    OutlinedButton(onClick = { showTraining = true }) { Text("Тренировки") }
-                                    OutlinedButton(onClick = { showGoogleHealth = true }) { Text("Google Health · Fitbit") }
+                                if (!summary) TextButton(onClick = { showGoogleHealth = true }) { Text("Google Health · Fitbit") }
+                            }
+                            if (!summary && active) {
+                                item { SyncPanel(model, useDark) }
+                                item { DayDashboard(model, sources, useDark, compact = true) { tab = Tab.COMPARE } }
+                                item {
+                                    OutlinedButton(onClick = { manageSources = !manageSources }, modifier = Modifier.fillMaxWidth()) {
+                                        Text(if (manageSources) "Скрыть подключения" else "Управление подключениями")
+                                    }
                                 }
                             }
                             if (summary) {
                                 measurementDay(checkNotNull(day), model, summary = true)
-                            } else {
+                            } else if (!active || manageSources) {
                                 item {
                                     GarminEntryCard(useDark, !state.busy) { garminReplacement = null; garminDialog = true }
                                 }
@@ -604,11 +676,15 @@ private fun ResearchApp(
                             }
                         }
                         Tab.COMPARE -> {
-                            if (state.connections.any { it.provider == GOOGLE_HEALTH }) item { GoogleDayComparison(model) }
-                            measurements(state.recent, garminLabels)
+                            if (sources.isNotEmpty()) item { DayDashboard(model, sources, useDark, compact = false) {} }
+                            else measurements(state.recent, garminLabels)
                         }
                         Tab.ARCHIVE -> measurementDay(checkNotNull(day), model, summary = false)
                         Tab.SETTINGS -> item {
+                            if (active || state.schedule.connections.isNotEmpty()) {
+                                SyncPanel(model, useDark)
+                                Spacer(Modifier.height(10.dp))
+                            }
                             Panel {
                                 OutlinedButton(onClick = { showReports = true }, enabled = !state.busy) {
                                     Text("Диагностика и экспорт")

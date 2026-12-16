@@ -102,7 +102,7 @@ jobs:
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
           ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
-            -PresearchVersionName=0.4.4 -PresearchVersionCode=17
+            -PresearchVersionName=0.4.5 -PresearchVersionCode=18
           phase="emulator boot"
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
@@ -141,7 +141,7 @@ jobs:
             install_baseline "$1" "$2"
             adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             account_after_restart seed
-            phase="update $1 with encrypted bindings to 0.4.4"
+            phase="update $1 with encrypted bindings to 0.4.5"
             adb install -r app/build/outputs/apk/debug/app-debug.apk
             account_after_restart verify
             adb uninstall io.github.chartedkey.arete.research.test
@@ -151,6 +151,7 @@ jobs:
           check_account_upgrade 0.4.1 72dd74aaacfe72eff61e4b22e0aa83bf2f1f87e3674cbb110cccfe7b1f0ef754
           check_account_upgrade 0.4.2 d428b8161c81940c732547099928d9f339fba6d17e26939931d97f4976d34461
           check_account_upgrade 0.4.3 78338093bfed9bd0e945fd9e95c23eeb39bbd96ce281f1ccf794f02b52b1a4b0
+          check_account_upgrade 0.4.4 7de98bbb93313e9eb56b33bae7e467977b6a8411a06e3fe80b45a0c09a5bf49a
           install_baseline 0.3.4 8f9cd8b0bd120a502e57bace6e9efd39cb8ab5fbaf12ee5eb4214d04f1b8e40d
           # Isolate the provider upgrade fixture from the existing UI smoke test.
           adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
@@ -162,7 +163,7 @@ jobs:
             require_tests "$RUNNER_TEMP/arete-upgrade-$1.log" 'OK (1 test)'
           }
           check_history seed
-          phase="install 0.4.4 update"
+          phase="install 0.4.5 update"
           adb install -r app/build/outputs/apk/debug/app-debug.apk
           check_history verify
           phase="verify updates and history in app UI"
@@ -188,7 +189,7 @@ jobs:
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
-          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (21 tests)'
+          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (23 tests)'
           account_after_restart seed
           phase="reboot with saved Google and COROS accounts"
           adb shell am force-stop io.github.chartedkey.arete.research

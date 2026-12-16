@@ -51,7 +51,8 @@ internal fun rememberMeasurementDay(model: ResearchScreenModel, summary: Boolean
     val metrics = state.catalog.metrics.filter { !summary || it.kind == ValueKind.SCALAR }
     val source = selectedSource?.takeIf { id -> sources.any { it.id.value == id } }
     val metric = selectedMetric?.takeIf { id -> metrics.any { it.id.value == id } }
-    val result = key(date, zone, source, metric) {
+    val sync by model.auto.activity.collectAsState()
+    val result = key(date, zone, source, metric, sync.revision) {
         produceState<Result<MeasurementDay>?>(null, state.busy, reload) {
             value = loadMeasurements {
                 model.measurementDay(date, zone, source?.let(::SourceId), metric?.let(::MetricId), summary)
@@ -151,7 +152,7 @@ private fun Source.displayLabel() = if (synthetic) "${label} · демо" else l
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DateFilter(date: LocalDate, select: (LocalDate) -> Unit) {
+internal fun DateFilter(date: LocalDate, select: (LocalDate) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     val label = date.format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM))
     OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) { Text("Дата · $label") }

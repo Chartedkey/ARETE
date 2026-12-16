@@ -118,15 +118,23 @@ internal class GarminSync(
         }
     }
 
+    suspend fun pending(id: ConnectionId): GarminPlan? {
+        val (checkpoint, encoded) = repository.checkpointWithSetting(source(id), key(id, "plan"))
+        if (checkpoint?.complete != false) return null
+        checkNotNull(GarminPosition.decode(checkpoint.nextCursor))
+        return checkNotNull(GarminPlan.restore(encoded))
+    }
+
     suspend fun collect(
         connection: Connection,
         start: LocalDate,
         mode: GarminSyncMode = GarminSyncMode.INCREMENTAL,
+        scheduledEnd: LocalDate? = null,
         progress: (GarminProgress) -> Unit,
     ): String = exclusive {
         val source = source(connection.id)
         try {
-            val message = collectExclusive(connection, start, mode, progress)
+            val message = collectExclusive(connection, start, mode, scheduledEnd, progress)
             val state = when {
                 repository.checkpoint(source)?.complete == false -> SyncResult.RUNNING
                 repository.setting(key(connection.id, "partial")) == "true" -> SyncResult.GAPS
@@ -144,6 +152,7 @@ internal class GarminSync(
         connection: Connection,
         start: LocalDate,
         mode: GarminSyncMode,
+        scheduledEnd: LocalDate?,
         progress: (GarminProgress) -> Unit,
     ): String {
         val id = connection.id
@@ -156,7 +165,14 @@ internal class GarminSync(
         val storedPosition = GarminPosition.decode(checkpoint?.nextCursor)
         val storedPlan = storedPosition?.let { GarminPlan.restore(encodedPlan) }
         val resume = storedPlan != null && storedPlan.first == start && storedPlan.mode == mode
-        val plan = if (resume) checkNotNull(storedPlan) else {
+        if (scheduledEnd != null) {
+            require(scheduledEnd in start..today)
+            check(currentCheckpoint?.complete != false || (resume && storedPlan?.last == scheduledEnd))
+        }
+        val plan = if (resume) checkNotNull(storedPlan) else if (scheduledEnd != null) {
+            // Re-read just this bounded slice, including dates previously AVAILABLE or EMPTY.
+            GarminPlan.create(start, scheduledEnd, GarminSyncMode.INCREMENTAL, emptyList())
+        } else {
             val coverage = repository.dailyCoverage(sourceId, start, today)
             withContext(Dispatchers.Default) { GarminPlan.create(start, today, mode, coverage) }
         }
@@ -168,8 +184,12 @@ internal class GarminSync(
             checkpoint = updater.coordinatedWrite {
                 val nextCursor = if (requests.isEmpty()) null else position.encode()
                 repository.savePageWithSettings(sourceId, checkpoint, ResearchPage(emptyList(), emptyList(), emptyMap(), nextCursor),
-                    mapOf(key(id, "start") to start.toString(), key(id, "partial") to "false",
-                        key(id, "plan") to plan.encode(), statsKey(sourceId) to stats.json().toString())).accepted()
+                    buildMap {
+                        if (scheduledEnd == null) put(key(id, "start"), start.toString())
+                        put(key(id, "partial"), "false")
+                        put(key(id, "plan"), plan.encode())
+                        put(statsKey(sourceId), stats.json().toString())
+                    }).accepted()
             }
         }
         if (requests.isEmpty()) return "За выбранный период пропусков для догрузки нет."

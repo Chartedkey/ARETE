@@ -12,6 +12,7 @@ import io.github.chartedkey.arete.research.update.UpdateChannel
 
 class ResearchApplication : Application(), UpdateEngineOwner {
     internal val repository by lazy { RoomResearchRepository.open(this) }
+    internal val automaticSync by lazy { AutomaticSync(this) }
     internal val garminAdapter by lazy { GarminAdapter { id -> GarminKeyStore(this, id) } }
     internal val garminSync by lazy { GarminSync(repository, garminAdapter, updateEngine) }
     internal val training by lazy { repository.training(File(noBackupFilesDir, "training-originals")) }

@@ -166,19 +166,24 @@ internal class GoogleHealthSync(
             HealthSyncMode.valueOf(plan.getString("mode")))
     }
 
-    suspend fun collect(connection: Connection, period: HealthPeriod,
+    suspend fun collect(connection: Connection, period: HealthPeriod, scheduled: Boolean = false,
                         progress: (String) -> Unit): String = mutex.withLock {
         require(connection.provider == GOOGLE_HEALTH && connection.account != null && connection.account == activeOwner())
         check(repo.connections().any {
             it.id == connection.id && it.provider == GOOGLE_HEALTH && it.account == connection.account &&
                 it.state == ConnectionState.CONNECTED
         })
+        if (scheduled) {
+            check(!session.diagnostic && session.access.value == GoogleAccess.ACTIVE)
+            check(savedAccount()?.connection == connection.id)
+            check(repo.checkpoint(source(connection.id))?.complete != false || pendingPlan(connection.id) == period)
+        }
         val source = source(connection.id)
         val attempt = HealthAttempt(period, Instant.now())
         var attached = false
         pageDiagnostics.update { it - connection.id }
         try {
-            val result = runPlan(connection, attempt, progress) { attached = true }
+            val result = runPlan(connection, attempt, scheduled, progress) { attached = true }
             val totals = repo.stats(source)
             val state = when (result) {
                 HealthSyncOutcome.COMPLETED -> SyncResult.DONE
@@ -198,7 +203,7 @@ internal class GoogleHealthSync(
         }
     }
 
-    private suspend fun runPlan(connection: Connection, attempt: HealthAttempt, progress: (String) -> Unit,
+    private suspend fun runPlan(connection: Connection, attempt: HealthAttempt, scheduled: Boolean, progress: (String) -> Unit,
                                 onPlanReady: () -> Unit): HealthSyncOutcome {
         val (first, last, mode) = attempt.period
         val today = currentDay()
@@ -234,7 +239,7 @@ internal class GoogleHealthSync(
                 put(key("position"), if (cursor == null) next.copy(finishedAt = Instant.now()).encode() else next.encode())
                 put(statsKey(source), stats.json().toString())
                 if (success) put(key("lastSuccess"), Instant.now().toString())
-                if (cursor == null && plan.windows.isNotEmpty() && mode != HealthSyncMode.MISSING) {
+                if (!scheduled && cursor == null && plan.windows.isNotEmpty() && mode != HealthSyncMode.MISSING) {
                     val previous = repo.setting(key("through"))?.let(LocalDate::parse)
                     put(key("through"), maxOf(previous ?: plan.last, plan.last).toString())
                 }
@@ -294,6 +299,8 @@ internal class GoogleHealthSync(
                 }
                 publish(diagnostic.copy(stage = stage, reason = failure.reason,
                     http = if (failure.http.status == null && failure.http.responseBytes == null) diagnostic.http else failure.http))
+                // A temporary network loss must not turn every remaining resource into a failed day.
+                if (scheduled && failure.reason == HealthReason.NETWORK && failure.status !in 500..599) throw failure
                 val status = when (failure.status) {
                     401 -> {
                         session.requireConsent()
