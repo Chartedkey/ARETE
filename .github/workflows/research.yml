@@ -229,8 +229,10 @@ jobs:
             io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-dashboard.log"
           require_tests "$RUNNER_TEMP/arete-dashboard.log" 'OK (1 test)'
+          phase="exercise comparison UI"
           python3 tools/android-training-smoke.py dashboard "$RUNNER_TEMP/arete-training-screens"
       - name: Save synthetic training and comparison screens
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: research-training-screens
