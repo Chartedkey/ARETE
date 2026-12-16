@@ -14,10 +14,25 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 data class ComparisonPoint(val sourceId: String, val localDate: String, val metricId: String,
-                           val unit: String, val method: String, val value: Double)
+                           val unit: String, val method: String, val value: Double,
+                           val start: Instant? = null, val end: Instant? = null, val platform: String? = null,
+                           val startOffset: String? = null, val endOffset: String? = null)
+
+internal data class ComparisonRow(
+    val sourceId: String, val localDate: String, val metricId: String, val unit: String,
+    val method: String, val value: Double, val start: String, val endExclusive: String?,
+    val startOffset: String?, val endOffset: String?, val attribution: String?, val sampleTime: String?,
+) {
+    // Keep private record identifiers and the rest of the provenance document out of the UI.
+    fun point() = ComparisonPoint(sourceId, localDate, metricId, unit, method, value,
+        Instant.parse(sampleTime ?: start), endExclusive?.let(Instant::parse),
+        attribution?.let { org.json.JSONObject(it).opt("platform") as? String }, startOffset, endOffset)
+}
+
 data class MeasurementCatalog(val sources: List<Source>, val metrics: List<MetricDefinition>)
 data class SourceDayCoverage(val sourceId: SourceId, val coverage: DailyCoverage)
 data class MeasurementDay(val items: List<HistoryItem>, val coverage: List<SourceDayCoverage>)
@@ -280,11 +295,39 @@ class RoomResearchRepository internal constructor(
             rows.measurementsBetween(sourceId.value, start.toEpochMilli(), end.toEpochMilli(), limit).map { historyItem(it) }
         }
 
-    /** Only selected summaries, including single-sample respiratory reports. Do not load sample arrays or expand every revision for a chart. */
-    suspend fun comparison(first: LocalDate, last: LocalDate, metrics: List<String>): List<ComparisonPoint> {
-        require(last in first..first.plusDays(89))
-        return rows.comparison(first.toString(), last.toString(), metrics)
-    }
+    /** Latest revision across the full history, projected only for the requested fields and dates. */
+    suspend fun comparison(first: LocalDate, last: LocalDate, metrics: List<String>, source: SourceId? = null) =
+        withContext(Dispatchers.Default) {
+            require(last in first..first.plusDays(89))
+            rows.comparison(first.toString(), last.toString(), metrics, source?.value).map { it.point() }
+        }
+
+    /** Stream just the selected episode. Garmin stores many sample times under one daily record. */
+    suspend fun episodePulse(source: SourceId, metric: String, first: Instant, until: Instant,
+                             platform: String?, accept: (Instant, Double) -> Unit) =
+        withContext(Dispatchers.IO) {
+            require(first < until && until <= first.plusSeconds(86400))
+            val sql = """SELECT s.time, s.value, m.attribution
+                FROM measurement_revisions m JOIN series_samples s USING(sourceId,recordId,revision)
+                JOIN sources src ON src.id=m.sourceId
+                WHERE m.sourceId=? AND src.synthetic=0 AND m.metricId=? AND m.unit='bpm'
+                  AND m.startMillis BETWEEN ? AND ?
+                  AND s.value IS NOT NULL AND NOT EXISTS (
+                      SELECT 1 FROM measurement_revisions n WHERE n.sourceId=m.sourceId
+                      AND n.recordId=m.recordId AND n.revision>m.revision)
+            """
+            val query = androidx.sqlite.db.SimpleSQLiteQuery(sql, arrayOf<Any>(source.value, metric,
+                first.minusSeconds(2 * 86400).toEpochMilli(), until.plusSeconds(86400).toEpochMilli()))
+            database.openHelper.readableDatabase.query(query).use { row ->
+                while (row.moveToNext()) {
+                    coroutineContext.ensureActive()
+                    val time = Instant.parse(row.getString(0))
+                    if (time < first || time >= until) continue
+                    if (platform != null && row.getString(2)?.let { org.json.JSONObject(it).opt("platform") } != platform) continue
+                    accept(time, row.getDouble(1))
+                }
+            }
+        }
 
     suspend fun measurementCatalog(): MeasurementCatalog = database.withTransaction {
         MeasurementCatalog(rows.sources().map { it.toSource() }, rows.metrics().map {

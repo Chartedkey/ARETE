@@ -98,6 +98,13 @@ def capture_dashboard(output):
     (output / "comparison.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
     tap("14 дн.")
     find("Дней с данными · 7 из 14")
+    tap("Ночь и пульс")
+    find("Общих окон · 108 из 108")
+    (output / "night.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    tap("Закрыть")
+    tap("7 ч 39 мин")
+    find("Среднее · общих дней 6 из 14")
+    (output / "trend.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
 
 
 if __name__ == "__main__":
