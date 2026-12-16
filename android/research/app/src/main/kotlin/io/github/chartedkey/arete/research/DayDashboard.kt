@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.chartedkey.arete.research.connectors.garmin.GARMIN_PROVIDER
+import io.github.chartedkey.arete.research.core.Connection
 import io.github.chartedkey.arete.research.core.ConnectionState
 import kotlinx.coroutines.CancellationException
 import java.time.LocalDate
@@ -68,7 +69,7 @@ private fun Chips(content: @Composable RowScope.() -> Unit) {
 }
 
 @Composable
-internal fun DayDashboard(model: ResearchScreenModel, connections: List<io.github.chartedkey.arete.research.core.Connection>,
+internal fun DayDashboard(model: ResearchScreenModel, connections: List<Connection>,
                           dark: Boolean, compact: Boolean, open: () -> Unit) {
     val activity by model.auto.activity.collectAsState()
     val revision = activity.revision to model.state.busy
@@ -219,6 +220,10 @@ private fun MetricDetail(metric: DailyMeasure, columns: List<ColumnData>, dates:
         Text(column.source.name + if (cell.values.isNotEmpty() && cell.origin != column.source.name) " · ${cell.origin}" else "",
             color = column.source.connection.tint(dark), style = MaterialTheme.typography.labelLarge)
         Text(cell.values.joinToString("  /  ") { metric.format(it) }.ifEmpty { "—" }, style = MaterialTheme.typography.titleMedium)
+        for ((origin, data) in cell.otherSummaries) {
+            Text("$origin · " + data.joinToString(" / ") { metric.format(it) } + " · вне расчёта Fitbit",
+                style = MaterialTheme.typography.bodyMedium)
+        }
         val info = listOfNotNull(cell.warning, cell.coverage?.let { coverageStatusLabels(it).joinToString(" · ") },
             if (cell.excluded > 0) "Другие или неизвестные платформы в архиве · ${cell.excluded}" else null,
             if (cell.coverage == null && cell.values.isEmpty()) "Нет сводки" else null)

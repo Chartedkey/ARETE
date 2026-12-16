@@ -56,16 +56,16 @@ class DashboardTest {
                     val series = List(108) { Sample(epoch.plusSeconds(it * 300L), 51.0 + it % 8) }
                     val period = ObservedInterval(epoch, midnight.plusSeconds(8 * 3600), localDate = today)
                     add(Measurement("pulse", 1, pulse, UnitCode("bpm"), period, provenance,
-                        samples = listOf(Sample(epoch, 99.0))))
-                    add(Measurement("pulse", 2, pulse, UnitCode("bpm"), period, provenance, samples = series))
+                        value = null, samples = listOf(Sample(epoch, 99.0))))
+                    add(Measurement("pulse", 2, pulse, UnitCode("bpm"), period, provenance, value = null, samples = series))
                     if (google) {
                         val external = provenance.copy(attribution = OriginAttribution(platform = "HEALTH_KIT"))
                         add(Measurement("other", 1, pulse, UnitCode("bpm"), period, external,
-                            samples = listOf(Sample(epoch, 133.0))))
+                            value = null, samples = listOf(Sample(epoch, 133.0))))
                         add(Measurement("step", 1, MetricId("google-health.steps.count"), UnitCode("count"),
-                            period, provenance, samples = listOf(Sample(epoch, 42.0))))
+                            period, provenance, value = null, samples = listOf(Sample(epoch, 42.0))))
                         add(Measurement("step-copy", 1, MetricId("google-health.steps.count"), UnitCode("count"),
-                            period, external, samples = listOf(Sample(epoch, 42.0))))
+                            period, external, value = null, samples = listOf(Sample(epoch, 42.0))))
                     }
                 }
                 assertTrue(repo.savePage(source, null, ResearchPage(data, emptyList(), emptyMap(), null)) is WriteOutcome.Accepted)

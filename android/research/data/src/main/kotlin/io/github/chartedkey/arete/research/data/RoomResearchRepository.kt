@@ -316,8 +316,10 @@ class RoomResearchRepository internal constructor(
                       SELECT 1 FROM measurement_revisions n WHERE n.sourceId=m.sourceId
                       AND n.recordId=m.recordId AND n.revision>m.revision)
             """
+            // Google heart-rate records start at the sample. Garmin indexes the parent daily series.
+            val earliest = if (platform == null) first.minusSeconds(2 * 86400) else first
             val query = androidx.sqlite.db.SimpleSQLiteQuery(sql, arrayOf<Any>(source.value, metric,
-                first.minusSeconds(2 * 86400).toEpochMilli(), until.plusSeconds(86400).toEpochMilli()))
+                earliest.toEpochMilli(), until.toEpochMilli()))
             database.openHelper.readableDatabase.query(query).use { row ->
                 while (row.moveToNext()) {
                     coroutineContext.ensureActive()

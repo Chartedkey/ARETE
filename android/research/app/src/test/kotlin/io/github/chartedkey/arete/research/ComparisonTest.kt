@@ -22,7 +22,9 @@ class ComparisonTest {
             p.copy(platform = "HEALTH_KIT"), point(DailyMeasure.STEPS, 60))
         assertEquals(3, r.excluded)
         assertEquals(listOf(120.0), r.values)
-        assertTrue(read(DailyMeasure.OXYGEN, point(DailyMeasure.OXYGEN).copy(platform = "HEALTH_KIT")).values.isEmpty())
+        val oxygen = read(DailyMeasure.OXYGEN, point(DailyMeasure.OXYGEN, amount = 97.0).copy(platform = "HEALTH_KIT"))
+        assertTrue(oxygen.values.isEmpty())
+        assertEquals(listOf(97.0), oxygen.otherSummaries["HealthKit"])
     }
 
     @Test fun overlappingAndMissingIntervalsAreNotTotals() {

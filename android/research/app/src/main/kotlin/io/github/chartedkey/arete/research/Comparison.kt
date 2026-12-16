@@ -79,6 +79,7 @@ internal fun pins(saved: String?) = saved?.split(',')?.mapNotNull { name ->
 internal data class Reading(
     val values: List<Double> = emptyList(), val origin: String = "", val warning: String? = null,
     val excluded: Int = 0, val coverage: DailyCoverage? = null,
+    val otherSummaries: Map<String, List<Double>> = emptyMap(),
 ) {
     val eligible get() = warning == null && (coverage == null ||
         coverage.status == Availability.AVAILABLE && !coverage.provisional)
@@ -105,7 +106,16 @@ internal fun DailyMeasure.reading(provider: ProviderId, points: Map<String, List
     val fit = rows.filter { it.platform == "FITBIT" }
     val rollup = this == DailyMeasure.ENERGY && rows.all { it.platform == null }
     val use = if (rollup) rows else fit
-    val base = Reading(origin = if (rollup) "Google Wearables" else "Fitbit", coverage = coverage, excluded = rows.size - use.size)
+    val others = if (rollup || stage || intervals) emptyMap() else rows.filter { it.platform != "FITBIT" }
+        .groupBy {
+            when (it.platform) {
+                "HEALTH_KIT" -> "HealthKit"
+                "HEALTH_CONNECT" -> "Health Connect"
+                else -> "Платформа не подтверждена"
+            }
+        }.mapValues { values(it.value, provider) }.filterValues { it.isNotEmpty() }
+    val base = Reading(origin = if (rollup) "Google Wearables" else "Fitbit",
+        coverage = coverage, excluded = rows.size - use.size, otherSummaries = others)
     if (use.isEmpty()) return base
     val raw = values(use, provider)
     if (raw.size != use.size) return base.copy(warning = "Другие единицы или метод")
