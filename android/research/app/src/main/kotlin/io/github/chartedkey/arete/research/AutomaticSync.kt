@@ -40,7 +40,18 @@ internal class AutomaticSync(
 
     suspend fun configure(options: SyncSchedule) = scheduling.withLock {
         require(options.start <= LocalDate.now())
-        app.updateEngine.coordinatedWrite { repo.putSetting(SyncSchedule.KEY, options.encode()) }
+        app.updateEngine.coordinatedWrite {
+            repo.connectionTransaction {
+                val previous = schedule()
+                repo.putSetting(SyncSchedule.KEY, options.encode())
+                // A newly selected connection or a new lower bound needs an immediate first pass.
+                for (id in options.connections) {
+                    if (id !in previous.connections || options.start != previous.start) {
+                        for (stream in SyncStream.entries) repo.putSetting(key(id, stream) + ".result", "")
+                    }
+                }
+            }
+        }
         scheduleWork(options, reset = true)
     }
 
@@ -71,7 +82,7 @@ internal class AutomaticSync(
             val policy = if (reset) ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE else ExistingPeriodicWorkPolicy.KEEP
             manager.enqueueUniquePeriodicWork(name, policy, periodic)
             // A newly configured periodic request already runs immediately.
-            if (!reset) manager.enqueueUniqueWork(now, ExistingWorkPolicy.KEEP,
+            if (!reset) manager.enqueueUniqueWork(now, if (force) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequestBuilder<ResearchSyncWorker>().setConstraints(constraints)
                     .setInputData(workDataOf("queue" to queue.name, "force" to force))
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES).build())
@@ -81,7 +92,7 @@ internal class AutomaticSync(
     private fun key(id: ConnectionId, stream: SyncStream) = "auto.${id.value}.${stream.name}"
 
     suspend fun status(id: ConnectionId, stream: SyncStream): AutoStatus? {
-        val fields = repo.setting(key(id, stream) + ".result")?.split('|') ?: return null
+        val fields = repo.setting(key(id, stream) + ".result")?.takeIf { it.isNotBlank() }?.split('|') ?: return null
         return AutoStatus(Instant.parse(fields.first()), AutoResult.valueOf(fields.last()))
     }
 
@@ -132,6 +143,7 @@ internal class AutomaticSync(
                                 else -> AutoResult.FAILED
                             }
                         }
+                        if (schedule() != options) return false
                         put(key(id, stream) + ".result", "${Instant.now()}|${result.name}")
                         if (result in setOf(AutoResult.FAILED, AutoResult.PENDING)) retry = true
                         if (result == AutoResult.ACCESS || result == AutoResult.LIMITED) break

@@ -38,7 +38,7 @@ internal fun SyncPanel(model: ResearchScreenModel, dark: Boolean) {
     var editing by rememberSaveable { mutableStateOf(false) }
     Panel {
         Text("Автосинхронизация", style = MaterialTheme.typography.titleMedium)
-        Text(if (enabled) "С ${schedule.start} · каждые ${frequency(schedule.minutes)}" +
+        Text(if (enabled) "С ${schedule.start} · интервал ${frequency(schedule.minutes)}" +
             if (schedule.unmetered) " · безлимитная сеть" else ""
         else "Выберите источники и дату начала сбора", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)

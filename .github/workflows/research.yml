@@ -189,7 +189,7 @@ jobs:
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
-          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (23 tests)'
+          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (24 tests)'
           account_after_restart seed
           phase="reboot with saved Google and COROS accounts"
           adb shell am force-stop io.github.chartedkey.arete.research
@@ -216,7 +216,19 @@ jobs:
           require_tests "$RUNNER_TEMP/arete-update-tests.log" 'OK (5 tests)'
           phase="capture synthetic UI"
           python3 tools/android-training-smoke.py capture "$RUNNER_TEMP/arete-training-screens"
-      - name: Save synthetic training screens
+          phase="capture isolated comparison with synthetic data"
+          adb uninstall io.github.chartedkey.arete.research.test
+          adb uninstall io.github.chartedkey.arete.research
+          adb install app/build/outputs/apk/debug/app-debug.apk
+          adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb shell wm size 720x1600
+          adb shell cmd uimode night yes
+          adb shell am instrument -w -e dashboard capture -e class io.github.chartedkey.arete.research.DashboardTest \
+            io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
+            tee "$RUNNER_TEMP/arete-dashboard.log"
+          require_tests "$RUNNER_TEMP/arete-dashboard.log" 'OK (1 test)'
+          python3 tools/android-training-smoke.py dashboard "$RUNNER_TEMP/arete-training-screens"
+      - name: Save synthetic training and comparison screens
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: research-training-screens

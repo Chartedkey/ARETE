@@ -83,12 +83,31 @@ def capture_google_health(output):
     (output / "google-health-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
 
 
+def capture_dashboard(output):
+    output.mkdir(parents=True, exist_ok=True)
+    launch()
+    find("Настроить сбор")
+    find("7 ч 24 мин")
+    (output / "overview.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    tap("Настроить сбор")
+    find("Фоновый сбор")
+    (output / "schedule.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    tap("Отмена")
+    tap("Сравнение")
+    find("7 ч 39 мин")
+    (output / "comparison.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    tap("14 дн.")
+    find("Дней с данными · 7 из 14")
+
+
 if __name__ == "__main__":
     action = sys.argv[1]
     if action == "seed":
         seed_previous_version()
     elif action == "verify":
         verify_migrated_history()
+    elif action == "dashboard":
+        capture_dashboard(Path(sys.argv[2]))
     elif action == "capture":
         output = Path(sys.argv[2])
         capture_training(output)

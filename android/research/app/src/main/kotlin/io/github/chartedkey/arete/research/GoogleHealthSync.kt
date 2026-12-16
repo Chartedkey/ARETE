@@ -219,7 +219,8 @@ internal class GoogleHealthSync(
             val coverage = if (mode == HealthSyncMode.MISSING) repo.dailyCoverage(source, first, last) else emptyList()
             val lower = if (mode == HealthSyncMode.INCREMENTAL && repo.setting(key("lastSuccess")) != null) {
                 val lastCheck = repo.setting(key("through"))?.let(LocalDate::parse)
-                maxOf(first, minOf(last, lastCheck ?: last).minusDays(2))
+                // A background slice may have succeeded without covering the manual request.
+                if (lastCheck == null) first else maxOf(first, minOf(last, lastCheck).minusDays(2))
             } else first
             val windows = runInterruptible(Dispatchers.Default) { planHealthWindows(lower, last, mode, coverage) }
             HealthPlan(first, last, mode, UUID.randomUUID().toString(), windows, attempt.started)

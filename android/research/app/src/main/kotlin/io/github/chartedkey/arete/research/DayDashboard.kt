@@ -74,7 +74,11 @@ internal fun DayDashboard(model: ResearchScreenModel, connections: List<Connecti
     val day = dates[index.coerceIn(dates.indices)]
     val sources = model.state.catalog.sources.filterNot { it.synthetic }.associateBy { it.connectionId }
     val available = connections.filter { it.id in sources }.sortedBy { it.brand() }
-    var hidden by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var hidden by rememberSaveable {
+        val archived = if (available.any { it.state != ConnectionState.DISCONNECTED })
+            available.filter { it.state == ConnectionState.DISCONNECTED }.map { it.id.value } else emptyList()
+        mutableStateOf(archived)
+    }
     val visible = available.filter {
         if (compact) it.state != ConnectionState.DISCONNECTED else it.id.value !in hidden
     }
