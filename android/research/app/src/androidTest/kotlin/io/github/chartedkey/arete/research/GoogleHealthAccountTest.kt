@@ -164,6 +164,21 @@ class GoogleHealthAccountTest {
         val cursor = repo.checkpoint(source)
         val page = ResearchPage(emptyList(), emptyList(), emptyMap(), "synthetic-pending")
         val saved = repo.savePage(source, cursor, page) as WriteOutcome.Accepted
+        val original = repo.setting(SyncSchedule.KEY)
+        try {
+            val schedule = SyncSchedule(connections = setOf(previous.id))
+            repo.putSetting(SyncSchedule.KEY, schedule.encode())
+            val restored = session()
+            player.issue = { _, _ -> fresh }
+            val guarded = GoogleHealthSync(repo, app.training, app.updateEngine, restored, GoogleHealthApi(restored),
+                GoogleHealthAdapter(), fetchPage = { _, _ -> throw AssertionError("Unexpected page request") })
+            val background = AutomaticSync(app, guarded, restored)
+            assertFalse(background.run(SyncQueue.FITBIT, true))
+            assertEquals(AutoResult.MANUAL, background.status(previous.id, SyncStream.HEALTH)?.result)
+            assertEquals(saved.checkpoint, repo.checkpoint(source))
+        } finally {
+            repo.putSetting(SyncSchedule.KEY, original ?: SyncSchedule().encode())
+        }
         val sync = sync(session())
         sync.connect(another, GoogleAuthorization(second, another.scopes))
         val selected = connection(other)
@@ -202,8 +217,12 @@ class GoogleHealthAccountTest {
     }
 
     @Test fun scheduledSyncRestoresAccountResumesOfflineAndRevisesPreviouslyEmptyDay() = fixture {
-        select()
-        val connection = connection(owner)
+        // Account-switch tests deliberately leave an opaque unfinished cursor on their owner.
+        // Use a distinct grant and a new session so this test is independent of execution order.
+        val scheduledOwner = AccountRef("synthetic-schedule-" + java.util.UUID.randomUUID())
+        fun scheduledSession() = GoogleHealthSession(app, player) { scheduledOwner }
+        sync(scheduledSession()).connect(old, GoogleAuthorization(account, old.scopes))
+        val connection = connection(scheduledOwner)
         val id = connection.id
         val source = GoogleHealthSync.source(id)
         val today = java.time.LocalDate.now()
@@ -212,7 +231,7 @@ class GoogleHealthAccountTest {
         var offline = true
         var pulse: Int? = null
         var requests = 0
-        val session = session()
+        val session = scheduledSession()
         player.issue = { _, _ -> fresh }
         val importer = GoogleHealthSync(repo, app.training, app.updateEngine, session, GoogleHealthApi(session),
             GoogleHealthAdapter(), fetchPage = { window, _ ->
@@ -255,6 +274,7 @@ class GoogleHealthAccountTest {
             assertEquals(AutoResult.ACCESS, sync.status(id, SyncStream.HEALTH)?.result)
         } finally {
             repo.putSetting(SyncSchedule.KEY, oldSchedule ?: SyncSchedule().encode())
+            repo.disconnect(id)
         }
     }
 }

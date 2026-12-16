@@ -174,10 +174,11 @@ internal class AutomaticSync(
         }
         val pending = when {
             training -> repo.reports.trainingProgress(source)?.takeUnless { it.settled }?.let { SyncRange(it.first, it.last) }
-            google -> googleSync.pendingPlan(id)?.let {
-                if (it.mode != HealthSyncMode.FULL) return AutoResult.MANUAL
-                SyncRange(it.first, it.last)
-            }
+            google -> if (repo.checkpoint(source)?.complete == false) {
+                val plan = googleSync.pendingPlan(id) ?: return AutoResult.MANUAL
+                if (plan.mode != HealthSyncMode.FULL) return AutoResult.MANUAL
+                SyncRange(plan.first, plan.last)
+            } else null
             else -> app.garminSync.pending(id)?.let {
                 if (it.mode != GarminSyncMode.INCREMENTAL) return AutoResult.MANUAL
                 SyncRange(it.first, it.last)
