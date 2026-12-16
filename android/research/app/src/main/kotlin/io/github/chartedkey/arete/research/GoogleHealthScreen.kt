@@ -33,7 +33,11 @@ internal fun GoogleHealthScreen(model: ResearchScreenModel, close: () -> Unit) {
     Scaffold { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            item { TextButton(onClick = close) { Text("К обзору") } }
+            item {
+                TextButton(onClick = close) {
+                    Text(if (model.googleProgress == null) "К обзору" else "К обзору без остановки")
+                }
+            }
             item { GoogleHealthPanel(model) }
         }
     }
@@ -48,7 +52,7 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
     var revoke by remember { mutableStateOf<Connection?>(null) }
     val session = model.googleSession
     val access by session.access.collectAsState()
-    val busy = model.state.busy || consentBusy || model.googleAuthorization != null
+    val busy = model.state.busy || model.googleProgress != null || access == GoogleAccess.RESTORING || consentBusy || model.googleAuthorization != null
     val client = remember(context) { Identity.getAuthorizationClient(context) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         consentBusy = false
@@ -144,17 +148,19 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
         TextButton(onClick = { diagnostic = true }, enabled = !busy) { Text("Диагностический Bearer") }
         when (access) {
             GoogleAccess.RESTORING -> Text("Восстановление доступа Google Health…")
-            GoogleAccess.CONSENT_REQUIRED -> TextButton(onClick = { authorizeSaved(false) }, enabled = !busy) {
-                Text("Подтвердить доступ сохранённого аккаунта")
-            }
             GoogleAccess.TEMPORARY_FAILURE, GoogleAccess.PLAY_SERVICES_UNAVAILABLE -> {
-                Text(if (access == GoogleAccess.PLAY_SERVICES_UNAVAILABLE) "Google Play services недоступны."
-                    else "Доступ пока не восстановлен. Сохранённая история доступна.")
+                Text(session.issue?.let { "${it.label}. Сохранённая история доступна." }
+                    ?: "Доступ пока не восстановлен. Сохранённая история доступна.")
                 TextButton(onClick = { model.retryGoogleAccess(force = true) }, enabled = !busy) { Text("Повторить восстановление") }
             }
             GoogleAccess.ACCOUNT_CHANGED -> Text("Не удалось подтвердить владельца. Выберите нужный аккаунт Google.")
             GoogleAccess.STORAGE_ERROR -> Text("Сохранённый выбор недоступен. Выберите аккаунт Google.")
             else -> Unit
+        }
+        if (access == GoogleAccess.CONSENT_REQUIRED || access == GoogleAccess.TEMPORARY_FAILURE) {
+            TextButton(onClick = { authorizeSaved(false) }, enabled = !busy) {
+                Text("Подтвердить доступ сохранённого аккаунта")
+            }
         }
         model.googleMessage?.let { Text(it) }
         model.googleProgress?.let {
@@ -266,6 +272,11 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
         }
     }
     TextButton(onClick = { coverage = !coverage }, enabled = first != null && !busy) { Text("Покрытие периода") }
+    if (pendingReady && connection.id in model.state.schedule.connections &&
+        pending?.mode in setOf(HealthSyncMode.INCREMENTAL, HealthSyncMode.MISSING)) {
+        Text("Автосбор ждёт завершения ручной синхронизации. Продолжите её с сохранённой позиции.",
+            style = MaterialTheme.typography.bodySmall)
+    }
     if (online && first != null) {
         val continued = pending?.takeIf { it.first == first }
         fun start(mode: HealthSyncMode) = model.collectGoogle(connection, HealthPeriod(first, LocalDate.now(), mode))

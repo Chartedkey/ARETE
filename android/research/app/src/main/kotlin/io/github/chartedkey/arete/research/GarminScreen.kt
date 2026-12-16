@@ -21,7 +21,6 @@ import io.github.chartedkey.arete.research.connectors.garmin.validGarminKey
 import io.github.chartedkey.arete.research.core.Connection
 import io.github.chartedkey.arete.research.core.Availability
 import io.github.chartedkey.arete.research.core.ConnectionState
-import io.github.chartedkey.arete.research.core.HistoryItem
 import io.github.chartedkey.arete.research.core.MetricId
 import java.time.LocalDate
 import java.time.ZoneId
@@ -51,7 +50,6 @@ internal fun GarminEntryCard(dark: Boolean, enabled: Boolean, connect: () -> Uni
 internal fun GarminCard(
     connection: Connection,
     status: GarminStatus?,
-    history: List<HistoryItem>,
     labels: Map<MetricId, String>,
     dark: Boolean,
     busy: Boolean,
@@ -66,8 +64,7 @@ internal fun GarminCard(
     val start = parseDay(date)
     var coverageStart by remember { mutableStateOf<LocalDate?>(null) }
     val retryAt = status?.retryAt?.takeIf { it.isAfter(java.time.Instant.now()) }
-    val measured = history.asSequence().filter { it.source.connectionId == connection.id && !it.source.synthetic }
-        .mapNotNull { labels[it.measurement.metricId] }.toSet()
+    val measured = status?.metrics.orEmpty().mapNotNull { labels[it] }.toSet()
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(connection.label, style = MaterialTheme.typography.titleLarge,

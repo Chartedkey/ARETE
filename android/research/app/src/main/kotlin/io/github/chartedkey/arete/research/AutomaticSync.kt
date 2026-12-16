@@ -16,7 +16,21 @@ import kotlinx.coroutines.sync.withLock
 
 internal enum class SyncQueue(val provider: ProviderId) { GARMIN(GARMIN_PROVIDER), FITBIT(GOOGLE_HEALTH) }
 internal enum class SyncStream { HEALTH, TRAINING }
-internal data class AutoStatus(val at: Instant, val result: AutoResult)
+internal data class AutoStatus(val at: Instant, val result: AutoResult, val accessIssue: GoogleAccessIssue? = null) {
+    // Keep the first and last fields compatible with 0.4.5.
+    fun encode() = listOfNotNull(at.toString(), accessIssue?.name, result.name).joinToString("|")
+
+    companion object {
+        fun read(raw: String): AutoStatus {
+            val fields = raw.split('|')
+            val issue = if (fields.size == 3) GoogleAccessIssue.entries.find { it.name == fields[1] } else null
+            return AutoStatus(Instant.parse(fields.first()), AutoResult.valueOf(fields.last()), issue)
+        }
+    }
+}
+
+private class AccessUnavailable(val issue: GoogleAccessIssue) : IllegalStateException()
+
 internal data class SyncActivity(val progress: Map<ConnectionId, String> = emptyMap(), val revision: Long = 0)
 
 internal class AutomaticSync(
@@ -33,7 +47,12 @@ internal class AutomaticSync(
     suspend fun <T> manual(queue: SyncQueue, operation: suspend () -> T): T {
         val gate = locks.getValue(queue)
         if (!gate.tryLock()) throw SyncInProgress()
-        try { return operation() } finally { gate.unlock() }
+        try {
+            return operation()
+        } finally {
+            gate.unlock()
+            if (queue == SyncQueue.FITBIT) activity.update { it.copy(revision = it.revision + 1) }
+        }
     }
 
     suspend fun schedule() = SyncSchedule.read(repo.setting(SyncSchedule.KEY))
@@ -60,10 +79,32 @@ internal class AutomaticSync(
         if (options.connections.isNotEmpty()) scheduleWork(options, reset = false, force = force)
     }
 
+    private val recoveryWork = "research.sync.FITBIT.recovered"
+
+    private fun constraints(options: SyncSchedule) = Constraints.Builder().setRequiredNetworkType(
+        if (options.unmetered) NetworkType.UNMETERED else NetworkType.CONNECTED
+    ).build()
+
+    // Do not replace an active download, bypass network constraints or change the periodic cadence.
+    suspend fun onGoogleRestored() = scheduling.withLock {
+        val options = schedule()
+        if (options.connections.isEmpty()) return@withLock
+        val connection = repo.connections().singleOrNull {
+            it.provider == GOOGLE_HEALTH && it.id in options.connections && it.state == ConnectionState.CONNECTED &&
+                it.account != null && it.account == session.owner
+        } ?: return@withLock
+        if (status(connection.id, SyncStream.HEALTH)?.accessIssue == null) return@withLock
+        manager.enqueueUniqueWork(recoveryWork, ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<ResearchSyncWorker>().setConstraints(constraints(options))
+                .setInputData(workDataOf("queue" to SyncQueue.FITBIT.name, "recovered" to true))
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES).build())
+        Unit
+    }
+
     private suspend fun scheduleWork(options: SyncSchedule, reset: Boolean, force: Boolean = false) {
         val connections = repo.connections()
-        val network = if (options.unmetered) NetworkType.UNMETERED else NetworkType.CONNECTED
-        val constraints = Constraints.Builder().setRequiredNetworkType(network).build()
+        val constraints = constraints(options)
+        if (reset) manager.cancelUniqueWork(recoveryWork)
         for (queue in SyncQueue.entries) {
             val name = "research.sync.${queue.name}"
             val now = "$name.now"
@@ -92,8 +133,7 @@ internal class AutomaticSync(
     private fun key(id: ConnectionId, stream: SyncStream) = "auto.${id.value}.${stream.name}"
 
     suspend fun status(id: ConnectionId, stream: SyncStream): AutoStatus? {
-        val fields = repo.setting(key(id, stream) + ".result")?.takeIf { it.isNotBlank() }?.split('|') ?: return null
-        return AutoStatus(Instant.parse(fields.first()), AutoResult.valueOf(fields.last()))
+        return repo.setting(key(id, stream) + ".result")?.takeIf { it.isNotBlank() }?.let(AutoStatus::read)
     }
 
     private suspend fun put(key: String, value: String) =
@@ -103,7 +143,7 @@ internal class AutomaticSync(
         activity.update { it.copy(progress = it.progress + (id to text)) }
     }
 
-    suspend fun run(queue: SyncQueue, force: Boolean, retrying: Boolean = false): Boolean {
+    suspend fun run(queue: SyncQueue, force: Boolean, retrying: Boolean = false, recovered: Boolean = false): Boolean {
         val lock = locks.getValue(queue)
         if (!lock.tryLock()) return false
         try {
@@ -121,15 +161,23 @@ internal class AutomaticSync(
                     if (schedule() != options) return false
                     val previous = status(id, stream)
                     val resume = retrying && previous?.result in setOf(AutoResult.PENDING, AutoResult.FAILED)
-                    if (!force && !resume && !syncDue(previous?.at, Instant.now(), options.minutes)) continue
+                    if (recovered && !retrying) {
+                        if (queue != SyncQueue.FITBIT || previous?.accessIssue == null || previous.result != AutoResult.FAILED ||
+                            session.access.value != GoogleAccess.ACTIVE || session.owner == null || session.owner != connection.account) continue
+                    } else if (!force && !resume && !syncDue(previous?.at, Instant.now(), options.minutes)) continue
                     publish(id, "Подготовка")
                     try {
+                        var issue: GoogleAccessIssue? = null
                         val result = try {
                             collect(connection, stream, options, today)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (e: Exception) {
                             when (e) {
+                                is AccessUnavailable -> {
+                                    issue = e.issue
+                                    AutoResult.FAILED
+                                }
                                 is GarminFailure -> when (e.problem) {
                                     SourceFailure.AuthorizationRequired -> AutoResult.ACCESS
                                     is SourceFailure.RateLimited -> AutoResult.LIMITED
@@ -144,7 +192,7 @@ internal class AutomaticSync(
                             }
                         }
                         if (schedule() != options) return false
-                        put(key(id, stream) + ".result", "${Instant.now()}|${result.name}")
+                        put(key(id, stream) + ".result", AutoStatus(Instant.now(), result, issue).encode())
                         if (result in setOf(AutoResult.FAILED, AutoResult.PENDING)) retry = true
                         if (result == AutoResult.ACCESS || result == AutoResult.LIMITED) break
                     } finally {
@@ -168,7 +216,8 @@ internal class AutomaticSync(
         if (google) {
             when (googleSync.restoreAccess()) {
                 GoogleAccess.ACTIVE -> if (session.owner != connection.account) return AutoResult.ACCESS
-                GoogleAccess.TEMPORARY_FAILURE, GoogleAccess.PLAY_SERVICES_UNAVAILABLE -> return AutoResult.FAILED
+                GoogleAccess.TEMPORARY_FAILURE, GoogleAccess.PLAY_SERVICES_UNAVAILABLE ->
+                    throw AccessUnavailable(session.issue ?: GoogleAccessIssue.UNKNOWN)
                 else -> return AutoResult.ACCESS
             }
         }
@@ -239,7 +288,8 @@ class ResearchSyncWorker(context: Context, params: WorkerParameters) : Coroutine
         val sync = (applicationContext as ResearchApplication).automaticSync
         val retry = try {
             withTimeoutOrNull(8 * 60_000L) {
-                sync.run(queue, inputData.getBoolean("force", false) && runAttemptCount == 0, retrying = runAttemptCount > 0)
+                sync.run(queue, inputData.getBoolean("force", false) && runAttemptCount == 0, retrying = runAttemptCount > 0,
+                    recovered = inputData.getBoolean("recovered", false))
             } ?: true
         } catch (cancelled: CancellationException) {
             throw cancelled

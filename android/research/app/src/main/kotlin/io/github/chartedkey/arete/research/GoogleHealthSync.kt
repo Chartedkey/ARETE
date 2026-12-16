@@ -22,6 +22,8 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
+private class GoogleConnectionWriteFailure : IllegalStateException()
+
 internal enum class HealthSyncMode { FULL, INCREMENTAL, MISSING }
 
 internal data class HealthPeriod(val first: LocalDate, val last: LocalDate, val mode: HealthSyncMode)
@@ -70,27 +72,44 @@ internal class GoogleHealthSync(
             it.state != ConnectionState.DISCONNECTED
     }
 
-    /** Can also be called by a worker. No UI, provider data fetch or scheduling is triggered here. */
-    suspend fun restoreAccess(): GoogleAccess = mutex.withLock {
-        if (session.owner != null) return@withLock session.access.value
+    @Volatile private var restoreGeneration = 0L
+
+    /** A worker queued during a foreground restore shares its result, including temporary failure. */
+    suspend fun restoreAccess(): GoogleAccess {
+        val generation = restoreGeneration
+        return mutex.withLock {
+            if (session.owner != null || generation != restoreGeneration) return@withLock session.access.value
+            restoreLocked().also { restoreGeneration++ }
+        }
+    }
+
+    private suspend fun restoreLocked(): GoogleAccess {
         val binding = try {
             savedAccount()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return@withLock session.report(GoogleAccess.STORAGE_ERROR)
-        } ?: return@withLock session.report(GoogleAccess.NO_SELECTION)
+            return session.report(GoogleAccess.STORAGE_ERROR)
+        } ?: return session.report(GoogleAccess.NO_SELECTION)
 
-        if (binding.connection() == null) return@withLock session.report(GoogleAccess.NO_SELECTION)
-        try {
+        if (binding.connection() == null) return session.report(GoogleAccess.NO_SELECTION)
+        return try {
             session.restore(binding) {
-                updater.coordinatedWrite { repo.setConnectionState(binding.connection, ConnectionState.CONNECTED) }
+                try {
+                    updater.coordinatedWrite { repo.setConnectionState(binding.connection, ConnectionState.CONNECTED) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    throw GoogleConnectionWriteFailure()
+                }
             }
         } catch (cancelled: CancellationException) {
             session.report(GoogleAccess.TEMPORARY_FAILURE)
             throw cancelled
+        } catch (_: GoogleConnectionWriteFailure) {
+            session.report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.STORAGE)
         } catch (_: Exception) {
-            session.report(GoogleAccess.TEMPORARY_FAILURE)
+            session.report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.UNKNOWN)
         }
     }
 
@@ -167,7 +186,7 @@ internal class GoogleHealthSync(
     }
 
     suspend fun collect(connection: Connection, period: HealthPeriod, scheduled: Boolean = false,
-                        progress: (String) -> Unit): String = mutex.withLock {
+                        recovery: GooglePageRecovery? = null, progress: (String) -> Unit): String = mutex.withLock {
         require(connection.provider == GOOGLE_HEALTH && connection.account != null && connection.account == activeOwner())
         check(repo.connections().any {
             it.id == connection.id && it.provider == GOOGLE_HEALTH && it.account == connection.account &&
@@ -183,7 +202,7 @@ internal class GoogleHealthSync(
         var attached = false
         pageDiagnostics.update { it - connection.id }
         try {
-            val result = runPlan(connection, attempt, scheduled, progress) { attached = true }
+            val result = runPlan(connection, attempt, scheduled, recovery, progress) { attached = true }
             val totals = repo.stats(source)
             val state = when (result) {
                 HealthSyncOutcome.COMPLETED -> SyncResult.DONE
@@ -203,7 +222,8 @@ internal class GoogleHealthSync(
         }
     }
 
-    private suspend fun runPlan(connection: Connection, attempt: HealthAttempt, scheduled: Boolean, progress: (String) -> Unit,
+    private suspend fun runPlan(connection: Connection, attempt: HealthAttempt, scheduled: Boolean,
+                                recovery: GooglePageRecovery?, progress: (String) -> Unit,
                                 onPlanReady: () -> Unit): HealthSyncOutcome {
         val (first, last, mode) = attempt.period
         val today = currentDay()
@@ -290,7 +310,18 @@ internal class GoogleHealthSync(
                 }
             }
             val result = try {
-                val response = fetchPage(window, position.token)
+                val token = position.token
+                val response = if (recovery == null) fetchPage(window, token) else recovery.fetch(
+                    waiting = { problem ->
+                        publish(diagnostic.copy(reason = problem.reason, http = problem.http))
+                        progress("Нет связи с Google Health. Ждём восстановления сети до минуты · ${window.resource.path} · страница ${diagnostic.page}")
+                    },
+                    request = {
+                        if (diagnostic.reason != null) publish(HealthSyncDiagnostic(window.resource, window.first,
+                            window.endExclusive.minusDays(1), position.page + 1))
+                        fetchPage(window, token)
+                    },
+                )
                 publish(diagnostic.copy(stage = HealthSyncStage.NORMALIZATION, http = response.http))
                 runInterruptible(Dispatchers.Default) { adapter.normalize(window, response.json, source.value) }
             } catch (failure: HealthFailure) {
@@ -299,7 +330,7 @@ internal class GoogleHealthSync(
                     else -> diagnostic.stage
                 }
                 publish(diagnostic.copy(stage = stage, reason = failure.reason,
-                    http = if (failure.http.status == null && failure.http.responseBytes == null) diagnostic.http else failure.http))
+                    http = if (failure.http.status == null && failure.http.responseBytes == null && failure.http.network == null) diagnostic.http else failure.http))
                 // A temporary network loss must not turn every remaining resource into a failed day.
                 if (scheduled && failure.reason == HealthReason.NETWORK && failure.status !in 500..599) throw failure
                 val status = when (failure.status) {
@@ -539,7 +570,7 @@ internal data class HealthPosition(val index: Int = 0, val page: Int = 0, val to
 
 
 private fun HealthSyncDiagnostic.event(state: SyncResult) = SyncEvent(state, status = http.status,
-    bytes = http.responseBytes?.toLong(), resource = resource, stage = stage, reason = reason,
+    bytes = http.responseBytes?.toLong(), resource = resource, stage = stage, reason = reason, network = http.network,
     page = SyncPage(first, last, page, received, processed, rejected))
 
 /** Keep the token set only for this window. Persisted page count also limits cycles across restarts. */

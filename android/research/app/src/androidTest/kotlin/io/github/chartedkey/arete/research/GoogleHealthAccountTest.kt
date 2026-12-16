@@ -8,6 +8,10 @@ import io.github.chartedkey.arete.research.core.*
 import io.github.chartedkey.arete.research.data.RoomResearchRepository
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -105,8 +109,25 @@ class GoogleHealthAccountTest {
         val binding = repo.setting(key)
         val session = session()
         val sync = sync(session)
-        player.issue = { _, _ -> throw IOException("Synthetic offline") }
-        assertEquals(GoogleAccess.TEMPORARY_FAILURE, sync.restoreAccess())
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        player.issue = { _, _ ->
+            calls++
+            started.complete(Unit)
+            release.await()
+            throw IOException("Synthetic offline")
+        }
+        coroutineScope {
+            val foreground = async { sync.restoreAccess() }
+            started.await()
+            val worker = async(start = CoroutineStart.UNDISPATCHED) { sync.restoreAccess() }
+            release.complete(Unit)
+            assertEquals(GoogleAccess.TEMPORARY_FAILURE, foreground.await())
+            assertEquals(GoogleAccess.TEMPORARY_FAILURE, worker.await())
+        }
+        assertEquals(1, calls)
+        assertEquals(GoogleAccessIssue.PLAY_NETWORK, session.issue)
         assertNull(session.current())
         assertEquals(binding, repo.setting(key))
         player.issue = { _, _ -> null }
@@ -120,7 +141,13 @@ class GoogleHealthAccountTest {
         assertEquals(binding, repo.setting(key))
         player.issue = { _, _ -> fresh }
         assertEquals(GoogleAccess.ACTIVE, sync.restoreAccess())
+        assertNull(session.issue)
         assertEquals(owner, session.owner)
+        val profileOffline = GoogleHealthSession(app, player) { throw IOException("synthetic-secret") }
+        assertEquals(GoogleAccess.TEMPORARY_FAILURE, sync(profileOffline).restoreAccess())
+        assertEquals(GoogleAccessIssue.IDENTITY_NETWORK, profileOffline.issue)
+        assertNull(profileOffline.owner)
+        assertEquals(binding, repo.setting(key))
     }
 
     @Test fun expiredTokenIsClearedAndRenewedWithoutChangingAccount() = fixture {
@@ -248,7 +275,19 @@ class GoogleHealthAccountTest {
         val key = "auto.${id.value}.HEALTH"
         try {
             repo.putSetting(SyncSchedule.KEY, SyncSchedule(first, setOf(id)).encode())
+            player.issue = { _, _ -> throw IOException("synthetic-secret") }
             assertTrue(sync.run(SyncQueue.FITBIT, false))
+            assertEquals(0, requests)
+            assertNull(importer.pendingPlan(id))
+            assertEquals(GoogleAccessIssue.PLAY_NETWORK, sync.status(id, SyncStream.HEALTH)?.accessIssue)
+            assertFalse(checkNotNull(repo.setting("$key.result")).contains("synthetic-secret"))
+            assertFalse(sync.run(SyncQueue.FITBIT, false, recovered = true))
+            assertEquals(0, requests)
+            player.issue = { _, _ -> fresh }
+            assertEquals(GoogleAccess.ACTIVE, importer.restoreAccess())
+            assertTrue(sync.run(SyncQueue.FITBIT, false, recovered = true))
+            assertNull(sync.status(id, SyncStream.HEALTH)?.accessIssue)
+            assertFalse(sync.run(SyncQueue.FITBIT, false, recovered = true))
             assertEquals(1, requests)
             assertNotNull(importer.pendingPlan(id))
             assertFalse(sync.run(SyncQueue.FITBIT, false))

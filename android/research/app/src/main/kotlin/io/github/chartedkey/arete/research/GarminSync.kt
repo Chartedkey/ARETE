@@ -14,7 +14,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
 internal data class GarminStatus(val start: LocalDate?, val lastSuccess: Instant?, val retryAt: Instant?,
-    val resumeMode: GarminSyncMode?, val totals: SyncTotals)
+    val resumeMode: GarminSyncMode?, val totals: SyncTotals, val metrics: List<MetricId>)
 internal class GarminSyncBusy : IllegalStateException()
 internal data class GarminCoverageReport(val first: LocalDate, val last: LocalDate,
     val metrics: Map<MetricId, Map<Availability, Int>>)
@@ -63,6 +63,7 @@ internal class GarminSync(
             retryAt(),
             GarminPosition.decode(checkpoint?.nextCursor)?.let { GarminPlan.restore(encodedPlan)?.mode },
             repository.syncTotals(source(id)),
+            repository.reports.metrics(source(id)),
         )
     }
 

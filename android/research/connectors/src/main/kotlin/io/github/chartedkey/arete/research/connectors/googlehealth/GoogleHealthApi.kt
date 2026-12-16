@@ -92,7 +92,19 @@ data class HealthWindow(val resource: HealthResource, val first: LocalDate, val 
 }
 
 internal class HealthRequest(val path: String, val query: Map<String, String> = emptyMap(), val body: JSONObject? = null)
-data class HealthHttpInfo(val status: Int? = null, val responseBytes: Int? = null, val declaredSize: Boolean = false)
+enum class HealthNetworkIssue { DNS, TIMEOUT, TLS, CONNECT, INTERRUPTED, IO }
+
+internal fun IOException.networkIssue(): HealthNetworkIssue = when (this) {
+    is java.net.UnknownHostException -> HealthNetworkIssue.DNS
+    is java.net.SocketTimeoutException -> HealthNetworkIssue.TIMEOUT
+    is javax.net.ssl.SSLException -> HealthNetworkIssue.TLS
+    is java.net.ConnectException, is java.net.NoRouteToHostException -> HealthNetworkIssue.CONNECT
+    is java.io.EOFException, is java.io.InterruptedIOException, is java.net.SocketException -> HealthNetworkIssue.INTERRUPTED
+    else -> HealthNetworkIssue.IO
+}
+
+data class HealthHttpInfo(val status: Int? = null, val responseBytes: Int? = null, val declaredSize: Boolean = false,
+                          val network: HealthNetworkIssue? = null)
 
 enum class HealthReason {
     HTTP_STATUS, AUTH_REQUIRED, SCOPE_DENIED, NETWORK, BODY_READ, BODY_LIMIT, INVALID_UTF8, INVALID_JSON,
@@ -161,8 +173,9 @@ internal class HealthHttpsTransport : HealthTransport {
                 }
             } catch (failure: HealthFailure) {
                 throw failure
-            } catch (_: IOException) {
-                throw HealthFailure(503, reason = HealthReason.BODY_READ, http = HealthHttpInfo(status, data.size()))
+            } catch (failure: IOException) {
+                throw HealthFailure(503, reason = HealthReason.BODY_READ,
+                    http = HealthHttpInfo(status, data.size(), network = failure.networkIssue()))
             }
             val info = HealthHttpInfo(status, data.size())
             val text = try {
@@ -220,10 +233,12 @@ class GoogleHealthApi internal constructor(
                 if (failure.status !in 500..599) throw failure
                 transportFailure = failure
                 HealthResponse(failure.status, retryAt = failure.retryAt, http = failure.http)
-            } catch (_: IOException) {
-                transportFailure = HealthFailure(503, reason = HealthReason.NETWORK)
-                HealthResponse(503, http = HealthHttpInfo())
+            } catch (failure: IOException) {
+                val info = HealthHttpInfo(network = failure.networkIssue())
+                transportFailure = HealthFailure(503, reason = HealthReason.NETWORK, http = info)
+                HealthResponse(503, http = info)
             }
+            if (transportFailure != null && response.http.network == HealthNetworkIssue.TLS) throw transportFailure
             if (response.status == 401 && !refreshed && attempt < 2) {
                 refreshed = true
                 grant = credentials.refresh(grant) ?: throw HealthFailure(401, reason = HealthReason.AUTH_REQUIRED, http = response.http)

@@ -37,6 +37,21 @@ internal enum class GoogleAccess {
     TEMPORARY_FAILURE, PLAY_SERVICES_UNAVAILABLE, STORAGE_ERROR,
 }
 
+// Only these categories may reach the report. Never include provider messages or account details.
+internal enum class GoogleAccessIssue(val label: String) {
+    PLAY_UNAVAILABLE("Google Play services недоступны"),
+    PLAY_NETWORK("Нет связи с Google Play services"),
+    PLAY_AUTH("Ошибка получения доступа через Google Play services"),
+    PLAY_TIMEOUT("Google Play services не ответили вовремя"),
+    IDENTITY_NETWORK("Нет связи с сервисом проверки владельца Google Health"),
+    IDENTITY_TIMEOUT("Истекло время проверки владельца Google Health"),
+    IDENTITY_LIMIT("Лимит запросов проверки владельца Google Health"),
+    IDENTITY_SERVICE("Сервис проверки владельца Google Health недоступен"),
+    IDENTITY_RESPONSE("Не удалось проверить ответ Google Health"),
+    STORAGE("Не удалось сохранить состояние подключения"),
+    UNKNOWN("Не удалось восстановить доступ Google Health"),
+}
+
 internal class GoogleAuthorization(val account: Account, val scopes: Set<HealthScope>, val expected: GoogleHealthAccount? = null) {
     init { require(account.type == "com.google" && account.name.isNotBlank()) }
 }
@@ -92,6 +107,8 @@ internal class GoogleHealthSession(
     @Volatile private var active: Session? = null
     private val status = MutableStateFlow(GoogleAccess.NO_SELECTION)
     val access = status.asStateFlow()
+    @Volatile var issue: GoogleAccessIssue? = null
+        private set
     val owner get() = active?.owner
     val scopes get() = active?.grant?.scopes.orEmpty()
     val diagnostic get() = active?.grant?.diagnostic == true
@@ -103,10 +120,12 @@ internal class GoogleHealthSession(
     fun activate(owner: AccountRef, grant: HealthGrant, binding: GoogleHealthAccount?) {
         check(if (grant.diagnostic) binding == null else binding?.owner == owner)
         active = Session(owner, grant, binding)
+        issue = null
         status.value = if (grant.diagnostic) GoogleAccess.DIAGNOSTIC else GoogleAccess.ACTIVE
     }
 
-    fun report(result: GoogleAccess): GoogleAccess {
+    fun report(result: GoogleAccess, problem: GoogleAccessIssue? = null): GoogleAccess {
+        issue = problem
         status.value = result
         return result
     }
@@ -135,27 +154,32 @@ internal class GoogleHealthSession(
     private suspend fun authorize(binding: GoogleHealthAccount, rejected: HealthGrant? = null,
                                   commit: suspend () -> Unit = {}): HealthGrant? {
         if (!available) {
-            report(GoogleAccess.PLAY_SERVICES_UNAVAILABLE)
+            report(GoogleAccess.PLAY_SERVICES_UNAVAILABLE, GoogleAccessIssue.PLAY_UNAVAILABLE)
             return null
         }
+        var checkingIdentity = false
         return try {
             val renewed = withTimeoutOrNull(25_000) {
                 if (rejected != null) google.clear(rejected)
                 val first = requestGrant(binding) ?: return@withTimeoutOrNull null
                 try {
+                    checkingIdentity = true
                     verifyOwner(binding, first)
                     first
                 } catch (failure: HealthFailure) {
                     if (failure.status != 401 || rejected != null) throw failure
                     // A cached token can already be invalid when the process starts.
+                    checkingIdentity = false
                     google.clear(first)
                     val retry = requestGrant(binding) ?: return@withTimeoutOrNull null
+                    checkingIdentity = true
                     verifyOwner(binding, retry)
                     retry
                 }
             }
             if (renewed == null) {
-                if (access.value != GoogleAccess.CONSENT_REQUIRED) report(GoogleAccess.TEMPORARY_FAILURE)
+                if (access.value != GoogleAccess.CONSENT_REQUIRED) report(GoogleAccess.TEMPORARY_FAILURE,
+                    if (checkingIdentity) GoogleAccessIssue.IDENTITY_TIMEOUT else GoogleAccessIssue.PLAY_TIMEOUT)
                 return null
             }
             commit()
@@ -165,19 +189,29 @@ internal class GoogleHealthSession(
             report(GoogleAccess.ACCOUNT_CHANGED)
             null
         } catch (failure: ApiException) {
-            report(when (failure.statusCode) {
-                CommonStatusCodes.SIGN_IN_REQUIRED, CommonStatusCodes.RESOLUTION_REQUIRED -> GoogleAccess.CONSENT_REQUIRED
-                CommonStatusCodes.INVALID_ACCOUNT -> GoogleAccess.ACCOUNT_CHANGED
-                else -> GoogleAccess.TEMPORARY_FAILURE
-            })
+            when (failure.statusCode) {
+                CommonStatusCodes.SIGN_IN_REQUIRED, CommonStatusCodes.RESOLUTION_REQUIRED -> report(GoogleAccess.CONSENT_REQUIRED)
+                CommonStatusCodes.INVALID_ACCOUNT -> report(GoogleAccess.ACCOUNT_CHANGED)
+                CommonStatusCodes.NETWORK_ERROR -> report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.PLAY_NETWORK)
+                CommonStatusCodes.TIMEOUT -> report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.PLAY_TIMEOUT)
+                else -> report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.PLAY_AUTH)
+            }
             null
         } catch (failure: HealthFailure) {
             val requiresConsent = failure.status in setOf(401, 403)
-            report(if (requiresConsent) GoogleAccess.CONSENT_REQUIRED else GoogleAccess.TEMPORARY_FAILURE)
+            if (requiresConsent) report(GoogleAccess.CONSENT_REQUIRED)
+            else report(GoogleAccess.TEMPORARY_FAILURE, when {
+                !checkingIdentity -> GoogleAccessIssue.PLAY_AUTH
+                failure.reason == HealthReason.NETWORK -> GoogleAccessIssue.IDENTITY_NETWORK
+                failure.status == 429 -> GoogleAccessIssue.IDENTITY_LIMIT
+                failure.status in 500..599 -> GoogleAccessIssue.IDENTITY_SERVICE
+                else -> GoogleAccessIssue.IDENTITY_RESPONSE
+            })
             if (rejected != null && !requiresConsent) throw failure
             null
         } catch (_: IOException) {
-            report(GoogleAccess.TEMPORARY_FAILURE)
+            report(GoogleAccess.TEMPORARY_FAILURE,
+                if (checkingIdentity) GoogleAccessIssue.IDENTITY_NETWORK else GoogleAccessIssue.PLAY_NETWORK)
             if (rejected != null) throw HealthFailure(503, reason = HealthReason.NETWORK)
             null
         }

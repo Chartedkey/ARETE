@@ -33,5 +33,6 @@ internal fun healthDiagnosticText(value: HealthSyncDiagnostic): String = buildSt
     appendLine("${value.stage.label} · HTTP ${value.http.status ?: "—"} · $sizeLabel ${value.http.responseBytes ?: "—"}")
     append("Получено ${value.received ?: "—"}, обработано ${value.processed ?: "—"}, отклонено ${value.rejected ?: "—"}")
     value.partial?.takeIf { it > 0 }?.let { append(", с пропусками $it") }
+    value.http.network?.let { append("\nСеть · ${it.name}") }
     value.reason?.let { append("\nКод причины · ${it.name}") }
 }

@@ -53,14 +53,15 @@ internal data class SyncEvent(
     val reason: HealthReason? = null, val fit: FitDownloadStage? = null, val endpoint: GarminEndpoint? = null,
     val stats: SyncStats? = null, val page: SyncPage? = null, val trainingList: Boolean = false,
     val attempt: HealthAttempt? = null, val coros: CorosResource? = null, val gap: CorosGap? = null,
+    val network: HealthNetworkIssue? = null,
 ) {
     fun json() = JSONObject().put("state", state.name).put("at", time.toString()).put("http", status)
         .put("bytes", bytes).put("resource", resource?.name).put("stage", stage?.name)
-        .put("reason", reason?.name).put("fit", fit?.name).put("endpoint", endpoint?.name).put("counts", stats?.json())
+        .put("network", network?.name).put("reason", reason?.name).put("fit", fit?.name).put("endpoint", endpoint?.name).put("counts", stats?.json())
         .put("coros", coros?.name).put("gap", gap?.name)
         .put("page", page?.json()).put("trainingList", trainingList).put("attempt", attempt?.json())
 
-    fun text() = listOfNotNull(time, state, coros?.tool, gap, resource?.path, endpoint, "Список тренировок Garmin".takeIf { trainingList }, stage?.label, reason, fit,
+    fun text() = listOfNotNull(time, state, coros?.tool, gap, resource?.path, endpoint, "Список тренировок Garmin".takeIf { trainingList }, stage?.label, reason, network, fit,
         status?.let { "HTTP $it" }, bytes?.let { "байт $it" }, page?.text(), stats?.text()).joinToString(" · ")
 
     companion object {
@@ -74,7 +75,8 @@ internal data class SyncEvent(
             row.optJSONArray("counts")?.let(SyncStats::read), row.optJSONObject("page")?.let(SyncPage::read), row.optBoolean("trainingList"),
             row.optJSONObject("attempt")?.let(HealthAttempt::read),
             (row.opt("coros") as? String)?.let(CorosResource::valueOf),
-            (row.opt("gap") as? String)?.let(CorosGap::valueOf))
+            (row.opt("gap") as? String)?.let(CorosGap::valueOf),
+            HealthNetworkIssue.entries.find { it.name == row.opt("network") })
     }
 }
 
