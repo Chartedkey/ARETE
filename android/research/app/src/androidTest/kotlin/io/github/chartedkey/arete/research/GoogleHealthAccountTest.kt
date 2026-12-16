@@ -301,6 +301,8 @@ class GoogleHealthAccountTest {
             for (n in listOf(64, 63, 63)) {
                 pulse = n
                 repo.putSetting(key, SyncCalendar(first, today, first.plusDays(1)).encode())
+                repo.putSetting("$key.result", "")
+                assertFalse(sync.run(SyncQueue.FITBIT, false))
                 assertFalse(sync.run(SyncQueue.FITBIT, true))
                 val rows = repo.comparison(first, today, listOf(field)).filter { it.sourceId == source.value }
                 assertEquals(listOf(n.toDouble()), rows.map { it.value })
