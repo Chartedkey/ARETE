@@ -27,11 +27,19 @@ def visible_nodes():
 
 def find(label, prefix=False):
     for _ in range(10):
-        for node in visible_nodes():
+        try:
+            nodes = visible_nodes()
+        except (ET.ParseError, subprocess.CalledProcessError):
+            time.sleep(1)
+            continue
+        for node in nodes:
             text = node.attrib.get("text", "")
-            if text == label or prefix and text.startswith(label):
+            # Compose can expose the text of a clickable row as one accessibility node.
+            fields = re.split(r", |\n", text)
+            if text == label or label in fields or prefix and text.startswith(label):
                 return node
         time.sleep(1)
+    print(f"::error::Synthetic Android screen missing expected label {label!r}", flush=True)
     raise RuntimeError(f"Emulator UI did not show {label!r}")
 
 
@@ -96,8 +104,17 @@ def capture_dashboard(output):
     tap("Сравнение")
     find("7 ч 39 мин")
     (output / "comparison.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    find("Дней с данными · 7 из 7")
     tap("14 дн.")
     find("Дней с данными · 7 из 14")
+    tap("Ночь и пульс")
+    find("Общих окон · 108 из 108")
+    (output / "night.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+    tap("Закрыть")
+    find("Дней с данными · 7 из 14")
+    tap("7 ч 39 мин")
+    find("Среднее · общих дней 6 из 14")
+    (output / "trend.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
 
 
 if __name__ == "__main__":
@@ -107,7 +124,13 @@ if __name__ == "__main__":
     elif action == "verify":
         verify_migrated_history()
     elif action == "dashboard":
-        capture_dashboard(Path(sys.argv[2]))
+        output = Path(sys.argv[2])
+        try:
+            capture_dashboard(output)
+        except Exception as error:
+            print(f"::error::Dashboard capture failed ({type(error).__name__})", flush=True)
+            (output / "dashboard-failure.png").write_bytes(adb("exec-out", "screencap", "-p", binary=True))
+            raise
     elif action == "capture":
         output = Path(sys.argv[2])
         capture_training(output)
