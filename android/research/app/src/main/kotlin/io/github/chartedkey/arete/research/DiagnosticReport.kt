@@ -51,6 +51,8 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
             appendLine("COROS MCP · этап=${it.stage} · HTTP=${it.httpStatus ?: "—"} · ошибка=${it.problem}$format")
         }
         appendLine("Google Play Services · ${googleSession.available}")
+        appendLine("Google Health · доступ сейчас · ${googleSession.access.value.name}")
+        googleSession.issue?.let { appendLine("Восстановление доступа · $it") }
         appendLine("Garmin: счётчики записей относятся к нормализованным измерениям. Google Health: к записям API.")
         appendLine("EMPTY — нет измерений, PARTIAL — неполно, ERROR — ошибка загрузки, DENIED — отказ доступа.")
         appendLine("Google Health · DONE — план закрыт, GAPS — закрыт с пропусками, включая EMPTY, PENDING — есть незакрытые окна или курсор.")
@@ -70,6 +72,12 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
                 repo.syncTotals(id), settings[statsKey(id)]?.let { SyncStats.read(org.json.JSONArray(it)) }, events, plan))
             repo.latestMeasurement(id)?.let { appendLine("Последнее измерение с подтверждённым временем · $it") }
             if (source.synthetic) continue
+            if (connection.autoSupported) {
+                for (stream in SyncStream.entries) automaticSync.status(connection.id, stream)?.let {
+                    val issue = it.accessIssue?.let { cause -> " · восстановление доступа · $cause" }.orEmpty()
+                    appendLine("Автосбор · $stream · ${it.at} · ${it.result}$issue")
+                }
+            }
             if (connection.provider == GOOGLE_HEALTH) {
                 appendLine(when {
                     googleSession.owner == null || connection.account != googleSession.owner -> "Нет активной сессии Google"

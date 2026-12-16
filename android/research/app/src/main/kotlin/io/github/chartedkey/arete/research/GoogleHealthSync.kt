@@ -22,6 +22,8 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
+private class GoogleConnectionWriteFailure : IllegalStateException()
+
 internal enum class HealthSyncMode { FULL, INCREMENTAL, MISSING }
 
 internal data class HealthPeriod(val first: LocalDate, val last: LocalDate, val mode: HealthSyncMode)
@@ -70,27 +72,44 @@ internal class GoogleHealthSync(
             it.state != ConnectionState.DISCONNECTED
     }
 
-    /** Can also be called by a worker. No UI, provider data fetch or scheduling is triggered here. */
-    suspend fun restoreAccess(): GoogleAccess = mutex.withLock {
-        if (session.owner != null) return@withLock session.access.value
+    @Volatile private var restoreGeneration = 0L
+
+    /** A worker queued during a foreground restore shares its result, including temporary failure. */
+    suspend fun restoreAccess(): GoogleAccess {
+        val generation = restoreGeneration
+        return mutex.withLock {
+            if (session.owner != null || generation != restoreGeneration) return@withLock session.access.value
+            restoreLocked().also { restoreGeneration++ }
+        }
+    }
+
+    private suspend fun restoreLocked(): GoogleAccess {
         val binding = try {
             savedAccount()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return@withLock session.report(GoogleAccess.STORAGE_ERROR)
-        } ?: return@withLock session.report(GoogleAccess.NO_SELECTION)
+            return session.report(GoogleAccess.STORAGE_ERROR)
+        } ?: return session.report(GoogleAccess.NO_SELECTION)
 
-        if (binding.connection() == null) return@withLock session.report(GoogleAccess.NO_SELECTION)
-        try {
+        if (binding.connection() == null) return session.report(GoogleAccess.NO_SELECTION)
+        return try {
             session.restore(binding) {
-                updater.coordinatedWrite { repo.setConnectionState(binding.connection, ConnectionState.CONNECTED) }
+                try {
+                    updater.coordinatedWrite { repo.setConnectionState(binding.connection, ConnectionState.CONNECTED) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    throw GoogleConnectionWriteFailure()
+                }
             }
         } catch (cancelled: CancellationException) {
             session.report(GoogleAccess.TEMPORARY_FAILURE)
             throw cancelled
+        } catch (_: GoogleConnectionWriteFailure) {
+            session.report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.STORAGE)
         } catch (_: Exception) {
-            session.report(GoogleAccess.TEMPORARY_FAILURE)
+            session.report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.UNKNOWN)
         }
     }
 

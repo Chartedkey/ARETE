@@ -96,18 +96,19 @@ class MainActivity : ComponentActivity() {
 
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        private var validated = false
+        private var validated: Network? = null
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             val online = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            if (online && !validated) runOnUiThread {
-                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) model.retryGoogleAccess()
+            if (online && validated != network) runOnUiThread {
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
+                    model.retryGoogleAccess(networkChanged = true)
             }
-            validated = online
+            validated = if (online) network else null
         }
 
         override fun onLost(network: Network) {
-            validated = false
+            if (validated == network) validated = null
         }
     }
 
@@ -176,17 +177,43 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         }
     }
 
-    fun requestSync() {
-        perform {
-            auto.onOpen(force = true)
-            syncNotice = "Запрос поставлен в очередь Android"
-        }
+    var scheduling by mutableStateOf(false)
+        private set
+
+    fun requestSync() = scheduleAction {
+        auto.onOpen(force = true)
+        "Запрос поставлен в очередь Android"
     }
 
-    fun saveSchedule(options: SyncSchedule) {
-        perform {
-            auto.configure(options)
-            syncNotice = if (options.connections.isEmpty()) "Автосбор остановлен" else "Расписание сохранено"
+    fun saveSchedule(options: SyncSchedule) = scheduleAction {
+        auto.configure(options)
+        state = state.copy(schedule = options)
+        if (options.connections.isEmpty()) "Автосбор остановлен" else "Расписание сохранено"
+    }
+
+    private fun scheduleAction(action: suspend () -> String) {
+        if (scheduling) return
+        scheduling = true
+        syncNotice = null
+        viewModelScope.launch {
+            try {
+                syncNotice = action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                syncNotice = "Не удалось применить расписание. Проверьте настройки сбора."
+                // The settings transaction may already have committed before WorkManager failed.
+                try {
+                    val saved = auto.schedule()
+                    state = state.copy(schedule = saved)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    syncNotice = "Не удалось прочитать расписание"
+                }
+            } finally {
+                scheduling = false
+            }
         }
     }
 
@@ -380,15 +407,31 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         private set
     private var googleJob: Job? = null
 
+    private val recovery = GoogleAccessRecovery({ googleSession.access.value }, graph.googleSync::restoreAccess,
+        android.os.SystemClock::elapsedRealtime)
+
     val coros = CorosController(graph, viewModelScope) {
-        state = state.copy(connections = repository.connections(), catalog = repository.measurementCatalog(), recent = repository.recentHistory())
+        val catalog = repository.measurementCatalog()
+        val connections = repository.connections()
+        val recent = comparisonHistory(connections)
+        state = state.copy(connections = connections, catalog = catalog, recent = recent)
     }
 
     var googleAuthorization: GoogleAuthorization? by mutableStateOf(null)
 
     init {
         viewModelScope.launch { updater.start() }
-        perform { if (googleSession.owner == null) graph.googleSync.restoreAccess() }
+        viewModelScope.launch {
+            try {
+                refreshScreen(initial = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                state = state.copy(busy = false, failed = true)
+            }
+            coros.restore()
+            if (googleSession.owner == null) retryGoogleAccess(force = true)
+        }
         viewModelScope.launch {
             var seen = auto.activity.value.revision
             auto.activity.collect { activity ->
@@ -406,18 +449,36 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
                 }
             }
         }
-        coros.restore()
     }
 
-    fun retryGoogleAccess(force: Boolean = false) {
+    fun retryGoogleAccess(force: Boolean = false, networkChanged: Boolean = false) {
         if (state.busy || googleAuthorization != null) return
-        val retryable = googleSession.access.value in setOf(GoogleAccess.TEMPORARY_FAILURE, GoogleAccess.PLAY_SERVICES_UNAVAILABLE)
-        if (force || retryable) perform { graph.googleSync.restoreAccess() }
+        viewModelScope.launch {
+            when (recovery.recover(force, networkChanged)) {
+                GoogleAccess.ACTIVE -> {
+                    state = state.withRestoredGoogle(googleSession.owner)
+                    resumeAfterRestore()
+                }
+                GoogleAccess.TEMPORARY_FAILURE -> if (googleSession.owner == null && googleSession.access.value != GoogleAccess.TEMPORARY_FAILURE)
+                    googleSession.report(GoogleAccess.TEMPORARY_FAILURE, GoogleAccessIssue.UNKNOWN)
+                else -> Unit
+            }
+        }
+    }
+
+    private suspend fun resumeAfterRestore() {
+        try {
+            auto.onGoogleRestored()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            syncNotice = "Доступ восстановлен. Не удалось поставить повторный сбор в очередь."
+        }
     }
 
     suspend fun savedGoogleAuthorization(settings: Boolean) = graph.googleSync.savedAuthorization(settings)
 
-    fun connectGoogleHealth(result: com.google.android.gms.auth.api.identity.AuthorizationResult, request: GoogleAuthorization) = googleOperation {
+    fun connectGoogleHealth(result: com.google.android.gms.auth.api.identity.AuthorizationResult, request: GoogleAuthorization) = googleOperation(restore = true) {
         graph.googleSync.connect(result.healthGrant(request.account), request)
         googleDevices = emptyList()
         "Разрешения Google Health проверены."
@@ -463,13 +524,14 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     fun cancelGoogle() { googleJob?.cancel() }
 
-    private fun googleOperation(operation: suspend () -> String) {
+    private fun googleOperation(restore: Boolean = false, operation: suspend () -> String) {
         if (state.busy) return
         googleJob = perform {
             googleProgress = "Подготовка Google Health"
             googleMessage = null
             try {
                 googleMessage = auto.manual(SyncQueue.FITBIT, operation)
+                if (restore) resumeAfterRestore()
             } catch (_: SyncInProgress) {
                 googleMessage = "Идёт фоновый сбор. Дождитесь завершения или остановите его в настройках."
             } catch (cancelled: CancellationException) {
@@ -496,12 +558,19 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         }
     }
 
-    private suspend fun refreshScreen() {
+    // Only the legacy comparison without Garmin/Google uses full history.
+    private suspend fun comparisonHistory(connections: List<Connection>) =
+        if (connections.any { it.autoSupported }) emptyList() else repository.recentHistory()
+
+    private suspend fun refreshScreen(initial: Boolean = false) {
         val connections = repository.connections()
         val appearance = repository.setting("appearance")
         garminStatus = connections.filter { it.provider == GARMIN_PROVIDER }.associate { it.id to garmin.status(it.id) }
-        state = ScreenState(connections, repository.recentHistory(), repository.measurementCatalog(),
-            Appearance.entries.firstOrNull { it.name == appearance } ?: Appearance.SYSTEM, busy = false, schedule = auto.schedule())
+        val recent = comparisonHistory(connections)
+        val catalog = repository.measurementCatalog()
+        val schedule = if (initial) auto.schedule() else state.schedule
+        state = ScreenState(connections, recent, catalog,
+            Appearance.entries.firstOrNull { it.name == appearance } ?: Appearance.SYSTEM, busy = false, schedule = schedule)
     }
 
     private fun perform(operation: suspend () -> Unit): Job {
@@ -650,7 +719,7 @@ private fun ResearchApp(
                                 model.garminMessage?.let { message -> item { Text(message) } }
                                 model.garminProgress?.let { progress -> item { GarminSyncProgress(progress, model::cancelGarmin) } }
                                 items(state.connections.filter { it.provider == GARMIN_PROVIDER }, key = { it.id.value }) { connection ->
-                                    GarminCard(connection, model.garminStatus[connection.id], state.recent, garminLabels, useDark,
+                                    GarminCard(connection, model.garminStatus[connection.id], garminLabels, useDark,
                                         state.busy, { start, mode -> model.syncGarmin(connection, start, mode) },
                                         { first, last -> model.garminCoverage(connection.id, first, last) }, {
                                             garminReplacement = connection; garminDialog = true
@@ -686,7 +755,7 @@ private fun ResearchApp(
                                 Spacer(Modifier.height(10.dp))
                             }
                             Panel {
-                                OutlinedButton(onClick = { showReports = true }, enabled = !state.busy) {
+                                OutlinedButton(onClick = { showReports = true }) {
                                     Text("Диагностика и экспорт")
                                 }
                                 Text("Тема", style = MaterialTheme.typography.titleMedium)

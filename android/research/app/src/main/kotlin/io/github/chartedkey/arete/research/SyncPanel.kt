@@ -35,6 +35,7 @@ internal fun SyncPanel(model: ResearchScreenModel, dark: Boolean) {
     val connections = model.state.connections.filter { it.autoSupported && it.state != ConnectionState.DISCONNECTED }
     val enabled = connections.any { it.id in schedule.connections }
     val activity by model.auto.activity.collectAsState()
+    val access by model.googleSession.access.collectAsState()
     var editing by rememberSaveable { mutableStateOf(false) }
     Panel {
         Text("Автосинхронизация", style = MaterialTheme.typography.titleMedium)
@@ -46,13 +47,14 @@ internal fun SyncPanel(model: ResearchScreenModel, dark: Boolean) {
             val id = connection.id
             val selected = id in schedule.connections
             val running = activity.progress[id]
-            val statuses by produceState<List<String>>(emptyList(), id, selected, activity.revision, model.state.busy) {
+            val statuses by produceState<List<String>>(emptyList(), id, selected, activity.revision, model.state.busy, schedule) {
                 value = buildList {
                     if (selected) {
                         for (stream in SyncStream.entries) {
                             model.auto.status(id, stream)?.let {
                                 val type = if (stream == SyncStream.TRAINING) "Тренировки" else "Измерения"
-                                add("$type · ${it.result.label.lowercase()} · ${time(it.at)}")
+                                val result = it.accessIssue?.label ?: it.result.label.lowercase()
+                                add("Автосбор · ${type.lowercase()} · $result · ${time(it.at)}")
                             }
                         }
                     }
@@ -75,11 +77,19 @@ internal fun SyncPanel(model: ResearchScreenModel, dark: Boolean) {
                 Text(running, style = MaterialTheme.typography.bodySmall)
             } else for (text in statuses) Text(text, style = MaterialTheme.typography.bodySmall)
         }
+        if (connections.any { it.provider == GOOGLE_HEALTH && it.id in schedule.connections }) {
+            when (access) {
+                GoogleAccess.RESTORING -> Text("Проверяем доступ к Google Health…")
+                GoogleAccess.TEMPORARY_FAILURE -> Text("Доступ к Google Health пока не восстановлен. Повторить можно в «Google Health · Fitbit».")
+                GoogleAccess.PLAY_SERVICES_UNAVAILABLE -> Text("Google Play services недоступны.")
+                else -> Unit
+            }
+        }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (enabled) Button(onClick = model::requestSync, enabled = activity.progress.isEmpty() && !model.state.busy) {
+            if (enabled) Button(onClick = model::requestSync, enabled = activity.progress.isEmpty() && !model.scheduling) {
                 Text("Обновить")
             }
-            OutlinedButton(onClick = { editing = true }, enabled = !model.state.busy) {
+            OutlinedButton(onClick = { editing = true }, enabled = !model.scheduling) {
                 Text(if (enabled) "Настроить" else "Настроить сбор")
             }
         }
