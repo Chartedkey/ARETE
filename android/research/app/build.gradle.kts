@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 val internalKey = providers.environmentVariable("RESEARCH_INTERNAL_DEBUG_KEYSTORE").orNull
-val releaseVersion = providers.gradleProperty("researchVersionName").orElse("0.4.4").get()
-val releaseCode = providers.gradleProperty("researchVersionCode").orElse("17").get().toInt()
+val releaseVersion = providers.gradleProperty("researchVersionName").orElse("0.4.5").get()
+val releaseCode = providers.gradleProperty("researchVersionCode").orElse("18").get().toInt()
 require(releaseVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+")) && releaseCode in 1..2_100_000_000)
 val fixtureAssets = providers.gradleProperty("researchFixtureAssets")
 val corosDocument = providers.gradleProperty("researchCorosClientMetadataUrl").orElse("").get()
@@ -61,6 +61,7 @@ dependencies {
     implementation(project(":connectors"))
     implementation("com.google.android.gms:play-services-auth:21.4.0")
     implementation(project(":update"))
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.compose.material3:material3:1.3.2")

@@ -164,6 +164,21 @@ class GoogleHealthAccountTest {
         val cursor = repo.checkpoint(source)
         val page = ResearchPage(emptyList(), emptyList(), emptyMap(), "synthetic-pending")
         val saved = repo.savePage(source, cursor, page) as WriteOutcome.Accepted
+        val original = repo.setting(SyncSchedule.KEY)
+        try {
+            val schedule = SyncSchedule(connections = setOf(previous.id))
+            repo.putSetting(SyncSchedule.KEY, schedule.encode())
+            val restored = session()
+            player.issue = { _, _ -> fresh }
+            val guarded = GoogleHealthSync(repo, app.training, app.updateEngine, restored, GoogleHealthApi(restored),
+                GoogleHealthAdapter(), fetchPage = { _, _ -> throw AssertionError("Unexpected page request") })
+            val background = AutomaticSync(app, guarded, restored)
+            assertFalse(background.run(SyncQueue.FITBIT, true))
+            assertEquals(AutoResult.MANUAL, background.status(previous.id, SyncStream.HEALTH)?.result)
+            assertEquals(saved.checkpoint, repo.checkpoint(source))
+        } finally {
+            repo.putSetting(SyncSchedule.KEY, original ?: SyncSchedule().encode())
+        }
         val sync = sync(session())
         sync.connect(another, GoogleAuthorization(second, another.scopes))
         val selected = connection(other)
@@ -199,5 +214,67 @@ class GoogleHealthAccountTest {
         assertNull(live.refresh(diagnostic))
         assertNull(live.current())
         restore()
+    }
+
+    @Test fun scheduledSyncRestoresAccountResumesOfflineAndRevisesPreviouslyEmptyDay() = fixture {
+        // Account-switch tests deliberately leave an opaque unfinished cursor on their owner.
+        // Use a distinct grant and a new session so this test is independent of execution order.
+        val scheduledOwner = AccountRef("synthetic-schedule-" + java.util.UUID.randomUUID())
+        fun scheduledSession() = GoogleHealthSession(app, player) { scheduledOwner }
+        sync(scheduledSession()).connect(old, GoogleAuthorization(account, old.scopes))
+        val connection = connection(scheduledOwner)
+        val id = connection.id
+        val source = GoogleHealthSync.source(id)
+        val today = java.time.LocalDate.now()
+        val first = today.minusDays(4)
+        val oldSchedule = repo.setting(SyncSchedule.KEY)
+        var offline = true
+        var pulse: Int? = null
+        var requests = 0
+        val session = scheduledSession()
+        player.issue = { _, _ -> fresh }
+        val importer = GoogleHealthSync(repo, app.training, app.updateEngine, session, GoogleHealthApi(session),
+            GoogleHealthAdapter(), fetchPage = { window, _ ->
+                requests++
+                if (offline) throw HealthFailure(503, reason = HealthReason.NETWORK)
+                val response = if (window.resource == HealthResource.RESTING && window.first == first && pulse != null)
+                    org.json.JSONObject("""{"dataPoints":[{"name":"users/synthetic/dataPoints/resting",
+                      "dailyRestingHeartRate":{"beatsPerMinute":$pulse,
+                      "date":{"year":${first.year},"month":${first.monthValue},"day":${first.dayOfMonth}}}}]}""")
+                    else org.json.JSONObject()
+                HealthPageResponse(response, HealthHttpInfo(200, 120))
+            })
+        val sync = AutomaticSync(app, importer, session)
+        val key = "auto.${id.value}.HEALTH"
+        try {
+            repo.putSetting(SyncSchedule.KEY, SyncSchedule(first, setOf(id)).encode())
+            assertTrue(sync.run(SyncQueue.FITBIT, false))
+            assertEquals(1, requests)
+            assertNotNull(importer.pendingPlan(id))
+            assertFalse(sync.run(SyncQueue.FITBIT, false))
+            assertEquals(1, requests)
+            offline = false
+            assertFalse(sync.run(SyncQueue.FITBIT, false, retrying = true))
+            assertNull(importer.pendingPlan(id))
+            val field = checkNotNull(DailyMeasure.REST.google)
+            assertEquals(Availability.EMPTY, repo.dailyCoverage(source, first, first)
+                .single { it.metricId.value == field }.status)
+            for (n in listOf(64, 63, 63)) {
+                pulse = n
+                repo.putSetting(key, SyncCalendar(first, today, first.plusDays(1)).encode())
+                assertFalse(sync.run(SyncQueue.FITBIT, true))
+                val rows = repo.comparison(first, today, listOf(field)).filter { it.sourceId == source.value }
+                assertEquals(listOf(n.toDouble()), rows.map { it.value })
+            }
+            assertEquals(2, repo.history(false).count { it.source.id == source && it.measurement.metricId.value == field })
+            val count = requests
+            session.activate(other, diagnostic, null)
+            assertFalse(sync.run(SyncQueue.FITBIT, true))
+            assertEquals(count, requests)
+            assertEquals(AutoResult.ACCESS, sync.status(id, SyncStream.HEALTH)?.result)
+        } finally {
+            repo.putSetting(SyncSchedule.KEY, oldSchedule ?: SyncSchedule().encode())
+            repo.disconnect(id)
+        }
     }
 }

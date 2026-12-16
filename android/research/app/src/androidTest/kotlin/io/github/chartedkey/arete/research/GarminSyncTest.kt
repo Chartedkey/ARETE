@@ -254,4 +254,34 @@ class GarminSyncTest {
         }
         Unit
     }
+
+    @Test fun scheduledRecheckIsBoundedAndCannotReplaceAnUnfinishedPlan() = runBlocking {
+        withHistory {
+            val first = today.minusDays(6)
+            val last = today.minusDays(4)
+            val key = "garmin.${connection.id.value}.start"
+            repository.putSetting(key, today.minusDays(30).toString())
+            val failed = sync { _, _, _ -> PageResult.Failed(SourceFailure.Transport) }
+            assertTrue(runCatching { failed.collect(connection, first, scheduledEnd = last) {} }.isFailure)
+            val before = repository.checkpoint(source)
+            val requests = mutableListOf<GarminRequest>()
+            val resumed = sync { _, request, date ->
+                requests += request
+                page(request, date)
+            }
+            assertTrue(runCatching { resumed.collect(connection, today, scheduledEnd = today) {} }.isFailure)
+            assertEquals(before, repository.checkpoint(source))
+            assertEquals(first, resumed.pending(connection.id)?.first)
+            resumed.collect(connection, first, scheduledEnd = last) {}
+            assertNull(resumed.pending(connection.id))
+            assertEquals(today.minusDays(30).toString(), repository.setting(key))
+            assertTrue(requests.isNotEmpty())
+            assertTrue(requests.all { it.first >= first && it.last <= last })
+            val initial = requests.toList()
+            requests.clear()
+            resumed.collect(connection, first, scheduledEnd = last) {}
+            assertEquals(initial, requests)
+            assertHistoryPreserved()
+        }
+    }
 }

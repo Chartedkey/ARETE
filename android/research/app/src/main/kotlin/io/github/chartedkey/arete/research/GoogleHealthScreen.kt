@@ -289,31 +289,3 @@ private fun GoogleConnectionCard(connection: Connection, online: Boolean, busy: 
     }
     TextButton(onClick = { model.replayGoogle(connection) }, enabled = !busy) { Text("Повторно обработать локальный архив") }
 }
-
-@Composable
-internal fun GoogleDayComparison(model: ResearchScreenModel) {
-    var day by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
-    val date = runCatching { LocalDate.parse(day) }.getOrNull()
-    val result by produceState<List<HistoryItem>>(emptyList(), date, model.state.busy) {
-        value = date?.let { model.measurementDay(it, ZoneId.systemDefault(), null, null, true).items }.orEmpty()
-    }
-    Panel {
-        Text("Сравнение Garmin и Google Health", style = MaterialTheme.typography.titleMedium)
-        OutlinedTextField(day, { if (it.length <= 10) day = it }, label = { Text("Дата · ГГГГ-ММ-ДД") }, singleLine = true)
-        val pairs = listOf(
-            Triple("Пульс в покое", "garmin.resting_hr", "google-health.daily-resting-heart-rate.beatsPerMinute"),
-            Triple("Продолжительность сна", "garmin.sleep", "google-health.sleep.summary.minutesAsleep"),
-        )
-        for ((name, garmin, google) in pairs) {
-            Text(name, style = MaterialTheme.typography.titleSmall)
-            val matching = result.filter { it.measurement.metricId.value in setOf(garmin, google) }
-            for (provider in listOf(garmin to "Garmin", google to "Google Health")) {
-                val entries = matching.filter { it.measurement.metricId.value == provider.first }
-                if (entries.isEmpty()) Text("${provider.second} · нет сохранённых данных")
-                for (entry in entries.take(12)) {
-                    Text("${entry.source.label} · ${formatMeasurement(entry.measurement.value, entry.measurement.unit)}")
-                }
-            }
-        }
-    }
-}

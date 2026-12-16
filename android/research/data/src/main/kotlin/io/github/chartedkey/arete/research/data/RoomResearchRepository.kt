@@ -16,6 +16,8 @@ import java.time.ZoneOffset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+data class ComparisonPoint(val sourceId: String, val localDate: String, val metricId: String,
+                           val unit: String, val method: String, val value: Double)
 data class MeasurementCatalog(val sources: List<Source>, val metrics: List<MetricDefinition>)
 data class SourceDayCoverage(val sourceId: SourceId, val coverage: DailyCoverage)
 data class MeasurementDay(val items: List<HistoryItem>, val coverage: List<SourceDayCoverage>)
@@ -277,6 +279,12 @@ class RoomResearchRepository internal constructor(
         database.withTransaction {
             rows.measurementsBetween(sourceId.value, start.toEpochMilli(), end.toEpochMilli(), limit).map { historyItem(it) }
         }
+
+    /** Only selected summaries, including single-sample respiratory reports. Do not load sample arrays or expand every revision for a chart. */
+    suspend fun comparison(first: LocalDate, last: LocalDate, metrics: List<String>): List<ComparisonPoint> {
+        require(last in first..first.plusDays(89))
+        return rows.comparison(first.toString(), last.toString(), metrics)
+    }
 
     suspend fun measurementCatalog(): MeasurementCatalog = database.withTransaction {
         MeasurementCatalog(rows.sources().map { it.toSource() }, rows.metrics().map {

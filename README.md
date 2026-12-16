@@ -4,6 +4,8 @@
 
 ## Документация
 
+- [ARETE Research · журнал разработки, решения и восстановление среды](docs/research/DEVELOPMENT.md)
+
 - [Концепция продукта и решения](docs/PRODUCT.md)
 - [Дизайн и макеты](docs/DESIGN.md)
 - [Интеграции и качество данных](docs/DATA.md)
