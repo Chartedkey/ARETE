@@ -222,8 +222,15 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         garminStatus[connection.id]?.lastSuccess
     else repository.setting(GoogleHealthSync.setting(connection.id, "lastSuccess"))?.let(java.time.Instant::parse)
 
-    suspend fun dayCoverage(source: SourceId, date: LocalDate) = repository.dailyCoverage(source, date, date)
-    suspend fun compare(first: LocalDate, last: LocalDate) = repository.comparison(first, last, comparisonFields)
+    val comparison = ComparisonStore(repository)
+    private val favorites = graph.getSharedPreferences("comparison", android.content.Context.MODE_PRIVATE)
+    var pinned by mutableStateOf(pins(favorites.getString("pinned", null)))
+        private set
+
+    fun togglePin(metric: DailyMeasure) {
+        pinned = if (metric in pinned) pinned - metric else pinned + metric
+        favorites.edit().putString("pinned", pinned.joinToString(",") { it.name }).apply()
+    }
 
     val updater = graph.updateEngine
     private var downloadJob: Job? = null

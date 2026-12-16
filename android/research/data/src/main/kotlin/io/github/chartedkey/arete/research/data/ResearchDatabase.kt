@@ -193,17 +193,19 @@ internal interface ResearchDao {
 
     @Query("""
         SELECT fact.sourceId, fact.localDate, fact.metricId, fact.unit, fact.method,
-               COALESCE(fact.value, sample.value) AS value
+               COALESCE(fact.value, sample.value) AS value,
+               fact.start, fact.endExclusive, fact.startOffset, fact.endOffset, fact.attribution, sample.time AS sampleTime
         FROM measurement_revisions fact JOIN sources s ON fact.sourceId = s.id
         LEFT JOIN series_samples sample ON sample.sourceId = fact.sourceId AND sample.recordId = fact.recordId
              AND sample.revision = fact.revision AND fact.value IS NULL
         WHERE s.synthetic = 0 AND fact.localDate BETWEEN :first AND :last
+        AND (:source IS NULL OR fact.sourceId = :source)
         AND fact.metricId IN (:metrics) AND COALESCE(fact.value, sample.value) IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM measurement_revisions newer WHERE newer.sourceId = fact.sourceId
             AND newer.recordId = fact.recordId AND newer.revision > fact.revision)
         ORDER BY fact.startMillis, fact.recordId
     """)
-    suspend fun comparison(first: String, last: String, metrics: List<String>): List<ComparisonPoint>
+    suspend fun comparison(first: String, last: String, metrics: List<String>, source: String?): List<ComparisonRow>
 
     @Query("SELECT * FROM measurement_revisions WHERE sourceId = :sourceId AND recordId = :recordId ORDER BY revision DESC")
     suspend fun revisions(sourceId: String, recordId: String): List<MeasurementRow>
