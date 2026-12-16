@@ -43,6 +43,7 @@ import io.github.chartedkey.arete.research.data.MeasurementCatalog
 import io.github.chartedkey.arete.research.update.UpdateChannel
 import io.github.chartedkey.arete.research.update.OPEN_RESEARCH_UPDATES
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.UUID
 import java.time.LocalDate
 import java.time.ZoneId
@@ -102,7 +103,7 @@ class MainActivity : ComponentActivity() {
             val online = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             if (online && validated != network) runOnUiThread {
                 if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
-                    model.retryGoogleAccess(networkChanged = true)
+                    model.networkValidated()
             }
             validated = if (online) network else null
         }
@@ -451,8 +452,15 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         }
     }
 
+    private val networkChanges = MutableStateFlow(0L)
+
+    fun networkValidated() {
+        networkChanges.value++
+        retryGoogleAccess(networkChanged = true)
+    }
+
     fun retryGoogleAccess(force: Boolean = false, networkChanged: Boolean = false) {
-        if (state.busy || googleAuthorization != null) return
+        if (state.busy || googleAuthorization != null || googleProgress != null) return
         viewModelScope.launch {
             when (recovery.recover(force, networkChanged)) {
                 GoogleAccess.ACTIVE -> {
@@ -494,8 +502,13 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     suspend fun pendingGooglePlan(connection: Connection) = graph.googleSync.pendingPlan(connection.id)
 
-    fun collectGoogle(connection: Connection, period: HealthPeriod) = googleOperation {
-        graph.googleSync.collect(connection, period) { googleProgress = it }
+    fun collectGoogle(connection: Connection, period: HealthPeriod) = googleOperation(collecting = true) {
+        val network = graph.getSystemService(ConnectivityManager::class.java)
+        val recovery = GooglePageRecovery(networkChanges, allowed = {
+            googleSession.owner == connection.account &&
+                (!state.schedule.unmetered || !network.isActiveNetworkMetered)
+        })
+        graph.googleSync.collect(connection, period, recovery = recovery) { googleProgress = it }
     }
 
     fun replayGoogle(connection: Connection) = googleOperation {
@@ -524,9 +537,9 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
 
     fun cancelGoogle() { googleJob?.cancel() }
 
-    private fun googleOperation(restore: Boolean = false, operation: suspend () -> String) {
-        if (state.busy) return
-        googleJob = perform {
+    private fun googleOperation(restore: Boolean = false, collecting: Boolean = false, operation: suspend () -> String) {
+        if (state.busy || googleJob?.isActive == true) return
+        val run: suspend () -> Unit = {
             googleProgress = "Подготовка Google Health"
             googleMessage = null
             try {
@@ -540,8 +553,15 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
             } catch (_: GoogleOwnerMismatch) {
                 googleMessage = "Google Health вернул другого владельца. Выберите нужный аккаунт."
             } catch (failure: HealthFailure) {
-                googleMessage = if (failure.reason == HealthReason.NETWORK) {
-                    "Нет связи с Google Health. Проверьте сеть и продолжите с сохранённой позиции."
+                googleMessage = if (failure.http.network != null || failure.reason == HealthReason.NETWORK) {
+                    val issue = when (failure.http.network) {
+                        HealthNetworkIssue.DNS -> "Не удалось найти сервер Google Health."
+                        HealthNetworkIssue.TIMEOUT -> "Сервер Google Health не ответил вовремя."
+                        HealthNetworkIssue.TLS -> "Не удалось установить защищённое соединение с Google Health."
+                        HealthNetworkIssue.INTERRUPTED -> "Соединение с Google Health прервалось."
+                        else -> "Нет связи с Google Health."
+                    }
+                    if (collecting) "$issue Проверьте сеть и продолжите с сохранённой позиции." else issue
                 } else when (failure.status) {
                     401 -> "Сессия истекла. Подтвердите доступ Google Health."
                     403 -> "Google Health отклонил запрос. Проверьте разрешения."
@@ -556,6 +576,7 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
                 googleProgress = null
             }
         }
+        googleJob = if (collecting) viewModelScope.launch { run() } else perform(run)
     }
 
     // Only the legacy comparison without Garmin/Google uses full history.

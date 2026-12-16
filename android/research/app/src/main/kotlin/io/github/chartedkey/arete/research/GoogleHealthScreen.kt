@@ -52,7 +52,7 @@ private fun GoogleHealthPanel(model: ResearchScreenModel) {
     var revoke by remember { mutableStateOf<Connection?>(null) }
     val session = model.googleSession
     val access by session.access.collectAsState()
-    val busy = model.state.busy || access == GoogleAccess.RESTORING || consentBusy || model.googleAuthorization != null
+    val busy = model.state.busy || model.googleProgress != null || access == GoogleAccess.RESTORING || consentBusy || model.googleAuthorization != null
     val client = remember(context) { Identity.getAuthorizationClient(context) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         consentBusy = false

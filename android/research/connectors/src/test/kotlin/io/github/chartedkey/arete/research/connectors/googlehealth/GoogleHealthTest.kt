@@ -239,5 +239,35 @@ class GoogleHealthTest {
         assertFalse(failure.toString().contains(grant.bearer))
     }
 
+    @Test fun networkFailuresAreBoundedRedactedAndKeepTheRequestCursor() = runBlocking {
+        val grant = HealthGrant("synthetic-only", setOf(HealthScope.METRICS))
+        val credentials = object : HealthCredentials {
+            override fun current() = grant
+            override suspend fun refresh(rejected: HealthGrant) = null
+        }
+        val secret = "synthetic-secret"
+        for ((exception, expected) in listOf(
+            java.net.UnknownHostException(secret) to HealthNetworkIssue.DNS,
+            java.net.ConnectException(secret) to HealthNetworkIssue.CONNECT,
+            java.net.SocketTimeoutException(secret) to HealthNetworkIssue.TIMEOUT,
+            java.net.SocketException(secret) to HealthNetworkIssue.INTERRUPTED,
+            javax.net.ssl.SSLHandshakeException(secret) to HealthNetworkIssue.TLS,
+            java.io.IOException(secret) to HealthNetworkIssue.IO,
+        )) {
+            var calls = 0
+            val api = GoogleHealthApi(credentials, HealthTransport { request, _ ->
+                calls++
+                assertEquals(secret, request.query["pageToken"])
+                throw exception
+            }, {})
+            val failure = runCatching { api.page(window(HealthResource.HEART), secret) }.exceptionOrNull() as HealthFailure
+            assertEquals(if (expected == HealthNetworkIssue.TLS) 1 else 3, calls)
+            assertEquals(expected, failure.http.network)
+            assertNull(failure.http.status)
+            assertNull(failure.cause)
+            assertFalse(failure.toString().contains(secret))
+        }
+    }
+
     private fun window(resource: HealthResource) = HealthWindow(resource, date, date.plusDays(1))
 }

@@ -77,6 +77,7 @@ internal fun SyncPanel(model: ResearchScreenModel, dark: Boolean) {
                 Text(running, style = MaterialTheme.typography.bodySmall)
             } else for (text in statuses) Text(text, style = MaterialTheme.typography.bodySmall)
         }
+        model.googleProgress?.let { Text("Google Health · $it", style = MaterialTheme.typography.bodySmall) }
         if (connections.any { it.provider == GOOGLE_HEALTH && it.id in schedule.connections }) {
             when (access) {
                 GoogleAccess.RESTORING -> Text("Проверяем доступ к Google Health…")
@@ -86,7 +87,7 @@ internal fun SyncPanel(model: ResearchScreenModel, dark: Boolean) {
             }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (enabled) Button(onClick = model::requestSync, enabled = activity.progress.isEmpty() && !model.scheduling) {
+            if (enabled) Button(onClick = model::requestSync, enabled = activity.progress.isEmpty() && model.googleProgress == null && !model.scheduling) {
                 Text("Обновить")
             }
             OutlinedButton(onClick = { editing = true }, enabled = !model.scheduling) {

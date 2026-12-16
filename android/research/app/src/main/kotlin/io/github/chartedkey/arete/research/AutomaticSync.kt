@@ -47,7 +47,12 @@ internal class AutomaticSync(
     suspend fun <T> manual(queue: SyncQueue, operation: suspend () -> T): T {
         val gate = locks.getValue(queue)
         if (!gate.tryLock()) throw SyncInProgress()
-        try { return operation() } finally { gate.unlock() }
+        try {
+            return operation()
+        } finally {
+            gate.unlock()
+            if (queue == SyncQueue.FITBIT) activity.update { it.copy(revision = it.revision + 1) }
+        }
     }
 
     suspend fun schedule() = SyncSchedule.read(repo.setting(SyncSchedule.KEY))
