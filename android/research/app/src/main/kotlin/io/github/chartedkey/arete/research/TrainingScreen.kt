@@ -90,6 +90,7 @@ internal fun TrainingScreen(model: ResearchScreenModel, close: () -> Unit) {
                             if (last > LocalDate.now()) Text("Конец периода позже сегодняшнего дня", color = MaterialTheme.colorScheme.error)
                         }
                     }
+                    item { AppleWorkouts(model.apple, first, last) }
                     if (saved.isNotEmpty()) item {
                         TextButton(onClick = model::replayStaleTraining, enabled = !state.busy) {
                             Text("Обработать устаревшие FIT")

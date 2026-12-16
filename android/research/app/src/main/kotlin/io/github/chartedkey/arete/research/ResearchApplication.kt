@@ -11,6 +11,7 @@ import io.github.chartedkey.arete.research.update.UpdateEngineOwner
 import io.github.chartedkey.arete.research.update.UpdateChannel
 
 class ResearchApplication : Application(), UpdateEngineOwner {
+    internal val apple by lazy { AppleStore(this) }
     internal val repository by lazy { RoomResearchRepository.open(this) }
     internal val automaticSync by lazy { AutomaticSync(this) }
     internal val garminAdapter by lazy { GarminAdapter { id -> GarminKeyStore(this, id) } }

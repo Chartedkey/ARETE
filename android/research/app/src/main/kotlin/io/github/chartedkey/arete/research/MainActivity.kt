@@ -218,11 +218,15 @@ internal class ResearchScreenModel(application: Application) : AndroidViewModel(
         }
     }
 
+    suspend fun latestSample(connection: Connection) = repository.latestMeasurement(
+        if (connection.provider == GARMIN_PROVIDER) SourceId("garmin.${connection.id.value}") else GoogleHealthSync.source(connection.id))
+
     suspend fun lastSuccess(connection: Connection) = if (connection.provider == GARMIN_PROVIDER)
         garminStatus[connection.id]?.lastSuccess
     else repository.setting(GoogleHealthSync.setting(connection.id, "lastSuccess"))?.let(java.time.Instant::parse)
 
-    val comparison = ComparisonStore(repository)
+    val apple = graph.apple
+    val comparison = ComparisonStore(repository, apple)
     private val favorites = graph.getSharedPreferences("comparison", android.content.Context.MODE_PRIVATE)
     var pinned by mutableStateOf(pins(favorites.getString("pinned", null)))
         private set
@@ -649,7 +653,13 @@ private fun ResearchApp(
     var showTraining by rememberSaveable { mutableStateOf(false) }
     var showGoogleHealth by rememberSaveable { mutableStateOf(false) }
     var manageSources by rememberSaveable { mutableStateOf(false) }
-    val sources = state.connections.filter { it.autoSupported }
+    val appleVersion by model.apple.revision.collectAsState()
+    val hasApple by produceState(false, appleVersion) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { model.apple.hasData() }.getOrDefault(false)
+        }
+    }
+    val sources = state.connections.filter { it.autoSupported } + listOfNotNull(appleConnection.takeIf { hasApple })
     val active = sources.any { it.state != ConnectionState.DISCONNECTED }
     var showAdapters by rememberSaveable { mutableStateOf(false) }
     var garminDialog by remember { mutableStateOf(false) }
@@ -730,7 +740,7 @@ private fun ResearchApp(
                                 if (!summary) TextButton(onClick = { showGoogleHealth = true }) { Text("Google Health · Fitbit") }
                             }
                             if (!summary && active) {
-                                item { SyncPanel(model, useDark) }
+                                if (state.connections.any { it.autoSupported }) item { SyncPanel(model, useDark) }
                                 item { DayDashboard(model, sources, useDark, compact = true) { tab = Tab.COMPARE } }
                                 item {
                                     OutlinedButton(onClick = { manageSources = !manageSources }, modifier = Modifier.fillMaxWidth()) {
@@ -776,12 +786,17 @@ private fun ResearchApp(
                             if (sources.isNotEmpty()) item { DayDashboard(model, sources, useDark, compact = false) {} }
                             else measurements(state.recent, garminLabels)
                         }
-                        Tab.ARCHIVE -> measurementDay(checkNotNull(day), model, summary = false)
+                        Tab.ARCHIVE -> {
+                            if (hasApple) item { AppleArchive(model.apple) }
+                            measurementDay(checkNotNull(day), model, summary = false)
+                        }
                         Tab.SETTINGS -> item {
-                            if (active || state.schedule.connections.isNotEmpty()) {
+                            if (state.connections.any { it.autoSupported } || state.schedule.connections.isNotEmpty()) {
                                 SyncPanel(model, useDark)
                                 Spacer(Modifier.height(10.dp))
                             }
+                            ApplePanel(model.apple)
+                            Spacer(Modifier.height(10.dp))
                             Panel {
                                 OutlinedButton(onClick = { showReports = true }) {
                                     Text("Диагностика и экспорт")

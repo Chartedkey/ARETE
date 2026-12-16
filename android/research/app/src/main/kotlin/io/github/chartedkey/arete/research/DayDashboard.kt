@@ -74,13 +74,14 @@ private fun Chips(content: @Composable RowScope.() -> Unit) {
 internal fun DayDashboard(model: ResearchScreenModel, connections: List<Connection>,
                           dark: Boolean, compact: Boolean, open: () -> Unit) {
     val activity by model.auto.activity.collectAsState()
-    val revision = activity.revision to model.state.busy
+    val appleRevision by model.apple.revision.collectAsState()
+    val revision = Triple(activity.revision, model.state.busy, appleRevision)
     val today = LocalDate.now()
     var endDay by rememberSaveable { mutableStateOf<String?>(null) }
     val end = endDay?.let(LocalDate::parse) ?: today
     var length by rememberSaveable { mutableIntStateOf(if (compact) 1 else 7) }
     val dates = remember(end, length) { List(length) { end.minusDays(length - 1L - it) } }
-    val sources = model.state.catalog.sources.filterNot { it.synthetic }.associateBy { it.connectionId }
+    val sources = model.state.catalog.sources.filterNot { it.synthetic }.associateBy { it.connectionId } + (appleConnection.id to appleSource)
     val available = connections.filter { it.id in sources }.sortedBy { it.brand() }
     var hidden by rememberSaveable {
         mutableStateOf<List<String>>(if (available.any { it.state != ConnectionState.DISCONNECTED })
@@ -243,6 +244,7 @@ private fun MetricDetail(metric: DailyMeasure, columns: List<ColumnData>, dates:
         val avg = common.map { lines[i][it].values.single() }.average()
         Text("${column.source.name} · ${metric.format(avg)}", color = column.source.connection.tint(dark))
     }
+    if (columns.any { it.source.connection.provider == APPLE }) Text("Apple Health · только присланные записи. Полнота суток неизвестна. Для показателей здоровья показано среднее, для активности и питания — сумма, для сна — эпизоды.", style = MaterialTheme.typography.bodySmall)
     Text("Один итог на источник за прошедший день. Пропуски, неполные и предварительные дни в среднее не входят. Касание графика выбирает дату.",
         style = MaterialTheme.typography.bodySmall)
     Text(when {

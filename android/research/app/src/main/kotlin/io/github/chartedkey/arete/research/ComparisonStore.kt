@@ -19,12 +19,13 @@ internal data class ColumnData(
 
 /** Keep the screen model small. Load dense activity intervals for the displayed day only,
  * then in bounded batches if the user opens a historical activity chart. */
-internal class ComparisonStore(private val repository: RoomResearchRepository) {
+internal class ComparisonStore(private val repository: RoomResearchRepository, private val apple: AppleStore? = null) {
     suspend fun load(sources: List<ComparisonSource>, dates: List<LocalDate>, measures: Set<DailyMeasure>,
                      history: Boolean = false) = withContext(Dispatchers.Default) {
         sources.map { source ->
             val provider = source.connection.provider
             val wanted = measures.filter { it.field(provider) != null }
+            if (provider == APPLE) return@map checkNotNull(apple).column(source, dates, wanted)
             val scope = if (wanted.any { it.stage }) wanted + DailyMeasure.SLEEP else wanted
             val fields = scope.mapNotNull { it.field(provider) }.toMutableSet()
             if (provider == GOOGLE_HEALTH && scope.any { it.stage }) fields.addAll(stageFields)
@@ -61,6 +62,7 @@ internal class ComparisonStore(private val repository: RoomResearchRepository) {
     }
 
     suspend fun pulse(source: ComparisonSource, span: SleepSpan): List<Double?> {
+        if (source.connection.provider == APPLE) return checkNotNull(apple).pulse(span)
         val bins = PulseBins(span)
         val google = source.connection.provider == GOOGLE_HEALTH
         repository.episodePulse(source.source, if (google) "google-health.heart-rate.beatsPerMinute" else "garmin.heart_rate",

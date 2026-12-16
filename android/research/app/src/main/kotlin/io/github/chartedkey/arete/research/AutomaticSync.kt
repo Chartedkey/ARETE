@@ -169,7 +169,7 @@ internal class AutomaticSync(
                     try {
                         var issue: GoogleAccessIssue? = null
                         val result = try {
-                            collect(connection, stream, options, today)
+                            collect(connection, stream, options, today, force)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (e: Exception) {
@@ -206,7 +206,7 @@ internal class AutomaticSync(
         }
     }
 
-    private suspend fun collect(connection: Connection, stream: SyncStream, options: SyncSchedule, today: LocalDate): AutoResult {
+    private suspend fun collect(connection: Connection, stream: SyncStream, options: SyncSchedule, today: LocalDate, force: Boolean): AutoResult {
         val id = connection.id
         val training = stream == SyncStream.TRAINING
         val google = connection.provider == GOOGLE_HEALTH
@@ -235,11 +235,11 @@ internal class AutomaticSync(
         }
         if (pending != null && (pending.first < options.start || pending.last > today)) return AutoResult.MANUAL
         var partial = false
-        suspend fun request(range: SyncRange): Boolean {
+        suspend fun request(range: SyncRange, phase: String): Boolean {
             currentCoroutineContext().ensureActive()
             check(schedule() == options)
             val title = if (training) "Тренировки" else "Измерения"
-            fun progress(message: String) = publish(id, "$title · ${range.first}…${range.last}\n$message")
+            fun progress(message: String) = publish(id, "$title · $phase · ${range.first}…${range.last}\n$message")
             when {
                 training -> {
                     app.trainingSync.collect(connection, range.first, range.last, ::progress)
@@ -260,19 +260,21 @@ internal class AutomaticSync(
             return repo.checkpoint(source)?.complete == true
         }
         // Never replace an unfinished page cursor with the next calendar window.
-        val fresh = calendar.fresh(today)
+        val fresh = calendar.fresh(today, google)
         if (pending != null && pending != fresh) {
-            if (!request(pending)) return AutoResult.PENDING
-            if (pending == calendar.older(today)) {
+            if (!request(pending, "продолжение страницы")) return AutoResult.PENDING
+            if (pending == calendar.older(today, google)) {
                 calendar = calendar.afterOlder(pending, today)
                 put(key, calendar.encode())
             }
         }
-        if (!request(fresh)) return AutoResult.PENDING
-        calendar = calendar.afterFresh(today)
+        if (!request(fresh, if (pending == fresh) "продолжение" else "свежие данные")) return AutoResult.PENDING
+        calendar = calendar.afterFresh(today, google)
         put(key, calendar.encode())
-        if (pending == null || pending == fresh) calendar.older(today)?.let { older ->
-            if (!request(older)) return AutoResult.PENDING
+        activity.update { it.copy(revision = it.revision + 1) }
+        // A user refresh should not start a new historical scan. Keep any existing cursor.
+        if (!(google && force) && (pending == null || pending == fresh)) calendar.older(today, google)?.let { older ->
+            if (!request(older, if (calendar.reviewed == null) "загрузка истории" else "перепроверка истории")) return AutoResult.PENDING
             calendar = calendar.afterOlder(older, today)
             put(key, calendar.encode())
         }

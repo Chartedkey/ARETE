@@ -54,13 +54,13 @@ internal data class SyncCalendar(
     val olderEnd: LocalDate? = null,
     val reviewed: LocalDate? = null,
 ) {
-    fun fresh(today: LocalDate): SyncRange {
-        val first = if (through == today) today else maxOf(start, today.minusDays(2))
+    fun fresh(today: LocalDate, google: Boolean = false): SyncRange {
+        val first = if (through == today) today else maxOf(start, today.minusDays(if (google) 1 else 2))
         return SyncRange(first, today)
     }
 
-    fun afterFresh(today: LocalDate): SyncCalendar {
-        val latest = fresh(today)
+    fun afterFresh(today: LocalDate, google: Boolean = false): SyncCalendar {
+        val latest = fresh(today, google)
         return when {
             through == null || through < latest.first || through > today ->
                 SyncCalendar(start, today, latest.first.minusDays(1))
@@ -68,11 +68,11 @@ internal data class SyncCalendar(
         }
     }
 
-    fun older(today: LocalDate): SyncRange? {
-        val boundary = today.minusDays(3)
+    fun older(today: LocalDate, google: Boolean = false): SyncRange? {
+        val boundary = today.minusDays(if (google) 2 else 3)
         if (boundary < start || reviewed == today) return null
         val end = minOf(olderEnd?.takeIf { it >= start } ?: boundary, boundary)
-        return SyncRange(maxOf(start, end.minusDays(2)), end)
+        return SyncRange(maxOf(start, end.minusDays(if (google && reviewed != null) 0 else 2)), end)
     }
 
     fun afterOlder(range: SyncRange, today: LocalDate) = copy(
