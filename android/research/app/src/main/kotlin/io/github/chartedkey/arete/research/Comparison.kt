@@ -10,7 +10,7 @@ import java.time.Instant
 import java.time.LocalDate
 
 internal enum class Section(val title: String) {
-    SLEEP("Сон"), HEART("Сердце"), RESP("Дыхание"), ACTIVITY("Активность"), RECOVERY("Восстановление")
+    SLEEP("Сон"), HEART("Сердце"), RESP("Дыхание"), ACTIVITY("Активность"), RECOVERY("Восстановление"), FOOD("Питание и вода")
 }
 
 internal enum class DailyMeasure(val title: String, val unit: String, val garmin: String?, val google: String?,
@@ -44,13 +44,23 @@ internal enum class DailyMeasure(val title: String, val unit: String, val garmin
     STRESS("Стресс Garmin", "score", "garmin.stress", null, Section.RECOVERY),
     BATTERY("Body Battery · макс.", "score", "garmin.battery_max", null, Section.RECOVERY),
     TEMPERATURE("Кожа · ночь", "°C", null, "google-health.daily-sleep-temperature-derivations.nightlyTemperatureCelsius", Section.RECOVERY),
-    BASELINE("Кожа · базовая", "°C", null, "google-health.daily-sleep-temperature-derivations.baselineTemperatureCelsius", Section.RECOVERY);
+    BASELINE("Кожа · базовая", "°C", null, "google-health.daily-sleep-temperature-derivations.baselineTemperatureCelsius", Section.RECOVERY),
+    WRIST("Запястье · ночь", "°C", null, null, Section.RECOVERY),
+    SDNN("HRV · SDNN", "ms", null, null, Section.HEART, "Среднее измерений HRV Apple Health за день. Отдельно от RMSSD."),
+    DRINKS("Напитки · Waterllama", "mL", null, null, Section.FOOD),
+    FOOD_WATER("Вода в продуктах", "mL", null, null, Section.FOOD),
+    UNKNOWN_WATER("Вода · прочее", "mL", null, null, Section.FOOD),
+    FOOD_ENERGY("Энергия пищи", "kcal", null, null, Section.FOOD),
+    PROTEIN("Белки", "g", null, null, Section.FOOD),
+    FAT("Жиры", "g", null, null, Section.FOOD),
+    CARBS("Углеводы", "g", null, null, Section.FOOD);
 
     val stage get() = this == DEEP || this == LIGHT || this == REM
     val intervals get() = this == STEPS || this == ACTIVE
     fun field(provider: ProviderId) = when (provider) {
         GARMIN_PROVIDER -> garmin
         GOOGLE_HEALTH -> google
+        APPLE -> appleKey
         else -> null
     }
 

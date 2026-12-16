@@ -20,8 +20,9 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 internal val Connection.autoSupported get() = provider == GOOGLE_HEALTH || provider == GARMIN_PROVIDER
-internal fun Connection.brand() = if (provider == GARMIN_PROVIDER) "Garmin" else "Google Health"
+internal fun Connection.brand() = when (provider) { GARMIN_PROVIDER -> "Garmin" ; APPLE -> "Apple Health" ; else -> "Google Health" }
 internal fun Connection.tint(dark: Boolean): Color = when (provider) {
+    APPLE -> Color(if (dark) 0xFFFF839B else 0xFFAE254B)
     GARMIN_PROVIDER -> Color(if (dark) 0xFF559CFF else 0xFF286AC2)
     else -> Color(if (dark) 0xFF35C7AF else 0xFF007363)
 }
@@ -59,6 +60,7 @@ internal fun SyncPanel(model: ResearchScreenModel, dark: Boolean) {
                         }
                     }
                     model.lastSuccess(connection)?.let { add("Последняя успешная страница · ${time(it)}") }
+                    model.latestSample(connection)?.let { add("Последнее измерение · ${time(it)}") }
                 }
             }
             HorizontalDivider(Modifier.padding(vertical = 4.dp))
@@ -133,7 +135,7 @@ private fun SyncOptions(saved: SyncSchedule, connections: List<Connection>, mode
                 Checkbox(unmetered, { unmetered = it })
                 Text("Только безлимитная сеть")
             }
-            Text("Сначала свежие данные, затем история частями до трёх дней. Старые дни проверяются повторно. Android может отложить запуск.",
+            Text("Для Google кнопка «Обновить» проверяет свежие данные и продолжает прерванное. Историю до трёх дней за раз загружаем по расписанию. Старые дни проверяются повторно. Android может отложить запуск.",
                 style = MaterialTheme.typography.bodySmall)
             if (saved.connections.isNotEmpty()) TextButton(onClick = { save(saved.copy(connections = emptySet())) }) {
                 Text("Остановить автосбор")

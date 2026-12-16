@@ -143,7 +143,7 @@ internal fun CorosPanel(controller: CorosController, otherBusy: Boolean) {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
     }
     Panel {
-        Text("COROS MCP", style = MaterialTheme.typography.titleMedium)
+        Text("COROS MCP · вручную", style = MaterialTheme.typography.titleMedium)
         if (controller.busy) {
             Text(controller.progress ?: "Проверка подключения COROS…")
             TextButton(onClick = { controller.stop() }) { Text("Остановить") }
