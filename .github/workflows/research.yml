@@ -102,7 +102,7 @@ jobs:
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
           ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
-            -PresearchVersionName=0.4.10 -PresearchVersionCode=23
+            -PresearchVersionName=0.4.11 -PresearchVersionCode=24
           phase="emulator boot"
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
@@ -148,11 +148,11 @@ jobs:
             install_baseline "$1" "$2"
             adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             account_after_restart seed
-            if test "$1" = 0.4.9; then apple_upgrade seed; fi
-            phase="update $1 with encrypted bindings to 0.4.10"
+            if test "$1" = 0.4.9 || test "$1" = 0.4.10; then apple_upgrade seed; fi
+            phase="update $1 with encrypted bindings to 0.4.11"
             adb install -r app/build/outputs/apk/debug/app-debug.apk
             account_after_restart verify
-            if test "$1" = 0.4.9; then apple_upgrade verify; fi
+            if test "$1" = 0.4.9 || test "$1" = 0.4.10; then apple_upgrade verify; fi
             adb uninstall io.github.chartedkey.arete.research.test
             adb uninstall io.github.chartedkey.arete.research
           }
@@ -166,6 +166,7 @@ jobs:
           check_account_upgrade 0.4.7 3994ae8ec7ed0620121439cf8274ae3896953c3c114493b2d59348c38c3cd762
           check_account_upgrade 0.4.8 491054d57c773d3601434719ef6988296f15531b5ad6a14c35a1461ffb4a070e
           check_account_upgrade 0.4.9 7234de71d15e40b244f47becf77f23d7f18e9940a5e99cc64c5bb49560d74de1
+          check_account_upgrade 0.4.10 2e525b6b8cb804100da4a7db8ada4c8109914cc90ec15296dd57792abf53b231
           install_baseline 0.3.4 8f9cd8b0bd120a502e57bace6e9efd39cb8ab5fbaf12ee5eb4214d04f1b8e40d
           # Isolate the provider upgrade fixture from the existing UI smoke test.
           adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
@@ -177,7 +178,7 @@ jobs:
             require_tests "$RUNNER_TEMP/arete-upgrade-$1.log" 'OK (1 test)'
           }
           check_history seed
-          phase="install 0.4.10 update"
+          phase="install 0.4.11 update"
           adb install -r app/build/outputs/apk/debug/app-debug.apk
           check_history verify
           phase="verify updates and history in app UI"

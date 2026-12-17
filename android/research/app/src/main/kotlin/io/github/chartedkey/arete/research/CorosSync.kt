@@ -68,6 +68,7 @@ internal class CorosSync(
         }
         if (cursor == null) commit(0, CorosBatch(blank, emptyList()), SyncEvent(SyncResult.RUNNING,
             page = SyncPage(COROS_FIRST_DAY, through, 1)), null)
+        val issues = linkedMapOf<CorosResource, String>()
         for (index in start until windows.size) {
             val window = windows[index]
             val page = SyncPage(window.first, window.last, index / CorosResource.entries.size + 1)
@@ -88,6 +89,15 @@ internal class CorosSync(
                         else -> throw failure
                     }
                 }
+                batch.gap?.let { gap ->
+                    issues[resource] = when (gap) {
+                        CorosGap.TOOL -> "запрос недоступен или отклонён"
+                        CorosGap.DENIED -> "нет доступа"
+                        CorosGap.LIMIT -> "достигнут лимит ответа"
+                        CorosGap.INCOMPLETE -> "часть дней отсутствует"
+                        CorosGap.FORMAT -> "неизвестный формат · ${batch.format ?: gap}"
+                    }
+                }
                 val coverage = batch.page.dailyCoverage
                 val rejected = if (batch.gap == CorosGap.FORMAT || batch.gap == CorosGap.LIMIT) 1 else 0
                 stats = stats.copy(pages = stats.pages + 1, received = stats.received + batch.size + rejected,
@@ -100,7 +110,7 @@ internal class CorosSync(
                     batch.gap != null -> SyncResult.GAPS
                     else -> SyncResult.PAGE_SAVED
                 }
-                val event = SyncEvent(state, coros = resource, gap = batch.gap,
+                val event = SyncEvent(state, coros = resource, gap = batch.gap, corosFormat = batch.format,
                     page = page.copy(received = batch.size + rejected, processed = batch.size, rejected = rejected))
                 currentCoroutineContext().ensureActive()
                 commit(index + 1, batch, event, 1)
@@ -124,6 +134,9 @@ internal class CorosSync(
             stats.processed == 0L -> "За период нет записей."
             else -> "Импорт завершён."
         }
-        "COROS · $COROS_FIRST_DAY…$through\n$outcome\n${stats.text()}"
+        buildString {
+            append("COROS · $COROS_FIRST_DAY…$through\n$outcome\n${stats.text()}")
+            for ((resource, issue) in issues) append("\n${resource.label} · $issue")
+        }
     }
 }
