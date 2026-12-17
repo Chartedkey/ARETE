@@ -38,7 +38,7 @@ internal suspend fun ResearchApplication.diagnosticReport(): String = withContex
     val sources = repo.measurementCatalog().sources
     buildString {
         appendLine("ARETE Research ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · ${Instant.now()}")
-        appendLine("${FitTrainingDecoder().version} · Garmin/2 · Garmin Activity/1 · Google Health v4/1 · COROS MCP/1")
+        appendLine("${FitTrainingDecoder().version} · Garmin/2 · Garmin Activity/1 · Google Health v4/1 · COROS MCP/2")
         coros.responseIssuerSupport?.let {
             appendLine("COROS OAuth · authorization_response_iss_parameter_supported=$it")
         }

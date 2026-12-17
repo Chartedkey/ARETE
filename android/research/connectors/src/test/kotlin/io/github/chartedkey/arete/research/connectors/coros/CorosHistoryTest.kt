@@ -98,4 +98,46 @@ class CorosHistoryTest {
         val full = (1..20).joinToString("\n") { "$line | Label ID: synthetic-$it" }
         assertEquals(CorosGap.LIMIT, read(CorosResource.SPORTS, full).gap)
     }
+
+    @Test fun dailyPulseRequestsOnlyHeartRateAndKeepsTheAverage() {
+        for (resource in CorosResource.entries) {
+            val args = CorosWindow(resource, day, day).arguments()
+            if (resource == CorosResource.PULSE) {
+                assertEquals("queryDailyHealthData", resource.tool)
+                assertEquals("heartRate", args.getString("metrics"))
+            } else assertFalse(args.has("metrics"))
+        }
+        val batch = read(CorosResource.PULSE, "## $day\n**Heart Rate**: Avg: 67 bpm | Min: 48 bpm | Max: 141 bpm\nResting HR: 52 bpm")
+        assertNull(batch.gap)
+        assertEquals(67.0, batch.page.measurements.single().value!!, 0.0)
+        assertTrue(batch.page.originals.single().bytes.decodeToString().contains("queryDailyHealthData"))
+        for (line in listOf("Resting HR: 65 bpm", "Heart Rate: Max: 123 bpm", "Min: 48 bpm", "Avg HR: 20 ms")) {
+            assertEquals(CorosGap.FORMAT, read(CorosResource.PULSE, "$day\n$line").gap)
+        }
+    }
+
+    @Test fun formattedRepliesRetainUnitsAndRejectAmbiguousWrappers() {
+        val window = CorosWindow(CorosResource.HRV, day, day)
+        val raw = "```text\n## **$day**\n- **Average HRV:** 43 ms\n```"
+        val wrapper = JSONObject().put("result", raw)
+        val response = JSONObject().put("structuredContent", wrapper)
+        assertEquals(43.0, decodeHistory(window, day, response).page.measurements.single().value!!, 0.0)
+        val sleep = read(CorosResource.SLEEP, "\uFEFF```json\n[{\"date\":\"$day\",\"sleepScore\":85}]\n```")
+        assertEquals(85.0, sleep.page.measurements.single().value!!, 0.0)
+        val sports = read(CorosResource.SPORTS, "```\n1. Sport(1) — $day\nDuration: 0:05:00\n```")
+        assertEquals(1, sports.workouts.size)
+        wrapper.put("error", "confidential")
+        assertEquals(CorosFormat.STRUCTURED, decodeHistory(window, day, response).format)
+        assertEquals(CorosGap.FORMAT, read(CorosResource.HRV, raw.dropLast(3)).gap)
+        assertEquals(CorosGap.FORMAT, read(CorosResource.HRV, "[] trailing").gap)
+    }
+
+    @Test fun failedDecodingReportsOnlyTheStage() {
+        assertEquals(CorosFormat.DAILY_DATE, read(CorosResource.SLEEP, "private").format)
+        assertEquals(CorosFormat.DAILY_FIELD, read(CorosResource.HRV, "$day\nprivate").format)
+        assertEquals(CorosFormat.SPORTS_TEXT, read(CorosResource.SPORTS, "private").format)
+        val partial = read(CorosResource.PULSE, "$day: 70 bpm\n$day: 60 bpm")
+        assertEquals(CorosGap.FORMAT, partial.gap)
+        assertTrue(partial.page.measurements.isEmpty() && partial.page.originals.isEmpty())
+    }
 }
