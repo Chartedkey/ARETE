@@ -11,7 +11,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 
-internal data class AppleReceipt(val digest: String, val summary: String, val parts: Map<AppleGroup, String>)
+internal data class AppleReceipt(val digest: String, val summary: String, val parts: Map<AppleGroup, String>, val partial: Boolean)
 internal fun ByteArray.b64(): String = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
 internal fun sha256() = MessageDigest.getInstance("SHA-256")
 
@@ -77,9 +77,14 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
 
     /** A preview runs the exact same merge in a rolled-back transaction. Reopening the document
      * for confirmation also verifies its content digest before making any change visible. */
-    @Synchronized
     fun ingest(input: InputStream, groups: Set<AppleGroup>, file: Boolean, expected: String? = null,
-               route: AppleFeed? = null, valid: () -> Boolean = { true }): AppleReceipt {
+               route: AppleFeed? = null, valid: () -> Boolean = { true }): AppleReceipt =
+        ingestWithProgress(input, groups, file, expected, route, {}, valid)
+
+    @Synchronized
+    fun ingestWithProgress(input: InputStream, groups: Set<AppleGroup>, file: Boolean,
+                           expected: String? = null, route: AppleFeed? = null,
+                           progress: (String) -> Unit, valid: () -> Boolean): AppleReceipt {
         val preview = file && expected == null
         val started = now()
         val db = writableDatabase
@@ -89,6 +94,8 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
             db.execSQL("CREATE TEMP TABLE incoming AS SELECT * FROM facts LIMIT 0")
             val parser: AppleExport
             var denied = 0
+            var saved = 0
+            var repeats = 0
             db.compileStatement("INSERT INTO incoming VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)").use { insert ->
                 val hash = sha256()
                 fun key(vararg parts: String): String =
@@ -107,21 +114,42 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
                     }
                 }
                 val stream = DigestInputStream(input, digest)
-                parser.read(stream, file)
+                parser.progress = { count ->
+                    check(valid())
+                    progress("Получение · прочитано $count записей")
+                }
+                try {
+                    parser.read(stream, file)
+                } catch (e: AppleInput) {
+                    throw e
+                } catch (e: android.database.sqlite.SQLiteException) {
+                    throw e
+                } catch (e: AppleStorageFailure) {
+                    throw e
+                } catch (e: java.net.SocketTimeoutException) {
+                    throw e
+                } catch (_: Exception) {
+                    check(valid())
+                    throw AppleInput("${parser.position} · проверьте формат и целостность")
+                }
             }
-            if (route != null) require(route in parser.feeds && parser.populated.all { it == route } && route.accepts(groups))
+            if (route != null && (route !in parser.feeds || parser.populated.any { it != route } || !route.accepts(groups))) {
+                throw AppleInput("Тип или разрешение · ${route.title} · проверьте адрес и выбранные категории")
+            }
+            progress("Сверка с архивом · получено ${parser.count}")
             val signature = digest.digest().b64()
-            if (expected != null) require(signature == expected)
+            if (expected != null && signature != expected) throw AppleInput("Файл изменился · повторите проверку")
             db.execSQL("CREATE INDEX temp.batch ON incoming(slot,version)")
             // Keep old revisions, including stale replays. Ambiguous anonymous changes are
             // retained but excluded from sums. Never infer deletion from a missing packet.
-            db.execSQL("""CREATE TEMP TABLE additions AS SELECT i.* FROM incoming i
+            db.execSQL("""CREATE TEMP TABLE additions AS
+                SELECT min(i.rowid) AS rid,i.slot,i.version,i.stable,i.kind,1 AS state FROM incoming i
                 WHERE NOT EXISTS (SELECT 1 FROM facts f WHERE f.slot=i.slot AND f.version=i.version)
                 GROUP BY i.slot,i.version""")
             db.execSQL("CREATE INDEX temp.next_slot ON additions(slot)")
             db.execSQL("""UPDATE additions SET state=CASE
-                WHEN (SELECT count(*) FROM incoming i WHERE i.slot=additions.slot)>1 AND
-                    (stable=0 OR (SELECT count(*) FROM incoming i WHERE i.slot=additions.slot AND i.version<>additions.version)>0) THEN -1
+                WHEN EXISTS (SELECT 1 FROM incoming i WHERE i.slot=additions.slot LIMIT 1 OFFSET 1) AND
+                    (stable=0 OR EXISTS (SELECT 1 FROM incoming i WHERE i.slot=additions.slot AND i.version<>additions.version)) THEN -1
                 WHEN EXISTS (SELECT 1 FROM facts f WHERE f.slot=additions.slot)
                 THEN CASE WHEN stable=1 THEN 2 ELSE -1 END ELSE 1 END""")
             val parts = mutableMapOf<AppleGroup, String>()
@@ -133,6 +161,8 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
                     val counts = db.rawQuery("""SELECT count(*),total(state=1),total(state=2),total(state=-1)
                         FROM additions WHERE kind=?""", arrayOf(group.name)).use {
                         it.moveToFirst()
+                        saved += it.getInt(0)
+                        repeats += c.getInt(3) - it.getInt(0)
                         "Новых ${it.getInt(1)} · исправлений ${it.getInt(2)} · повторов ${c.getInt(3)-it.getInt(0)} · спорных ${it.getInt(3)}"
                     }
                     val label = "${group.label} · ${c.getString(1)} — ${c.getString(2)}\n$counts"
@@ -144,28 +174,33 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
                     }
                 }
             }
+            val info = listOf(
+                "Получено ${parser.count} · " + (if (preview) "к записи " else "записано ") + "$saved · повторов $repeats",
+                "Вне выбора $denied · пропущено ${parser.skipped}", parser.warnings
+            ).filter { it.isNotEmpty() }.joinToString("\n")
             if (!preview) {
+                check(valid())
+                progress("Запись в архив · $saved")
                 db.execSQL("""UPDATE facts SET state=0 WHERE state=1 AND slot IN
                     (SELECT slot FROM additions WHERE state=2)""")
                 db.execSQL("""UPDATE facts SET state=-1 WHERE state=1 AND slot IN
                     (SELECT slot FROM additions WHERE state=-1)""")
-                db.execSQL("UPDATE additions SET state=1 WHERE state=2")
-                db.execSQL("INSERT INTO facts SELECT * FROM additions")
+                // Keep one payload copy in staging, including large ECG traces.
+                db.execSQL("UPDATE incoming SET state=-1 WHERE rowid IN (SELECT rid FROM additions WHERE state=-1)")
+                db.execSQL("INSERT INTO facts SELECT * FROM incoming WHERE rowid IN (SELECT rid FROM additions)")
                 if (!file) for (feed in (route?.let { setOf(it) } ?: parser.feeds)) {
                     if (!feed.accepts(groups)) continue
                     val summary = parts.filterKeys { it in feed.groups }.values.joinToString("\n") {
                         it.lines().take(2).joinToString("\n")
                     }.ifEmpty { "Нет выбранных записей в пакете" }
-                    record(db, feed, "$received · $summary\nВне выбора в запросе · $denied · пропущено · ${parser.skipped}")
+                    record(db, feed, "$received · $summary\nВесь запрос · $info")
                 }
             }
             db.execSQL("DROP TABLE additions")
             db.execSQL("DROP TABLE incoming")
             check(valid())
             if (!preview) db.setTransactionSuccessful()
-            val info = "Вне выбора · $denied. Пропущено · ${parser.skipped} " +
-                parser.unknown.take(8).joinToString().take(160)
-            return AppleReceipt(signature, info, parts)
+            return AppleReceipt(signature, info, parts, parser.skipped > 0)
         } finally {
             db.endTransaction()
             if (!preview) revision.value++
