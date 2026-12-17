@@ -8,7 +8,7 @@
 - Выпущена [0.4.11 Test, код 24](https://github.com/Chartedkey/ARETE/releases/tag/research-test-v0.4.11) из [PR №41](https://github.com/Chartedkey/ARETE/pull/41). Коммит выпуска — `1740e6c`. [Общий контекст и журнал решений](../ARETE_MASTER_CONTEXT.md).
 - [Настройка и проверка Apple Health дома](APPLE_HEALTH.md). Приём показателей и тренировок проверен на телефонах. Остаётся проверить работу в фоне.
 - Research на Android накапливает факты, оригиналы и ревизии, сравнивает источники и даёт проверяемую основу для основного ARETE. Основной продукт пока на стадии [проектирования](../PRODUCT.md). Не изменять Kouros.
-- Действующие интеграции — [Apple Health](APPLE_HEALTH.md), [Garmin Personal API](GARMIN_PERSONAL_API.md), [тренировки Garmin и FIT](GARMIN_ACTIVITIES.md), [Google Health и Fitbit](GOOGLE_HEALTH_INTEGRATION.md), [COROS MCP](COROS_MCP.md). У COROS авторизация и чтение списка инструментов не гарантируют распознавание текстовых ответов. Ручной импорт COROS обновлён в 0.4.11. Предстоит проверка на реальных данных.
+- Действующие интеграции — [Apple Health](APPLE_HEALTH.md), [Garmin Personal API](GARMIN_PERSONAL_API.md), [тренировки Garmin и FIT](GARMIN_ACTIVITIES.md), [Google Health и Fitbit](GOOGLE_HEALTH_INTEGRATION.md), [COROS MCP](COROS_MCP.md). У COROS авторизация и чтение списка инструментов не гарантируют распознавание текстовых ответов. Проверка 0.4.11 на телефоне выявила отказы DAILY_DATE и SPORTS_TEXT. Доработка COROS отложена до появления проверяемых примеров.
 - Пилот Galaxy Watch и Companion ведётся отдельно. Для Research не нужны закрытые Samsung SDK. Перед возобновлением пилота проверить доступность ветки и сборочных материалов, не смешивать ветки автоматически.
 
 ## 0.4.6 · доступ к Google Health и отзывчивость экрана
