@@ -60,4 +60,45 @@ class AppleStorageTest {
             context.deleteDatabase(name)
         }
     }
+
+    @Test fun upgradePreservesHistoryAndIsolatesEachAutomation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "test-${UUID.randomUUID()}.db"
+        val time = """"start":"2025-06-12 09:45:33 +0000","end":"2025-06-12 09:46:03 +0000""""
+        val ecg = """{"data":{"metrics":[],"ecg":[{$time,"id":"e","voltageMeasurements":[1,2,3]}]}}"""
+        val alert = """{"data":{"heartRateNotifications":[{$time,"type":"low","threshold":45}]}}"""
+        try {
+            AppleStore(context, name).use { store ->
+                store.ingest(sample.byteInputStream(), all, false)
+                store.writableDatabase.execSQL("DROP TABLE packets")
+                store.writableDatabase.version = 1
+            }
+            AppleStore(context, name).use { store ->
+                val day = today.toString()
+                assertEquals(2, store.deliveries().size)
+                val before = store.history(day, day, false)
+                assertTrue(before.isNotEmpty())
+                assertThrows(IllegalArgumentException::class.java) {
+                    store.ingest(ecg.byteInputStream(), all, false, route = AppleFeed.METRICS)
+                }
+                assertThrows(IllegalArgumentException::class.java) {
+                    store.ingest(alert.byteInputStream(), setOf(AppleGroup.HEALTH), false, route = AppleFeed.NOTIFICATIONS)
+                }
+                assertTrue(store.events(day).isEmpty())
+                repeat(10) { store.ingest(ecg.byteInputStream(), all, false, route = AppleFeed.TRACE) }
+                assertEquals(8, store.packets(AppleFeed.TRACE).size)
+                assertTrue(store.packets(AppleFeed.TRACE).first().contains("повторов 1"))
+                assertTrue(store.packets(AppleFeed.METRICS).isEmpty())
+                assertEquals(3, store.details(store.events(day).single()).waveform.size)
+                store.ingest(alert.byteInputStream(), all, false, route = AppleFeed.NOTIFICATIONS)
+                val preview = store.ingest(alert.byteInputStream(), all, true)
+                store.ingest(alert.byteInputStream(), all, true, preview.digest)
+                assertEquals(1, store.packets(AppleFeed.NOTIFICATIONS).size)
+                assertEquals(2, store.events(day).size)
+                assertEquals(before, store.history(day, day, false))
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
 }

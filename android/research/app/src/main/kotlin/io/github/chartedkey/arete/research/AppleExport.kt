@@ -10,7 +10,8 @@ import java.time.format.ResolverStyle
 import java.util.zip.ZipInputStream
 
 internal enum class AppleGroup(val label: String) {
-    HEALTH("Здоровье и активность"), FOOD("Питание"), WATER("Вода"), WORKOUT("Тренировки")
+    HEALTH("Здоровье и активность"), FOOD("Питание"), WATER("Вода"), WORKOUT("Тренировки"),
+    ECG("ЭКГ"), ALERTS("Уведомления о пульсе")
 }
 
 internal const val MAX_EXPORT = 48 * 1024 * 1024
@@ -39,6 +40,8 @@ private val nutrition = setOf(
 internal fun appleCategory(name: String) = when (name) {
     WATER_KEY -> AppleGroup.WATER
     WORKOUT -> AppleGroup.WORKOUT
+    ECG -> AppleGroup.ECG
+    ALERTS -> AppleGroup.ALERTS
     in healthFields -> AppleGroup.HEALTH
     in nutrition -> AppleGroup.FOOD
     else -> null
@@ -84,7 +87,7 @@ private class ZipEnvelope(input: InputStream) : FilterInputStream(input) {
     }
 }
 
-private inline fun JsonReader.fields(consume: (String) -> Unit) {
+internal inline fun JsonReader.fields(consume: (String) -> Unit) {
     beginObject()
     val seen = hashSetOf<String>()
     while (hasNext()) {
@@ -95,7 +98,7 @@ private inline fun JsonReader.fields(consume: (String) -> Unit) {
     endObject()
 }
 
-private fun JsonReader.label() = nextString().also {
+internal fun JsonReader.label() = nextString().also {
     require(it.length <= 256 && it.none(Char::isISOControl))
 }
 
@@ -159,6 +162,8 @@ private fun JsonReader.sample(workout: Boolean): AppleRow? {
 
 /** Retain at most one bounded series, since HAE can place data before name and units. */
 internal class AppleExport(private val consume: (AppleGroup, String, String, AppleRow) -> Unit) {
+    val feeds = mutableSetOf<AppleFeed>()
+    val populated = mutableSetOf<AppleFeed>()
     var skipped = 0
         private set
     val unknown = mutableSetOf<String>()
@@ -201,13 +206,17 @@ internal class AppleExport(private val consume: (AppleGroup, String, String, App
         var recognized = false
         reader.fields { outer ->
             if (outer != "data") reader.skipValue() else reader.fields { kind ->
-                if (kind == "metrics" || kind == "workouts") {
+                val feed = AppleFeed.entries.find { it.field == kind }
+                if (feed != null) {
+                    feeds += feed
                     recognized = true
                     reader.beginArray()
+                    if (reader.hasNext()) populated += feed
                     while (reader.hasNext()) {
                         if (kind == "metrics") metric(reader) else {
                             require(++count <= 300_000)
-                            emit(WORKOUT, "s", reader.sample(true))
+                            if (kind in cardiacMetrics) emit(kind, "event", reader.cardiac(kind))
+                            else emit(WORKOUT, "s", reader.sample(true))
                         }
                     }
                     reader.endArray()
@@ -239,7 +248,7 @@ internal class AppleExport(private val consume: (AppleGroup, String, String, App
                 else -> reader.skipValue()
             }
         }
-        require(samples && name.isNotBlank() && name != WORKOUT)
+        require(samples && name.isNotBlank() && name != WORKOUT && name !in cardiacMetrics)
         for (row in rows) emit(name, unit, row)
     }
 

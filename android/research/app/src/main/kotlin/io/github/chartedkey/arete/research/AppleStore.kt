@@ -17,7 +17,7 @@ internal fun sha256() = MessageDigest.getInstance("SHA-256")
 
 /** Separate app-private database for one local Apple profile. No account names, routes or request bodies. */
 internal class AppleStore(context: Context, name: String = "apple-v1.db") :
-    SQLiteOpenHelper(context, name, null, 1) {
+    SQLiteOpenHelper(context, name, null, 2) {
     val revision = MutableStateFlow(0L)
     init { setWriteAheadLoggingEnabled(true) }
 
@@ -28,9 +28,46 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
         db.execSQL("CREATE INDEX by_day ON facts(day, metric, state)")
         db.execSQL("CREATE INDEX by_metric ON facts(metric, day)")
         db.execSQL("CREATE TABLE deliveries(kind TEXT PRIMARY KEY, message TEXT)")
+        createJournal(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = error("Unknown Apple schema")
+    private fun createJournal(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE packets(feed TEXT, message TEXT)")
+        db.execSQL("CREATE INDEX feed_history ON packets(feed)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        check(oldVersion == 1 && newVersion == 2)
+        createJournal(db)
+    }
+
+    fun packets(feed: AppleFeed) = readableDatabase.rawQuery(
+        "SELECT message FROM packets WHERE feed=? ORDER BY rowid DESC LIMIT 8", arrayOf(feed.name)
+    ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+
+    private fun record(db: SQLiteDatabase, feed: AppleFeed, message: String) {
+        db.execSQL("INSERT INTO packets VALUES(?,?)", arrayOf(feed.name, message))
+        db.execSQL("""DELETE FROM packets WHERE feed=? AND rowid NOT IN
+            (SELECT rowid FROM packets WHERE feed=? ORDER BY rowid DESC LIMIT 8)""", arrayOf(feed.name, feed.name))
+    }
+
+    fun events(day: String) = readableDatabase.rawQuery("""SELECT rowid,metric,start,finish,origin,detail,state
+        FROM facts WHERE state<>0 AND day=? AND metric IN ('ecg','heartRateNotifications')
+        ORDER BY start DESC LIMIT 100""", arrayOf(day)).use { c ->
+        buildList {
+            while (c.moveToNext()) add(HeartEvent(c.getLong(0), c.getString(1), c.getString(2),
+                c.getString(3), c.getString(4), c.getString(5), c.getInt(6) == -1))
+        }
+    }
+
+    fun details(event: HeartEvent): EventDetails = readableDatabase.rawQuery(
+        "SELECT context FROM facts WHERE rowid=? AND metric=? AND state<>0",
+        arrayOf(event.id.toString(), event.metric)
+    ).use { c ->
+        check(c.moveToFirst())
+        cardiacDetails(event.metric, c.getString(0))
+    }
+
 
     fun hasData() = readableDatabase.rawQuery("SELECT 1 FROM facts LIMIT 1", null).use { it.moveToFirst() }
 
@@ -42,7 +79,7 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
      * for confirmation also verifies its content digest before making any change visible. */
     @Synchronized
     fun ingest(input: InputStream, groups: Set<AppleGroup>, file: Boolean, expected: String? = null,
-               valid: () -> Boolean = { true }): AppleReceipt {
+               route: AppleFeed? = null, valid: () -> Boolean = { true }): AppleReceipt {
         val preview = file && expected == null
         val started = now()
         val db = writableDatabase
@@ -60,6 +97,7 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
                     if (group !in groups) denied++ else {
                         val stable = row.id.isNotEmpty()
                         val slot = if (stable) key(name, row.source, row.id)
+                            else if (name in cardiacMetrics) key(name, row.source, row.start, row.end, row.detail)
                             else key(name, row.source, row.start, row.end, row.detail, row.context)
                         val version = key(row.date, row.start, row.end, unit, row.amount.toString(), row.detail, row.context)
                         insert.bindAllArgsAsStrings(arrayOf(slot, version, if (stable) "1" else "0", group.name, name,
@@ -71,6 +109,7 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
                 val stream = DigestInputStream(input, digest)
                 parser.read(stream, file)
             }
+            if (route != null) require(route in parser.feeds && parser.populated.all { it == route } && route.accepts(groups))
             val signature = digest.digest().b64()
             if (expected != null) require(signature == expected)
             db.execSQL("CREATE INDEX temp.batch ON incoming(slot,version)")
@@ -112,6 +151,13 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
                     (SELECT slot FROM additions WHERE state=-1)""")
                 db.execSQL("UPDATE additions SET state=1 WHERE state=2")
                 db.execSQL("INSERT INTO facts SELECT * FROM additions")
+                if (!file) for (feed in (route?.let { setOf(it) } ?: parser.feeds)) {
+                    if (!feed.accepts(groups)) continue
+                    val summary = parts.filterKeys { it in feed.groups }.values.joinToString("\n") {
+                        it.lines().take(2).joinToString("\n")
+                    }.ifEmpty { "Нет выбранных записей в пакете" }
+                    record(db, feed, "$received · $summary\nВне выбора в запросе · $denied · пропущено · ${parser.skipped}")
+                }
             }
             db.execSQL("DROP TABLE additions")
             db.execSQL("DROP TABLE incoming")
@@ -131,7 +177,7 @@ internal class AppleStore(context: Context, name: String = "apple-v1.db") :
             """SELECT day,detail,start,finish,qty,origin,context FROM facts
                WHERE state=1 AND metric='workout' AND day BETWEEN ? AND ? ORDER BY start DESC LIMIT 100"""
         else """SELECT metric,unit,origin,count(*),min(qty),max(qty),state FROM facts
-               WHERE state<>0 AND day BETWEEN ? AND ? GROUP BY metric,unit,origin,state ORDER BY metric LIMIT 200"""
+               WHERE state<>0 AND metric NOT IN ('ecg','heartRateNotifications') AND day BETWEEN ? AND ? GROUP BY metric,unit,origin,state ORDER BY metric LIMIT 200"""
         return readableDatabase.rawQuery(sql, arrayOf(first, last)).use { c ->
             buildList {
                 while (c.moveToNext()) {

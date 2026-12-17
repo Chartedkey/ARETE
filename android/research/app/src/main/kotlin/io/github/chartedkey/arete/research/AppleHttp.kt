@@ -7,7 +7,7 @@ import java.util.zip.GZIPInputStream
 internal const val HOME_PORT = 8743
 internal const val HOME_PATH = "/apple"
 
-/** Single request per TLS connection. Never reflect headers, exceptions or user data. */
+/** Single request per connection. Never reflect headers, exceptions or user data. */
 internal object AppleHttp {
     private fun InputStream.line(limit: Int): String = buildString {
         while (true) {
@@ -47,7 +47,8 @@ internal object AppleHttp {
         }
     }
 
-    fun serve(input: InputStream, output: OutputStream, secretHash: ByteArray, save: (InputStream) -> Unit): Int {
+    fun serve(input: InputStream, output: OutputStream, secretHash: ByteArray, route: (AppleFeed?) -> Unit = {},
+              save: (InputStream) -> Unit): Int {
         fun reply(status: String): Int {
             val body = if (status == "200 OK") """{"ok":true}""" else """{"ok":false}"""
             output.write(("HTTP/1.1 $status\r\nConnection: close\r\nContent-Type: application/json\r\n" +
@@ -59,7 +60,8 @@ internal object AppleHttp {
         val status = try {
             val path = source.line(512)
             if (path == "GET /check HTTP/1.1") return reply("200 OK")
-            if (path != "POST $HOME_PATH HTTP/1.1") return reply("404 Not Found")
+            val feed = AppleFeed.entries.find { path == "POST $HOME_PATH/${it.path} HTTP/1.1" }
+            if (path != "POST $HOME_PATH HTTP/1.1" && feed == null) return reply("404 Not Found")
             val headers = mutableMapOf<String, String>()
             var left = 16384
             while (true) {
@@ -74,6 +76,7 @@ internal object AppleHttp {
             val auth = headers["authorization"].orEmpty()
             if (!auth.startsWith("Bearer ") || !MessageDigest.isEqual(secretHash,
                     sha256().digest(auth.removePrefix("Bearer ").toByteArray()))) return reply("401 Unauthorized")
+            route(feed)
             val type = headers["content-type"]?.substringBefore(';')?.trim()
             if (!"application/json".equals(type, true)) return reply("415 Unsupported Media Type")
             val length = headers["content-length"]?.toInt()
