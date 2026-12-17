@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 val internalKey = providers.environmentVariable("RESEARCH_INTERNAL_DEBUG_KEYSTORE").orNull
-val releaseVersion = providers.gradleProperty("researchVersionName").orElse("0.4.8").get()
-val releaseCode = providers.gradleProperty("researchVersionCode").orElse("21").get().toInt()
+val releaseVersion = providers.gradleProperty("researchVersionName").orElse("0.4.9").get()
+val releaseCode = providers.gradleProperty("researchVersionCode").orElse("22").get().toInt()
 require(releaseVersion.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+")) && releaseCode in 1..2_100_000_000)
 val fixtureAssets = providers.gradleProperty("researchFixtureAssets")
 val corosDocument = providers.gradleProperty("researchCorosClientMetadataUrl").orElse("").get()
@@ -57,6 +57,8 @@ android {
 kotlin { jvmToolchain(17) }
 dependencies {
     implementation(project(":core"))
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("org.jmdns:jmdns:3.6.2")
     implementation("com.google.code.gson:gson:2.12.1")
     implementation(project(":data"))
     implementation(project(":connectors"))

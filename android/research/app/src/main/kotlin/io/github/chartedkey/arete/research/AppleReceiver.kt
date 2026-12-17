@@ -5,6 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.*
 import android.os.IBinder
+import android.os.Build
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import javax.jmdns.JmDNS
+import java.util.concurrent.Semaphore
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.net.*
@@ -22,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 
 internal data class HomeLink(val network: Network, val address: Inet4Address, val prefix: Int) {
+    val http get() = "http://${address.hostAddress}:$HOME_PORT"
     val url get() = "https://${address.hostAddress}:$HOME_PORT"
     fun accepts(peer: InetAddress) = peer is Inet4Address && peer.isSiteLocalAddress &&
         ((java.nio.ByteBuffer.wrap(address.address).int xor java.nio.ByteBuffer.wrap(peer.address).int) ushr (32 - prefix)) == 0
@@ -48,7 +54,8 @@ internal fun appleKeySpec(alias: String) = KeyGenParameterSpec.Builder(alias, Ke
 
 internal class ApplePairing(context: Context) {
     private val settings = context.getSharedPreferences("apple.home", Context.MODE_PRIVATE)
-    private val alias = "arete.apple.https"
+    private val alias get() = settings.getString("alias", null) ?: "arete.apple.https"
+    val simple get() = settings.getBoolean("http", false)
     val active get() = settings.contains("hash")
     val url get() = settings.getString("url", null)
     val groups get() = AppleGroup.entries.filter { settings.getBoolean(it.name, false) }.toSet()
@@ -58,21 +65,35 @@ internal class ApplePairing(context: Context) {
     private fun keys() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     fun revoke() {
+        val old = alias
         check(settings.edit().clear().commit())
-        keys().deleteEntry(alias)
+        keys().deleteEntry(old)
     }
 
-    fun pair(home: HomeLink, allowed: Set<AppleGroup>): String {
+    fun pair(home: HomeLink, allowed: Set<AppleGroup>, http: Boolean): String {
         require(allowed.isNotEmpty())
-        revoke()
-        val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
-        generator.initialize(appleKeySpec(alias))
-        val chain = AppleIdentity.issue(home.address, generator.generateKeyPair().public)
+        val old = alias.takeIf { active && !simple }
+        val edit = settings.edit().clear()
+        if (http) edit.putBoolean("http", true).putString("url", SIMPLE_URL)
+        else {
+            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+            // Keep the previous certificate usable until replacement succeeds.
+            val next = "arete.apple.https." + java.util.UUID.randomUUID()
+            try {
+                generator.initialize(appleKeySpec(next))
+                val chain = AppleIdentity.issue(home.address, generator.generateKeyPair().public)
+                edit.putString("alias", next).putString("url", home.url)
+                    .putString("root", chain[1].encoded.b64()).putString("leaf", chain[0].encoded.b64())
+            } catch (failure: Exception) {
+                runCatching { keys().deleteEntry(next) }
+                throw failure
+            }
+        }
         val token = ByteArray(24).also { SecureRandom().nextBytes(it) }.b64()
-        val edit = settings.edit().putString("hash", sha256().digest(token.toByteArray()).b64())
-            .putString("url", home.url).putString("root", chain[1].encoded.b64()).putString("leaf", chain[0].encoded.b64())
+        edit.putString("hash", sha256().digest(token.toByteArray()).b64())
         for (group in allowed) edit.putBoolean(group.name, true)
         check(edit.commit())
+        if (old != null) runCatching { keys().deleteEntry(old) }
         return token
     }
 
@@ -80,8 +101,20 @@ internal class ApplePairing(context: Context) {
         keys().getKey(alias, null) as PrivateKey)
 }
 
-internal data class ReceiverState(val active: Boolean = false, val text: String = "Приём остановлен")
+/** Only while the user explicitly runs the optional foreground home watcher. No coordinates. */
+@Suppress("DEPRECATION")
+internal fun Context.homeAccessPoint(): String? = runCatching {
+    accessPointKey(applicationContext.getSystemService(WifiManager::class.java).connectionInfo?.bssid)
+}.getOrNull()
+
+internal data class ReceiverState(
+    val active: Boolean = false, val text: String = "Приём остановлен",
+    val address: String? = null, val local: String? = null, val automatic: Boolean = false,
+    val attempts: Map<AppleFeed, String> = emptyMap(),
+)
+
 private const val STOP = "arete.apple.stop"
+private const val NOTIFICATION = 8743
 
 class AppleReceiver : Service() {
     companion object {
@@ -89,11 +122,24 @@ class AppleReceiver : Service() {
     }
 
     @Volatile private var running = false
-    @Volatile private var server: SSLServerSocket? = null
+    @Volatile private var server: ServerSocket? = null
     @Volatile private var client: Socket? = null
+    @Volatile private var listening: HomeLink? = null
+    private val changed = Semaphore(0)
     private val deadline = Executors.newSingleThreadScheduledExecutor()
     private val manager by lazy { getSystemService(ConnectivityManager::class.java) }
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private val channel = "apple-home"
+
+    private fun notification(text: String): Notification {
+        val action = PendingIntent.getService(this, 0, Intent(this, AppleReceiver::class.java).setAction(STOP),
+            PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, channel).setSmallIcon(R.drawable.research_launcher)
+            .setContentTitle("ARETE · Apple Health").setContentText(text)
+            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, "Остановить", action).build()).build()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -104,101 +150,184 @@ class AppleReceiver : Service() {
         if (running) return START_NOT_STICKY
         val home = homeLink()
         val pairing = ApplePairing(this)
-        if (home == null || home.network.networkHandle != intent?.getLongExtra("network", 0) || home.url != pairing.url) {
-            stop("Проверьте домашний Wi-Fi и адрес")
+        val target = intent?.getStringExtra("home")
+        if (home == null || home.network.networkHandle != intent?.getLongExtra("network", 0) ||
+            !pairing.active || (!pairing.simple && home.url != pairing.url) ||
+            (target != null && !sameHome(target, homeAccessPoint()))) {
+            stop("Проверьте домашнюю сеть, адрес и доступ к Wi-Fi")
             return START_NOT_STICKY
         }
         try {
-            val channel = "apple-home"
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(channel, "Apple Health дома", NotificationManager.IMPORTANCE_LOW))
-            val action = PendingIntent.getService(this, 0, Intent(this, AppleReceiver::class.java).setAction(STOP),
-                PendingIntent.FLAG_IMMUTABLE)
-            val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-            startForeground(8743, Notification.Builder(this, channel).setSmallIcon(R.drawable.research_launcher)
-                .setContentTitle("ARETE · приём Apple Health").setContentText("Домашний Wi-Fi · HTTPS")
-                .setContentIntent(open).setOngoing(true)
-                .addAction(Notification.Action.Builder(null, "Остановить", action).build()).build())
+            val notice = notification("Подключение к домашней сети")
+            if (Build.VERSION.SDK_INT >= 29) {
+                val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                    (if (target != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
+                startForeground(NOTIFICATION, notice, type)
+            } else startForeground(NOTIFICATION, notice)
             running = true
-            state.value = ReceiverState(true, "Запуск HTTPS…")
+            state.value = ReceiverState(true, "Запуск приёма…", automatic = target != null)
             val watch = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { changed.release() }
                 override fun onLost(network: Network) {
-                    if (network == home.network) stop("Wi-Fi отключён. Дома включите приём снова.")
+                    if (network == listening?.network) disconnect()
+                    changed.release()
                 }
                 override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
-                    if (network == home.network && properties.linkAddresses.none { it.address == home.address })
-                        stop("Изменился адрес Wi-Fi. Проверьте подключение.")
+                    val link = listening
+                    if (link?.network == network && properties.linkAddresses.none { it.address == link.address }) disconnect()
+                    changed.release()
+                }
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    if (target != null && listening?.network == network && !sameHome(target, homeAccessPoint())) disconnect()
+                    changed.release()
                 }
             }
             manager.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), watch)
             callback = watch
-            Thread({ listen(home, pairing) }, "arete-home").start()
-        } catch (_: Exception) { stop("Android не разрешил запуск приёма") }
+            Thread({ monitor(home, pairing, target) }, "arete-home").start()
+        } catch (_: Exception) { stop("Android не разрешил запуск. Попробуйте без автовозврата.") }
         return START_NOT_STICKY
     }
 
-    private fun listen(home: HomeLink, pairing: ApplePairing) {
+    private fun monitor(initial: HomeLink, pairing: ApplePairing, target: String?) {
+        fun current(): HomeLink? {
+            val link = homeLink() ?: return null
+            if (target == null && link != initial) return null
+            if (target != null && !sameHome(target, homeAccessPoint())) return null
+            if (!pairing.simple && link.url != pairing.url) return null
+            return link
+        }
         try {
             val expected = pairing.hash
-            val allowed = pairing.groups
-            val app = application as ResearchApplication
-            fun valid() = running && home == homeLink() && pairing.active && expected.contentEquals(pairing.hash)
-            (pairing.tls().serverSocketFactory.createServerSocket() as SSLServerSocket).use { socket ->
-                server = socket
-                check(valid())
-                socket.enabledProtocols = socket.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
-                socket.bind(InetSocketAddress(home.address, HOME_PORT), 4)
-                socket.soTimeout = 15000
-                status("Приём включён · ожидание iPhone")
-                while (valid()) {
-                    val peer = try { socket.accept() as SSLSocket } catch (_: SocketTimeoutException) { continue }
-                    client = peer
-                    peer.use clientUse@ {
-                        if (!home.accepts(peer.inetAddress) || !valid()) return@clientUse
-                        val timer = deadline.schedule({ runCatching { peer.close() } }, 60, TimeUnit.SECONDS)
-                        try {
-                            peer.soTimeout = 12000
-                            peer.startHandshake()
-                            var result = "HTTPS доступен · ожидание пакета"
-                            val code = AppleHttp.serve(peer.inputStream, peer.outputStream, expected) { body ->
-                                check(valid())
-                                status("Получение и проверка JSON…")
-                                val receipt = runBlocking {
-                                    app.updateEngine.coordinatedWrite {
-                                        app.apple.ingest(body, allowed, false, valid = ::valid)
-                                    }
-                                }
-                                result = if (receipt.parts.isEmpty()) "Нет разрешённых записей. " + receipt.summary
-                                    else "Сохранено · " + receipt.summary
-                            }
-                            status(when (code) {
-                                200 -> result
-                                401 -> "Ключ не подошёл · проверьте Authorization"
-                                503 -> "Хранилище занято · повторите позже"
-                                else -> "Запрос отклонён · HTTP $code · проверьте JSON v2"
-                            })
-                        } catch (_: Exception) { status("Связь прервана · проверьте доверие сертификату и журнал iPhone") }
-                        finally { timer.cancel(false) }
-                    }
-                    client = null
+            while (running) {
+                changed.drainPermits()
+                val home = current()
+                if (home == null) {
+                    if (target == null) break
+                    networkStatus("Ожидание домашней точки Wi-Fi · приём приостановлен", null, null)
+                    changed.tryAcquire(30, TimeUnit.SECONDS)
+                    continue
                 }
+                listening = home
+                try {
+                    listen(home, pairing, expected) {
+                        running && current() == home && pairing.active && expected.contentEquals(pairing.hash)
+                    }
+                } finally {
+                    listening = null
+                    disconnect()
+                    server = null
+                }
+                if (target == null) break
+                changed.tryAcquire(2, TimeUnit.SECONDS)
             }
         } catch (_: Exception) {
-            if (running) stop("Приём недоступен. Проверьте Wi-Fi, адрес и срок сертификата.")
+            if (running) stop("Приём недоступен. Проверьте Wi-Fi, адрес и настройки подключения.")
         } finally {
-            if (running) stop("Приём остановлен · подключитесь к домашней сети")
+            if (running) stop("Сеть изменилась · включите приём дома")
         }
     }
 
-    @Synchronized private fun status(text: String) {
-        if (running) state.value = ReceiverState(true, text)
+    private fun listen(home: HomeLink, pairing: ApplePairing, expected: ByteArray, valid: () -> Boolean) {
+        val allowed = pairing.groups
+        val plain = pairing.simple
+        val mode = if (plain) "HTTP" else "HTTPS"
+        val base = if (plain) home.http else home.url
+        val socket = if (plain) ServerSocket() else pairing.tls().serverSocketFactory.createServerSocket()
+        socket.use {
+            server = socket
+            if (!valid()) return
+            if (socket is SSLServerSocket) {
+                socket.enabledProtocols = socket.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
+            }
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(home.address, HOME_PORT), 4)
+            socket.soTimeout = 10000
+            val wifi = applicationContext.getSystemService(WifiManager::class.java)
+            val lock = if (plain) wifi.createMulticastLock("ARETE:Home") else null
+            var dns: JmDNS? = null
+            try {
+                networkStatus("Приём включён · $mode", base, null)
+                if (plain) dns = runCatching {
+                    lock?.acquire()
+                    JmDNS.create(home.address, "arete")
+                }.getOrNull()
+                while (valid() && !socket.isClosed) {
+                    val local = dns?.hostName?.removeSuffix(".")?.takeIf {
+                        it.matches(Regex("[A-Za-z0-9-]+\\.local"))
+                    }?.let { "http://$it:$HOME_PORT" }
+                    if (local != state.value.local) networkStatus("Приём включён · $mode", base, local)
+                    val peer = try { socket.accept() } catch (_: SocketTimeoutException) { continue }
+                    catch (e: SocketException) { if (socket.isClosed) break else throw e }
+                    client = peer
+                    peer.use {
+                        if (home.accepts(peer.inetAddress) && valid()) receive(peer, expected, allowed, valid)
+                    }
+                    client = null
+                }
+            } finally {
+                runCatching { dns?.close() }
+                if (lock?.isHeld == true) lock.release()
+            }
+        }
+    }
+
+    private fun receive(peer: Socket, expected: ByteArray, groups: Set<AppleGroup>, valid: () -> Boolean) {
+        val app = application as ResearchApplication
+        val timer = deadline.schedule({ runCatching { peer.close() } }, 60, TimeUnit.SECONDS)
+        var route: AppleFeed? = null
+        try {
+            peer.soTimeout = 12000
+            if (peer is SSLSocket) peer.startHandshake()
+            var result = "Связь проверена · ожидание пакета"
+            val code = AppleHttp.serve(peer.getInputStream(), peer.getOutputStream(), expected, { route = it }) { body ->
+                check(valid())
+                status("Получение и проверка JSON…", route)
+                val receipt = runBlocking {
+                    app.updateEngine.coordinatedWrite {
+                        app.apple.ingest(body, groups, false, route = route) { !peer.isClosed && valid() }
+                    }
+                }
+                result = if (receipt.parts.isEmpty()) "Нет выбранных записей. " + receipt.summary
+                    else "Пакет сохранён. " + receipt.summary
+            }
+            status(when (code) {
+                200 -> result
+                401 -> "Проверьте ключ Authorization"
+                413 -> "Пакет слишком большой · включите пакетные запросы"
+                503 -> "Хранилище занято · повторите позже"
+                else -> "Запрос отклонён · HTTP $code · проверьте тип, категории и JSON v2"
+            }, route)
+        } catch (_: Exception) { status("Связь прервана · проверьте журнал iPhone", route) }
+        finally { timer.cancel(false) }
+    }
+
+    @Synchronized private fun status(text: String, route: AppleFeed?) {
+        if (!running) return
+        val old = state.value
+        val attempts = if (route == null) old.attempts else old.attempts + (route to text)
+        state.value = old.copy(text = text, attempts = attempts)
+    }
+
+    @Synchronized private fun networkStatus(text: String, address: String?, local: String?) {
+        if (!running) return
+        state.value = state.value.copy(text = text, address = address, local = local)
+        runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(text)) }
+    }
+
+    private fun disconnect() {
+        runCatching { server?.close() }
+        runCatching { client?.close() }
+        client = null
     }
 
     @Synchronized private fun stop(reason: String) {
         running = false
         state.value = ReceiverState(false, reason)
-        runCatching { server?.close() }
-        runCatching { client?.close() }
+        changed.release()
+        disconnect()
         stopSelf()
     }
 
