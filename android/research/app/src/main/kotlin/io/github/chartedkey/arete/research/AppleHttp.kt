@@ -35,7 +35,8 @@ internal object AppleHttp {
                 if (chunks > 0) require(source.line(0).isEmpty())
                 require(++chunks <= 65536)
                 remaining = source.line(12).toInt(16)
-                require(remaining in 0..(MAX_EXPORT - total))
+                require(remaining >= 0)
+                if (remaining > MAX_EXPORT - total) throw AppleLimit("Размер запроса")
                 if (remaining == 0) require(source.line(0).isEmpty())
             }
             if (remaining == 0) { done = true; return -1 }
@@ -95,6 +96,12 @@ internal object AppleHttp {
             }
             save(json)
             "200 OK"
+        } catch (_: AppleLimit) {
+            "413 Content Too Large"
+        } catch (_: java.net.SocketTimeoutException) {
+            "408 Request Timeout"
+        } catch (_: AppleStorageFailure) {
+            "503 Service Unavailable"
         } catch (_: IllegalStateException) {
             "503 Service Unavailable"
         } catch (_: Exception) {

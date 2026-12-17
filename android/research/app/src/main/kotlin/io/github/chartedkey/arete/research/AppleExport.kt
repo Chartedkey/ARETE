@@ -14,7 +14,7 @@ internal enum class AppleGroup(val label: String) {
     ECG("ЭКГ"), ALERTS("Уведомления о пульсе")
 }
 
-internal const val MAX_EXPORT = 48 * 1024 * 1024
+internal const val MAX_EXPORT = 96 * 1024 * 1024
 internal const val WORKOUT = "workout"
 internal const val SLEEP_KEY = "sleep_analysis"
 internal const val WATER_KEY = "dietary_water"
@@ -23,7 +23,7 @@ private val healthFields = setOf(
     "active_energy", "basal_energy_burned", "step_count", "walking_running_distance", "heart_rate",
     "resting_heart_rate", "respiratory_rate", SLEEP_KEY, "blood_oxygen_saturation", "heart_rate_variability",
     "apple_sleeping_wrist_temperature", "vo2_max", "body_mass", "weight_body_mass", "body_fat_percentage",
-    "lean_body_mass", "body_mass_index", "apple_exercise_time", "apple_stand_time", "apple_stand_hour",
+    "height", "lean_body_mass", "body_mass_index", "apple_exercise_time", "apple_stand_time", "apple_stand_hour",
     "running_vertical_oscillation", "running_ground_contact_time", "running_stride_length", "running_power",
     "running_speed", "walking_step_length", "walking_speed", "walking_heart_rate_average", "physical_effort",
     "walking_double_support_percentage", "walking_asymmetry_percentage", "flights_climbed", "stair_speed_up",
@@ -57,9 +57,12 @@ internal data class AppleRow(
 )
 
 internal class LimitedInput(input: InputStream, private var left: Int = MAX_EXPORT) : FilterInputStream(input) {
-    override fun read(): Int = super.read().also { if (it >= 0) require(--left >= 0) }
+    private fun checkSize(remaining: Int) {
+        if (remaining < 0) throw AppleLimit("Превышен размер пакета или распакованных данных")
+    }
+    override fun read(): Int = super.read().also { if (it >= 0) checkSize(--left) }
     override fun read(b: ByteArray, off: Int, len: Int): Int =
-        super.read(b, off, minOf(left + 1, len)).also { if (it > 0) { left -= it; require(left >= 0) } }
+        super.read(b, off, minOf(left + 1, len)).also { if (it > 0) { left -= it; checkSize(left) } }
 }
 
 /** ZipInputStream checks each entry CRC but accepts a file truncated before its directory.
@@ -116,6 +119,23 @@ private fun JsonReader.measure(): String {
 }
 
 private fun JsonReader.sample(workout: Boolean): AppleRow? {
+    if (!workout && peek() != JsonToken.BEGIN_OBJECT) {
+        skipValue()
+        return null
+    }
+    var invalid = false
+    fun text(): String {
+        if (peek() != JsonToken.STRING && peek() != JsonToken.NUMBER) {
+            invalid = true
+            skipValue()
+            return ""
+        }
+        return nextString().also { if (it.length > 256 || it.any(Char::isISOControl)) invalid = true }
+    }
+    fun quantity(): Double? = when (peek()) {
+        JsonToken.NUMBER, JsonToken.STRING -> nextString().toDoubleOrNull()?.takeIf { it.isFinite() }
+        else -> { skipValue(); null }
+    }
     var date = ""
     var start = ""
     var end = ""
@@ -127,23 +147,24 @@ private fun JsonReader.sample(workout: Boolean): AppleRow? {
     val stats = sortedMapOf<String, String>()
     fields { key ->
         when (key) {
-            "date" -> date = label()
-            "start" -> start = label()
-            "end" -> end = label()
-            "id", "uuid" -> id = label()
+            "date" -> date = text()
+            "start" -> start = text()
+            "end" -> end = text()
+            "id", "uuid" -> id = text()
             "source" -> if (peek() == JsonToken.BEGIN_OBJECT) fields {
-                if (it == "name") source = label() else skipValue()
-            } else source = label()
-            "qty", "Avg" -> if (!workout) qty = nextDouble() else skipValue()
-            "duration" -> if (workout) qty = nextDouble() else skipValue()
-            "value", "foodType", "name" -> detail = label()
-            "context" -> if (peek() == JsonToken.STRING) context = label() else skipValue()
+                if (it == "name") source = text() else skipValue()
+            } else source = text()
+            "qty", "Avg" -> if (!workout) qty = quantity() else skipValue()
+            "duration" -> if (workout) qty = quantity() else skipValue()
+            "value", "foodType", "name" -> detail = text()
+            "context" -> if (peek() == JsonToken.STRING) context = text() else skipValue()
             "distance", "avgHeartRate", "maxHeartRate", "activeEnergyBurned", "stepCadence" ->
                 if (workout && peek() == JsonToken.BEGIN_OBJECT) stats[key] = measure() else skipValue()
             // Exclude GPS, identifiers in metadata and repeated heartRateData.
             else -> skipValue()
         }
     }
+    if (invalid) return null
     if (date.isEmpty()) date = start
     if (start.isEmpty()) start = date
     if (end.isEmpty()) end = start
@@ -160,14 +181,28 @@ private fun JsonReader.sample(workout: Boolean): AppleRow? {
     return AppleRow(date, start, end, source, id, checkNotNull(qty), detail, context)
 }
 
-/** Retain at most one bounded series, since HAE can place data before name and units. */
 internal class AppleExport(private val consume: (AppleGroup, String, String, AppleRow) -> Unit) {
     val feeds = mutableSetOf<AppleFeed>()
     val populated = mutableSetOf<AppleFeed>()
     var skipped = 0
         private set
-    val unknown = mutableSetOf<String>()
-    private var count = 0
+    private val issues = linkedMapOf<String, Int>()
+    val warnings get() = issues.entries.take(6).joinToString(" · ") { "${it.key} × ${it.value}" } +
+        if (issues.size > 6) " · ещё ${issues.size - 6}" else ""
+    var count = 0
+        private set
+    private var current = ""
+    var progress: (Int) -> Unit = {}
+    private fun nextRow() {
+        if (++count > MAX_APPLE_ROWS) throw AppleLimit("Более $MAX_APPLE_ROWS записей в пакете · $current")
+        if (count % 10000 == 0) progress(count)
+    }
+    private fun reject(reason: String) {
+        skipped++
+        val key = "$current · $reason"
+        issues[key] = (issues[key] ?: 0) + 1
+    }
+    val position get() = "Разбор JSON · $current · прочитано $count"
     private var series = 0
 
     fun read(input: InputStream, allowZip: Boolean) {
@@ -208,13 +243,14 @@ internal class AppleExport(private val consume: (AppleGroup, String, String, App
             if (outer != "data") reader.skipValue() else reader.fields { kind ->
                 val feed = AppleFeed.entries.find { it.field == kind }
                 if (feed != null) {
+                    current = feed.title
                     feeds += feed
                     recognized = true
                     reader.beginArray()
                     if (reader.hasNext()) populated += feed
                     while (reader.hasNext()) {
                         if (kind == "metrics") metric(reader) else {
-                            require(++count <= 300_000)
+                            nextRow()
                             if (kind in cardiacMetrics) emit(kind, "event", reader.cardiac(kind))
                             else emit(WORKOUT, "s", reader.sample(true))
                         }
@@ -226,45 +262,61 @@ internal class AppleExport(private val consume: (AppleGroup, String, String, App
         require(recognized && reader.peek() == JsonToken.END_DOCUMENT)
     }
 
+    // Health Auto Export normally sends name and units first. A JSON producer can
+    // also put data first, so keep that case bounded without re-reading the network.
     private fun metric(reader: JsonReader) {
-        require(++series <= 512)
+        if (++series > 512) throw AppleLimit("Более 512 серий показателей")
         var name = ""
         var unit = ""
         var samples = false
-        val rows = ArrayList<AppleRow?>()
-        reader.fields {
-            when (it) {
-                "name" -> name = reader.label()
-                "units" -> unit = reader.label()
-                "data" -> {
-                    samples = true
-                    reader.beginArray()
-                    while (reader.hasNext()) {
-                        require(++count <= 300_000 && rows.size < 125_000)
-                        rows.add(reader.sample(false))
+        current = "Серия $series"
+        var pending: PendingRows? = null
+        try {
+            reader.fields { key ->
+                when (key) {
+                    "name" -> {
+                        name = reader.label()
+                        if (appleCategory(name) != null) current = name
                     }
-                    reader.endArray()
+                    "units" -> unit = reader.label()
+                    "data" -> {
+                        samples = true
+                        reader.beginArray()
+                        val buffer = if (name.isEmpty() || unit.isEmpty()) PendingRows().also { pending = it } else null
+                        while (reader.hasNext()) {
+                            nextRow()
+                            val row = reader.sample(false)
+                            if (buffer == null) emit(name, unit, row) else buffer.add(row)
+                        }
+                        reader.endArray()
+                    }
+                    else -> reader.skipValue()
                 }
-                else -> reader.skipValue()
             }
+            require(samples && name.isNotBlank() && name != WORKOUT && name !in cardiacMetrics)
+            pending?.replay { emit(name, unit, it) }
+        } finally {
+            pending?.close()
         }
-        require(samples && name.isNotBlank() && name != WORKOUT && name !in cardiacMetrics)
-        for (row in rows) emit(name, unit, row)
     }
 
     private fun emit(name: String, unit: String, row: AppleRow?) {
-        val group = appleCategory(name)
-        if (group == null || row == null || unit.isBlank()) {
-            unknown += name
-            skipped++
-            return
+        val group = appleCategory(name) ?: return reject("нет поддержки")
+        if (unit.isBlank()) return reject("нет единицы")
+        if (row == null || !row.amount.isFinite()) return reject("поля измерения")
+        val timesValid = try {
+            val from = appleTime(row.start)
+            val to = if (row.start == row.end) from else appleTime(row.end)
+            if (row.date != row.start) appleTime(row.date)
+            !to.isBefore(from) && from.year in 1900..2200 && to.year in 1900..2200 &&
+                (name != WORKOUT && name != SLEEP_KEY || to.isAfter(from))
+        } catch (_: java.time.DateTimeException) {
+            false
         }
-        val from = appleTime(row.start)
-        val to = appleTime(row.end)
-        if (row.date != row.start) appleTime(row.date)
-        require(!to.isBefore(from) && from.year in 1900..2200 && to.year in 1900..2200)
-        if (name == WORKOUT || name == SLEEP_KEY) require(to.isAfter(from))
-        require(row.amount.isFinite())
+        if (!timesValid) {
+            if (name in cardiacMetrics || name == WORKOUT) throw AppleInput("Время события · $current")
+            return reject("дата или интервал")
+        }
         consume(group, name, unit, row)
     }
 }

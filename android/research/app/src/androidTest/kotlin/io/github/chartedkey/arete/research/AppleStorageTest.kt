@@ -101,4 +101,75 @@ class AppleStorageTest {
             context.deleteDatabase(name)
         }
     }
+
+    @Test fun isolateBadSamplesAndRollbackBrokenDocuments() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "test-${UUID.randomUUID()}.db"
+        val day = today.toString()
+        val point = """{"date":"2025-06-12 08:00:00 +0000","qty":1.75,"source":"Demo"}"""
+        val json = """{"data":{"metrics":[{"data":[$point,{"date":"bad","qty":1}],
+            "units":"m","name":"height"}]}}"""
+        try {
+            AppleStore(context, name).use { store ->
+                val preview = store.ingest(json.byteInputStream(), all, true)
+                assertTrue(preview.partial)
+                assertFalse(store.hasData())
+                val first = store.ingest(json.byteInputStream(), all, false, route = AppleFeed.METRICS)
+                assertTrue(first.partial)
+                assertTrue(first.summary.contains("записано 1"))
+                val entry = store.history(day, day, false).single()
+                assertTrue(entry.contains("height") && entry.contains("Demo") && entry.contains("1.75"))
+                val second = store.ingest(json.byteInputStream(), all, false)
+                assertTrue(second.summary.contains("повторов 1"))
+                val history = store.packets(AppleFeed.METRICS)
+                assertTrue(history.first().contains("height"))
+                assertThrows(AppleInput::class.java) {
+                    store.ingest(sample.dropLast(1).byteInputStream(), all, false)
+                }
+                assertEquals(history, store.packets(AppleFeed.METRICS))
+                assertEquals(listOf(entry), store.history(day, day, false))
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test fun authorizationCopyIsSensitiveAndIncludesPrefix() {
+        val clip = authorizationClip("demo")
+        assertEquals("Bearer demo", clip.getItemAt(0).text.toString())
+        assertTrue(clip.description.extras!!.getBoolean("android.content.extra.IS_SENSITIVE"))
+        assertFalse(AppleFeed.METRICS.link(SIMPLE_URL).contains("Bearer"))
+    }
+
+    @Test fun androidPersistsSeriesBeyondOldLimit() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "test-${UUID.randomUUID()}.db"
+        val file = java.io.File.createTempFile("batch", ".json", context.cacheDir)
+        try {
+            file.bufferedWriter().use { out ->
+                out.write("""{"data":{"metrics":[{"name":"basal_energy_burned","units":"kJ","data":[""")
+                var time = today.atStartOfDay()
+                repeat(125001) { i ->
+                    if (i > 0) out.write(",")
+                    out.write("""{"date":"${time}Z","qty":0.1}""")
+                    time = time.plusSeconds(1)
+                }
+                out.write("]}]}}")
+            }
+            AppleStore(context, name).use { store ->
+                val result = file.inputStream().use {
+                    store.ingest(it, all, false, route = AppleFeed.METRICS)
+                }
+                assertFalse(result.partial)
+                assertTrue(result.summary.contains("записано 125001"))
+                store.readableDatabase.rawQuery("SELECT count(*) FROM facts WHERE state=1", null).use {
+                    assertTrue(it.moveToFirst())
+                    assertEquals(125001, it.getInt(0))
+                }
+            }
+        } finally {
+            file.delete()
+            context.deleteDatabase(name)
+        }
+    }
 }
