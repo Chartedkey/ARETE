@@ -34,7 +34,16 @@ class AppleUpgradeTest {
             assertArrayEquals(hash, pair.hash)
             assertEquals(allowed, pair.groups)
             assertEquals(SIMPLE_URL, pair.url)
-            assertTrue(store.history(day, day, false).single().contains("42.0"))
+            store.readableDatabase.rawQuery("SELECT day, metric, origin, qty, state FROM facts", null).use { rows ->
+                assertTrue(rows.moveToFirst())
+                assertEquals(day, rows.getString(0))
+                assertEquals("step_count", rows.getString(1))
+                assertEquals("Demo", rows.getString(2))
+                assertEquals(42.0, rows.getDouble(3), 0.0)
+                assertEquals(1, rows.getInt(4))
+                assertFalse(rows.moveToNext())
+            }
+            assertTrue(store.history(day, day, false).single().contains("step_count"))
         }
     }
 }
