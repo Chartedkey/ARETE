@@ -102,7 +102,7 @@ jobs:
           fi
           export RESEARCH_INTERNAL_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
           ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :data:assembleDebugAndroidTest :update:assembleDebugAndroidTest \
-            -PresearchVersionName=0.4.9 -PresearchVersionCode=22
+            -PresearchVersionName=0.4.10 -PresearchVersionCode=23
           phase="emulator boot"
           timeout 150 adb wait-for-device
           for attempt in $(seq 1 36); do
@@ -137,13 +137,22 @@ jobs:
               --out "$RUNNER_TEMP/arete-baseline-$version.apk" "$public_apk"
             adb install "$RUNNER_TEMP/arete-baseline-$version.apk"
           }
+          apple_upgrade() {
+            phase="Apple home pair and archive $1"
+            adb shell am instrument -w -e apple_upgrade "$1" -e class io.github.chartedkey.arete.research.AppleUpgradeTest \
+              io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
+              tee "$RUNNER_TEMP/arete-apple-$1.log"
+            require_tests "$RUNNER_TEMP/arete-apple-$1.log" 'OK (1 test)'
+          }
           check_account_upgrade() {
             install_baseline "$1" "$2"
             adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             account_after_restart seed
-            phase="update $1 with encrypted bindings to 0.4.9"
+            if test "$1" = 0.4.9; then apple_upgrade seed; fi
+            phase="update $1 with encrypted bindings to 0.4.10"
             adb install -r app/build/outputs/apk/debug/app-debug.apk
             account_after_restart verify
+            if test "$1" = 0.4.9; then apple_upgrade verify; fi
             adb uninstall io.github.chartedkey.arete.research.test
             adb uninstall io.github.chartedkey.arete.research
           }
@@ -156,6 +165,7 @@ jobs:
           check_account_upgrade 0.4.6 a44201b3bc25fc2e2e17b7bd424e411cf0e87af52ebdc28d9452bba5cc28efcf
           check_account_upgrade 0.4.7 3994ae8ec7ed0620121439cf8274ae3896953c3c114493b2d59348c38c3cd762
           check_account_upgrade 0.4.8 491054d57c773d3601434719ef6988296f15531b5ad6a14c35a1461ffb4a070e
+          check_account_upgrade 0.4.9 7234de71d15e40b244f47becf77f23d7f18e9940a5e99cc64c5bb49560d74de1
           install_baseline 0.3.4 8f9cd8b0bd120a502e57bace6e9efd39cb8ab5fbaf12ee5eb4214d04f1b8e40d
           # Isolate the provider upgrade fixture from the existing UI smoke test.
           adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
@@ -167,7 +177,7 @@ jobs:
             require_tests "$RUNNER_TEMP/arete-upgrade-$1.log" 'OK (1 test)'
           }
           check_history seed
-          phase="install 0.4.9 update"
+          phase="install 0.4.10 update"
           adb install -r app/build/outputs/apk/debug/app-debug.apk
           check_history verify
           phase="verify updates and history in app UI"
@@ -193,7 +203,7 @@ jobs:
           adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell am instrument -w io.github.chartedkey.arete.research.test/androidx.test.runner.AndroidJUnitRunner |
             tee "$RUNNER_TEMP/arete-app-tests.log"
-          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (27 tests)'
+          require_tests "$RUNNER_TEMP/arete-app-tests.log" 'OK (31 tests)'
           account_after_restart seed
           phase="reboot with saved Google and COROS accounts"
           adb shell am force-stop io.github.chartedkey.arete.research

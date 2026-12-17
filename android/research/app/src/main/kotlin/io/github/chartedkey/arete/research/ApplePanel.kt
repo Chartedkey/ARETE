@@ -1,6 +1,10 @@
 package io.github.chartedkey.arete.research
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.os.PersistableBundle
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -21,6 +25,14 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.ui.window.DialogProperties
 import java.time.LocalDate
 import kotlinx.coroutines.*
+
+internal fun authorizationClip(key: String) = ClipData.newPlainText("Authorization", "Bearer $key").apply {
+    description.extras = PersistableBundle().apply {
+        val sensitive = if (Build.VERSION.SDK_INT >= 33) ClipDescription.EXTRA_IS_SENSITIVE
+            else "android.content.extra.IS_SENSITIVE"
+        putBoolean(sensitive, true)
+    }
+}
 
 @Composable
 internal fun ApplePanel(store: AppleStore) {
@@ -65,6 +77,8 @@ private fun AppleSettings(store: AppleStore) {
         scope.launch {
             try { message = withContext(Dispatchers.IO) { task() } }
             catch (e: CancellationException) { throw e }
+            catch (e: AppleInput) { message = e.reason }
+            catch (_: android.database.sqlite.SQLiteException) { message = "Ошибка архива · проверьте свободное место" }
             catch (_: Exception) { message = "Операция не выполнена. Проверьте сеть, доступ к файлу и формат JSON v2." }
             finally { busy = false }
         }
@@ -79,7 +93,11 @@ private fun AppleSettings(store: AppleStore) {
             }
         }
         withContext(Dispatchers.Main) { preview = if (expected == null) uri to receipt else null }
-        if (expected == null) receipt.summary else "Импорт завершён. " + receipt.summary
+        when {
+            expected == null -> receipt.summary
+            receipt.partial -> "Импорт завершён с пропусками. " + receipt.summary
+            else -> "Импорт завершён. " + receipt.summary
+        }
     }
     val choose = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) read(uri, null)
@@ -225,9 +243,23 @@ private fun AppleSettings(store: AppleStore) {
         }
     }
     token?.let { key ->
+        var copyStatus by remember { mutableStateOf("") }
         AlertDialog(onDismissRequest = {}, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Ключ показывается один раз") },
-            text = { Text("Сохраните значение заголовка Authorization для всех автоматизаций.\n\nBearer $key\n\nВ QR-коде ключа нет. Не отправляйте его в чат.") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Заголовок Authorization для всех автоматизаций. Сохраните значение до закрытия.")
+                    Text("Bearer $key", fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                    OutlinedButton(onClick = {
+                        copyStatus = runCatching {
+                            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(authorizationClip(key))
+                            "Скопировано на Android вместе с Bearer"
+                        }.getOrElse { "Скопировать не удалось" }
+                    }) { Text("Скопировать для Authorization") }
+                    if (copyStatus.isNotEmpty()) Text(copyStatus)
+                    Text("В QR ключа нет. Не отправляйте его в чат.")
+                }
+            },
             confirmButton = { TextButton(onClick = { token = null }) { Text("Ключ перенесён") } })
     }
 }
@@ -318,7 +350,7 @@ private fun AppleAutomations(store: AppleStore, receiver: ReceiverState, groups:
             Text(feed.endpoint(base), color = MaterialTheme.colorScheme.primary)
             Text("Тип · ${feed.title}\nЗаголовок · Authorization\nЗначение · Bearer и сохранённый ключ через пробел")
             Text("JSON v2 · диапазон по умолчанию · без суммирования и маршрутов. Каждые 30 минут, ожидание 60 секунд.")
-            Text(if (feed.type != null) "Для первого небольшого теста выключите пакетные запросы. Для больших выгрузок включите."
+            Text(if (feed.type != null) "Для первой проверки выключите пакетные запросы. Для больших выгрузок отправьте дни по отдельности или включите разбиение."
                 else "Пакетные запросы выключены, если настройка доступна.")
             Text("Проверьте параметры, включите автоматизацию и сверьте приём. Фоновый запуск зависит от iOS.")
         }

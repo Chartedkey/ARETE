@@ -276,29 +276,44 @@ class AppleReceiver : Service() {
 
     private fun receive(peer: Socket, expected: ByteArray, groups: Set<AppleGroup>, valid: () -> Boolean) {
         val app = application as ResearchApplication
-        val timer = deadline.schedule({ runCatching { peer.close() } }, 60, TimeUnit.SECONDS)
+        val timer = deadline.schedule({ runCatching { peer.close() } }, 180, TimeUnit.SECONDS)
         var route: AppleFeed? = null
         try {
             peer.soTimeout = 12000
             if (peer is SSLSocket) peer.startHandshake()
             var result = "Связь проверена · ожидание пакета"
+            var reason: String? = null
             val code = AppleHttp.serve(peer.getInputStream(), peer.getOutputStream(), expected, { route = it }) { body ->
                 check(valid())
                 status("Получение и проверка JSON…", route)
-                val receipt = runBlocking {
-                    app.updateEngine.coordinatedWrite {
-                        app.apple.ingest(body, groups, false, route = route) { !peer.isClosed && valid() }
+                val receipt = try {
+                    runBlocking {
+                        app.updateEngine.coordinatedWrite {
+                            app.apple.ingestWithProgress(body, groups, false, route = route,
+                                progress = { status(it, route) }) { !peer.isClosed && valid() }
+                        }
                     }
+                } catch (e: AppleInput) {
+                    reason = e.reason
+                    throw e
+                } catch (_: android.database.sqlite.SQLiteException) {
+                    reason = "Ошибка записи · проверьте свободное место"
+                    throw AppleStorageFailure()
                 }
-                result = if (receipt.parts.isEmpty()) "Нет выбранных записей. " + receipt.summary
-                    else "Пакет сохранён. " + receipt.summary
+                result = when {
+                    receipt.parts.isEmpty() -> "Нет выбранных записей."
+                    receipt.partial -> "Пакет сохранён частично."
+                    else -> "Пакет сохранён."
+                } + "\n" + receipt.summary
             }
             status(when (code) {
                 200 -> result
                 401 -> "Проверьте ключ Authorization"
-                413 -> "Пакет слишком большой · включите пакетные запросы"
-                503 -> "Хранилище занято · повторите позже"
-                else -> "Запрос отклонён · HTTP $code · проверьте тип, категории и JSON v2"
+                408 -> "Пауза при получении · повторите отправку"
+                413 -> "HTTP 413 · " + (reason ?: "Пакет больше 96 МиБ") + " · отправьте по дням"
+                415 -> "HTTP 415 · нужен JSON v2 без сжатия или gzip"
+                503 -> reason ?: "Хранилище недоступно · повторите позже"
+                else -> "HTTP $code · " + (reason ?: "Проверьте адрес и параметры запроса")
             }, route)
         } catch (_: Exception) { status("Связь прервана · проверьте журнал iPhone", route) }
         finally { timer.cancel(false) }
