@@ -34,7 +34,11 @@ class CorosHistoryTest {
                 calls += tool
                 val text = when (tool) {
                     "querySleepOverview" -> "Sleep Overview\n$day\nSleep Score: $score\nDaily Sleep: 8h 15min\nMain Sleep (asleep): 8h 5min"
-                    "queryAvgHeartRate" -> if (offline) throw CorosFailure(CorosProblem.NETWORK) else "$day: 68 bpm"
+                    "queryDailyHealthData" -> {
+                        assertEquals("heartRate", arguments.getString("metrics"))
+                        if (offline) throw CorosFailure(CorosProblem.NETWORK)
+                        "$day: Heart Rate: Avg: 68 bpm | Min: 40 bpm"
+                    }
                     "querySleepHrv" -> "$day\nAverage HRV: 42.7 ms"
                     "querySportRecords" -> "Sport Records (1 record)\n1. Sport(123) — $day\nDuration: $duration | Label ID: synthetic-private"
                     else -> error("Unexpected tool")
@@ -66,8 +70,16 @@ class CorosHistoryTest {
             assertEquals(7, repo.history(false).count { it.source.id == source })
             assertEquals(2, app.training.revisionHistory(workout.key).size)
             assertEquals(1, app.training.entries().count { it.key.source == source })
+            val event = SyncEvent(SyncResult.GAPS, coros = CorosResource.PULSE, gap = CorosGap.FORMAT,
+                corosFormat = CorosFormat.DAILY_FIELD)
+            val row = event.json()
+            assertTrue("queryDailyHealthData · FORMAT · DAILY_FIELD" in SyncEvent.read(row).text())
+            row.remove("dailyPulse")
+            row.put("corosFormat", "private-marker")
+            val old = SyncEvent.read(row)
+            assertTrue("queryAvgHeartRate" in old.text() && "private-marker" !in old.text())
             val report = app.diagnosticReport()
-            assertTrue("querySportRecords" in report)
+            assertTrue("querySportRecords" in report && "queryDailyHealthData" in report)
             assertFalse("synthetic-private" in report || owner.value in report || id.value in report || "42.7 ms" in report)
             val bytes = ByteArrayOutputStream()
             ResearchArchive(repo.reports, app.training).write(ExportSelection(day, day, mapOf(source to "COROS"),

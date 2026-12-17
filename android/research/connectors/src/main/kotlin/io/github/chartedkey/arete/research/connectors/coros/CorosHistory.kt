@@ -12,7 +12,7 @@ const val COROS_ARCHIVE_MEDIA = "application/vnd.arete.coros.v1+json"
 
 enum class CorosResource(val tool: String, val label: String) {
     SLEEP("querySleepOverview", "Сон"),
-    PULSE("queryAvgHeartRate", "Средний пульс"),
+    PULSE("queryDailyHealthData", "Средний пульс"),
     HRV("querySleepHrv", "Ночная HRV"),
     SPORTS("querySportRecords", "Тренировки"),
 }
@@ -32,6 +32,7 @@ data class CorosWindow(val resource: CorosResource, val first: LocalDate, val la
     init { require(first >= COROS_FIRST_DAY && last in first..first.plusDays(6)) }
     fun arguments(): JSONObject = JSONObject().put("startDate", first.format(DateTimeFormatter.BASIC_ISO_DATE))
         .put("endDate", last.format(DateTimeFormatter.BASIC_ISO_DATE))
+        .apply { if (resource == CorosResource.PULSE) put("metrics", "heartRate") }
 }
 
 fun corosPlan(through: LocalDate): List<CorosWindow> = buildList {
@@ -46,13 +47,18 @@ fun corosPlan(through: LocalDate): List<CorosWindow> = buildList {
 
 enum class CorosGap { FORMAT, INCOMPLETE, LIMIT, TOOL, DENIED }
 
-class CorosBatch(val page: ResearchPage, val workouts: List<TrainingSummary>, val gap: CorosGap? = null) {
+// Closed diagnostics only. Never persist response keys, free text or exception messages.
+enum class CorosFormat { ENVELOPE, STRUCTURED, JSON_TEXT, DAILY_DATE, DAILY_FIELD, SPORTS_TEXT, VALIDATION }
+
+class CorosBatch(val page: ResearchPage, val workouts: List<TrainingSummary>, val gap: CorosGap? = null,
+                 val format: CorosFormat? = null) {
     val size get() = page.measurements.size + workouts.size
 }
 
+private val heading = Regex("""^#{1,6}\s+""")
 private val isoDate = Regex("""\d{4}-\d{2}-\d{2}""")
 private val dateLine = Regex("""^(\d{4}-\d{2}-\d{2})(?:\s*[:|—–-]?\s*(.*))?$""")
-private val pulse = Regex("""(?i)(?:(?:average|avg\.?) *(?:heart rate|HR)\s*[:=]\s*)?(\d+(?:\.\d+)?)\s*bpm\b""")
+private val pulse = Regex("""(?i)(?:(?:(?:average|avg\.?) *(?:heart rate|HR)|(?:heart rate|HR)\s*[:|]\s*(?:average|avg\.?))\s*[:=]\s*)?(\d+(?:\.\d+)?)\s*bpm\b""")
 private val hrv = Regex("""(?i)(?:(?:(?:average|avg\.?|sleep|nightly) +)?HRV\s*[:=]\s*)?(\d+(?:\.\d+)?)\s*ms\b""")
 private val hours = Regex("""(?i)(?:(\d{1,2})h\s*)?(\d{1,3})\s*min\b""")
 private val score = Regex("""(?i)Sleep Score:\s*(\d+(?:\.\d+)?)(?:/100)?""")
@@ -96,6 +102,7 @@ private class HistoryPage(val window: CorosWindow, val today: LocalDate) {
     val facts = linkedMapOf<Pair<LocalDate, CorosMetric>, Double>()
     val workouts = linkedMapOf<String, TrainingSummary>()
     var empty = false
+    var format = CorosFormat.ENVELOPE
 
     fun record(day: LocalDate, metric: CorosMetric, value: Double) {
         require(day in window.first..window.last && metric.resource == window.resource && value.isFinite())
@@ -115,17 +122,22 @@ private class HistoryPage(val window: CorosWindow, val today: LocalDate) {
             return
         }
         if (window.resource == CorosResource.SPORTS) {
+            format = CorosFormat.SPORTS_TEXT
             val activities = sportText(block)
             if (activities.isEmpty()) empty = true
             activities.forEach(::workout)
             return
         }
+        format = CorosFormat.DAILY_DATE
         var date: LocalDate? = null
         val before = facts.size
         for (row in block.lineSequence()) {
-            val line = row.trim().removePrefix("- ").replace("**", "")
+            val line = row.trim().replaceFirst(heading, "").removePrefix("- ").replace("**", "")
             val match = dateLine.matchEntire(line)
-            if (match != null) date = corosDate(match.groupValues[1])
+            if (match != null) {
+                date = corosDate(match.groupValues[1])
+                format = CorosFormat.DAILY_FIELD
+            }
             val field = match?.groupValues?.get(2) ?: line
             dailyValue(window.resource, field)?.let { (metric, value) -> record(requireNotNull(date), metric, value) }
         }
@@ -167,6 +179,22 @@ private class HistoryPage(val window: CorosWindow, val today: LocalDate) {
         })
     }
 
+    fun block(raw: String) {
+        val trimmed = raw.trim().removePrefix("\uFEFF").trim()
+        val body = if (trimmed.startsWith("```")) {
+            require(trimmed.substringBefore('\n').trim().lowercase() in setOf("```", "```text", "```json"))
+            require(trimmed.substringAfterLast('\n').trim() == "```" && trimmed.count { it == '\n' } >= 2)
+            trimmed.substringAfter('\n').substringBeforeLast('\n').trim()
+        } else trimmed
+        if (body.startsWith("{") || body.startsWith("[")) {
+            format = CorosFormat.JSON_TEXT
+            val parser = org.json.JSONTokener(body)
+            val parsed = parser.nextValue()
+            require(parser.nextClean() == 0.toChar())
+            jsonRows(parsed)
+        } else text(body)
+    }
+
     fun finish(): CorosBatch {
         require(!empty || (facts.isEmpty() && workouts.isEmpty()))
         val days = generateSequence(window.first) { it.plusDays(1) }.takeWhile { it <= window.last }.toList()
@@ -204,33 +232,37 @@ private class HistoryPage(val window: CorosWindow, val today: LocalDate) {
     }
 }
 
-private fun gap(reason: CorosGap) = CorosBatch(ResearchPage(emptyList(), emptyList(), emptyMap(), null), emptyList(), reason)
+private fun gap(reason: CorosGap, format: CorosFormat? = null) =
+    CorosBatch(ResearchPage(emptyList(), emptyList(), emptyMap(), null), emptyList(), reason, format)
 
 fun decodeHistory(window: CorosWindow, today: LocalDate, result: JSONObject): CorosBatch {
+    val page = HistoryPage(window, today)
     try {
         require(!result.optBoolean("isError"))
-        val page = HistoryPage(window, today)
         val structured = result.optJSONObject("structuredContent")
         if (structured != null && structured.length() > 0) {
-            page.jsonRows(structured)
+            page.format = CorosFormat.STRUCTURED
+            val wrapped = structured.opt("result") as? String
+            if (structured.length() == 1 && wrapped != null) {
+                if (wrapped.length > 256 * 1024) return gap(CorosGap.LIMIT)
+                page.block(wrapped)
+            } else page.jsonRows(structured)
         } else {
             val content = result.getJSONArray("content")
             require(content.length() in 1..64)
             for (i in 0 until content.length()) {
+                page.format = CorosFormat.ENVELOPE
                 val item = content.getJSONObject(i)
                 require(item.getString("type") == "text")
                 val block = (item.get("text") as String).trim()
                 if (block.length > 256 * 1024) return gap(CorosGap.LIMIT)
-                when {
-                    block.startsWith("{") -> page.jsonRows(JSONObject(block))
-                    block.startsWith("[") -> page.jsonRows(JSONArray(block))
-                    else -> page.text(block)
-                }
+                page.block(block)
             }
         }
+        page.format = CorosFormat.VALIDATION
         return page.finish()
     } catch (_: Exception) {
         // Never propagate parser exceptions containing the MCP response.
-        return gap(CorosGap.FORMAT)
+        return gap(CorosGap.FORMAT, page.format)
     }
 }
